@@ -760,13 +760,24 @@ struct DesktopView: View {
                         Button("Clear Filters") { search = ""; filter = "all" }.buttonStyle(BrandPrimaryButton())
                     }
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(filtered, id: \.key) { row in
-                                storageRow(id: row.key, item: row.item, value: row.value)
-                                Divider().padding(.horizontal, 10)
+                    ScrollViewReader { scroll in
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                ForEach(filtered, id: \.key) { row in
+                                    VStack(spacing: 0) {
+                                        storageRow(id: row.key, item: row.item, value: row.value)
+                                        Divider().padding(.horizontal, 10)
+                                    }.id(row.key)
+                                }
                             }
-                        }.padding(12)
+                            .padding(12)
+                        }
+                        .onAppear {
+                            if let selected = model.selected { scroll.scrollTo(selected) }
+                        }
+                        .onChange(of: model.selected) { selected in
+                            if let selected { scroll.scrollTo(selected) }
+                        }
                     }
                     if let id = model.selected, let row = filtered.first(where: { $0.key == id }) {
                         Divider()
@@ -1075,10 +1086,18 @@ struct DesktopView: View {
             guard let id = job["id"] as? Int else { return nil }
             return ActivityEntry(id: id, name: names[job["item"] as? String ?? ""] ?? "Unmanaged item", record: job)
         }
-        return ActivityWorkspace(entries: entries, manage: { section = .storage }, copy: copyReport, reviewSource: {
-            model.selected = $0
-            section = .storage
-        }, model: model)
+        return ActivityWorkspace(entries: entries, manage: { section = .storage }, copy: copyReport,
+                                 reviewSource: revealManagedItem, model: model)
+    }
+
+    /// Reveal an item opened from Activity, clearing storage filters if they hide it.
+    private func revealManagedItem(_ id: String) {
+        if !filtered.contains(where: { $0.key == id }) {
+            search = ""
+            filter = "all"
+        }
+        model.selected = id
+        section = .storage
     }
 
     /// Copy the selected job's diagnostic metadata as plain text for support.
@@ -1670,8 +1689,8 @@ private struct ActivityDetail: View {
                                 if count > (result["issues"] as? [Record] ?? []).count {
                                     Text("Showing the entries recorded by this scan.").font(.caption).foregroundStyle(.secondary)
                                 }
-                                if count > 0, let item = record["item"] as? String {
-                                    Button("Open Managed Item") { close(); reviewSource(item) }
+                                if count > 0, let id = policy["id"] as? String {
+                                    Button("Open Managed Item") { close(); reviewSource(id) }
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                         }
