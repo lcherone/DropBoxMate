@@ -36,6 +36,15 @@ Use **Backup Defaults** for retention and exclusions, and individual item polici
 
 When an item already has work in progress or queued, **Save Changes** adds the edit to Activity as a **Policy Change**. The edit applies after the earlier work for that item and before its later jobs. You can cancel a queued edit in Activity.
 
+## Restore a local copy
+
+1. In **Managed Storage**, select an item with a Dropbox copy and choose **Restore To…**.
+2. Enter a full path outside Dropbox for the new file or folder, such as `/Users/yourname/Documents/Project Restored`. Choose a path that does not already exist, then select **Continue**.
+3. Check the Dropbox source and local destination in **Review Storage Operation**, then choose **Queue Operation**.
+4. Open **Activity** and wait for the restore to show **Completed**. **Open Details** shows the target path and any error. If Dropbox reports a file as online-only, make it available locally in Finder before choosing **Retry Job**.
+
+DropBoxMate verifies the restored files against Dropbox before placing them at the destination. To replace a Linked Storage item’s symbolic link with ordinary local files at the original path, use **More → Restore Ordinary Files…**.
+
 ## Recover on another Mac
 
 Select the Dropbox directory containing your manifest. Review the definitions in the recovery wizard, import suspended, review local mappings and choose which items to restore or activate. **Settings → Machine Recovery** also accepts standalone configuration files and can export a copy.
