@@ -1,0 +1,113 @@
+//! Typed request and response protocol for the local service.
+
+use crate::{Action, Item, Preferences};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Commands accepted by the service.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    Preferences {
+        value: Preferences,
+    },
+    List,
+    Jobs,
+    JobDetails {
+        job: i64,
+    },
+    UpdateItem {
+        item: Item,
+    },
+    Conflicts {
+        id: String,
+    },
+    Configure {
+        dropbox: PathBuf,
+        namespace: PathBuf,
+    },
+    Add {
+        item: Item,
+    },
+    Enable {
+        id: String,
+        enabled: bool,
+        source_override: Option<PathBuf>,
+    },
+    Remove {
+        id: String,
+    },
+    Plan {
+        id: String,
+        action: Action,
+    },
+    Queue {
+        id: String,
+        action: Action,
+    },
+    Pause {
+        paused: bool,
+    },
+    Cancel {
+        job: i64,
+    },
+    Retry {
+        job: i64,
+    },
+    Export,
+    Import,
+    InspectConfiguration {
+        file: Option<PathBuf>,
+        revision: Option<String>,
+    },
+    ExportConfiguration {
+        file: PathBuf,
+    },
+    RecoverConfiguration {
+        file: Option<PathBuf>,
+        revision: String,
+        keep_local: bool,
+    },
+}
+
+/// A structured service result.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub data: Option<Value>,
+    pub error: Option<String>,
+}
+
+/// Resolve the local operational directory.
+pub fn state_dir() -> PathBuf {
+    std::env::var_os("DROPBOXMATE_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+                .join("Library/Application Support/DropBoxMate")
+        })
+}
+
+/// Submit a request over the local Unix domain socket.
+pub fn call(state: &Path, request: &Request) -> Result<Value> {
+    let mut stream = UnixStream::connect(state.join("service.sock"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    serde_json::to_writer(&mut stream, request)?;
+    stream.write_all(b"\n")?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    let response: Response = serde_json::from_str(&line)?;
+    ensure!(
+        response.error.is_none(),
+        "{}",
+        response.error.unwrap_or_default()
+    );
+    Ok(response.data.unwrap_or(Value::Null))
+}

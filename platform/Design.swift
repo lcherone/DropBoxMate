@@ -1,0 +1,265 @@
+import AppKit
+import SwiftUI
+
+/// Shared colors for the desktop interface and application mark.
+enum Brand {
+    static let ink = Color(red: 21/255, green: 42/255, blue: 36/255)
+    static let forest = Color(red: 23/255, green: 98/255, blue: 76/255)
+    static let mint = Color(red: 169/255, green: 243/255, blue: 203/255)
+    static let accent = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 169/255, green: 243/255, blue: 203/255, alpha: 1)
+            : NSColor(srgbRed: 23/255, green: 98/255, blue: 76/255, alpha: 1)
+    })
+
+    /// Use a softer surface around forms while keeping native text contrast.
+    static func canvas(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 21/255, green: 35/255, blue: 31/255)
+            : Color(red: 241/255, green: 245/255, blue: 241/255)
+    }
+
+    /// Set the field border according to appearance.
+    static func border(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? .white.opacity(0.15) : Color(red: 215/255, green: 226/255, blue: 218/255)
+    }
+}
+
+/// An original storage mark shared by the app icon and sidebar.
+struct BrandMark: View {
+    var body: some View {
+        GeometryReader { proxy in
+            let side = min(proxy.size.width, proxy.size.height)
+            ZStack {
+                RoundedRectangle(cornerRadius: side * 0.24)
+                    .fill(Brand.ink)
+                Path { path in
+                    path.move(to: CGPoint(x: side * 0.24, y: side * 0.47))
+                    path.addLine(to: CGPoint(x: side * 0.34, y: side * 0.29))
+                    path.addLine(to: CGPoint(x: side * 0.66, y: side * 0.29))
+                    path.addLine(to: CGPoint(x: side * 0.76, y: side * 0.47))
+                }.stroke(.white, style: StrokeStyle(lineWidth: side * 0.049, lineCap: .round, lineJoin: .round))
+                RoundedRectangle(cornerRadius: side * 0.065)
+                    .fill(Brand.mint)
+                    .frame(width: side * 0.55, height: side * 0.27)
+                    .position(x: side * 0.5, y: side * 0.585)
+                Capsule()
+                    .fill(Brand.ink)
+                    .frame(width: side * 0.15, height: side * 0.04)
+                    .position(x: side * 0.37, y: side * 0.585)
+                Circle()
+                    .fill(Brand.forest)
+                    .frame(width: side * 0.055)
+                    .position(x: side * 0.66, y: side * 0.585)
+            }.frame(width: side, height: side)
+        }.aspectRatio(1, contentMode: .fit).accessibilityHidden(true)
+    }
+}
+
+/// A form heading with an optional instruction.
+struct FormHeading: View {
+    let title: String
+    let symbol: String
+    let subtitle: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Brand.accent)
+                .frame(width: 38, height: 38)
+                .background(Brand.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                if !subtitle.isEmpty { Text(subtitle).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A labelled text input with room for an inline validation error.
+struct LabelledField: View {
+    let title: String
+    let placeholder: String
+    @Binding var text: String
+    var symbol: String? = nil
+    var issue: String? = nil
+    var unit: String? = nil
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline.weight(.semibold))
+            HStack(spacing: 8) {
+                if let symbol { Image(systemName: symbol).foregroundStyle(.secondary).accessibilityHidden(true) }
+                TextField(title, text: $text, prompt: Text(placeholder))
+                    .textFieldStyle(.plain).labelsHidden().focused($focused)
+                    .accessibilityLabel(title).accessibilityHint(issue ?? "")
+                if let unit { Text(unit).font(.caption).foregroundStyle(.secondary) }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(issue == nil ? (focused ? Brand.accent : Brand.border(scheme)) : .red,
+                                  lineWidth: focused ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
+            if let issue { Text(issue).font(.caption).foregroundStyle(.red) }
+        }
+    }
+}
+
+/// An action row with consistent sheet spacing.
+struct FormFooter<Actions: View>: View {
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10, content: actions).padding(.horizontal, 24).padding(.vertical, 14)
+        }.background(.regularMaterial)
+    }
+}
+
+/// Path formats accepted by the desktop forms.
+enum PathInputKind: Equatable {
+    case existing, absolute, relative
+
+    var placeholder: String {
+        self == .relative ? "Projects/Design" : "/Users/…"
+    }
+
+    /// Validate the shape of the path while leaving permissions and ownership to the service.
+    func issue(for path: String) -> String? {
+        if path.isEmpty { return nil }
+        if self == .relative {
+            let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+            return parts.contains { $0.isEmpty || $0 == ".." || $0 == "." }
+                ? "Enter a path relative to Dropbox, such as Projects/Design." : nil
+        }
+        if !path.hasPrefix("/") { return "Enter an absolute path starting with /." }
+        if self == .existing && !FileManager.default.fileExists(atPath: path) {
+            return "Choose an existing file or folder."
+        }
+        return nil
+    }
+}
+
+/// A path-entry sheet that preserves keyboard navigation and exposes validation.
+struct LocalPathView: View {
+    let title: String
+    let label: String
+    let kind: PathInputKind
+    let select: (String) -> Void
+    let cancel: () -> Void
+    @State private var path = ""
+    @Environment(\.colorScheme) private var scheme
+
+    private var issue: String? { kind.issue(for: path) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 16) {
+                FormHeading(title: title, symbol: "folder", subtitle: "")
+                LabelledField(title: label, placeholder: kind.placeholder, text: $path, symbol: "folder", issue: issue)
+            }.padding(24)
+            FormFooter {
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Continue") { select(path) }
+                    .buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
+                    .disabled(path.isEmpty || issue != nil)
+            }
+        }.frame(width: 490).background(Brand.canvas(scheme))
+    }
+}
+
+/// A primary button that uses brand colors in both appearances.
+struct BrandPrimaryButton: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isFocused) private var focused
+
+    func makeBody(configuration: Configuration) -> some View {
+        let dark = scheme == .dark
+        let fill = dark ? Brand.mint : Brand.forest
+        configuration.label
+            .font(.body.weight(.semibold))
+            .foregroundStyle(enabled ? (dark ? Brand.ink : .white) : Color.secondary)
+            .padding(.horizontal, 13).padding(.vertical, 6)
+            .background(enabled ? fill.opacity(configuration.isPressed ? 0.78 : 1) :
+                Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(focused && enabled ? Brand.accent : Brand.border(scheme),
+                                  lineWidth: focused ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+    }
+}
+
+/// A compact single-selection control using the application's accent.
+struct FormChoices: View {
+    let options: [(id: String, title: String)]
+    @Binding var choice: String
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(options, id: \.id) { option in
+                let selected = choice == option.id
+                Button { choice = option.id } label: {
+                    Text(option.title)
+                        .font(.subheadline.weight(selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? Brand.accent : .primary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 6)
+                        .background(selected ? Brand.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }.padding(3)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+    }
+}
+
+/// A selection row for sidebars owned by the window content.
+struct WorkspaceNavigationButton: View {
+    let title: String
+    let symbol: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).frame(width: 17).accessibilityHidden(true)
+                Text(title).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .font(.subheadline.weight(selected ? .semibold : .regular))
+            .foregroundStyle(selected ? Brand.accent : .primary)
+            .padding(.horizontal, 8).padding(.vertical, 8)
+            .background(selected ? Brand.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+}
+
+/// A visible next step when a page has no rows to show.
+struct PageMessage<Actions: View>: View {
+    let title: String
+    let symbol: String
+    let message: String
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            FormHeading(title: title, symbol: symbol, subtitle: message)
+            actions()
+        }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}

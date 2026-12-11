@@ -1,0 +1,457 @@
+//! Filesystem primitives used by the operation engine.
+
+use anyhow::{Context, Result, bail, ensure};
+use globset::GlobSet;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    ffi::CString,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::fd::AsRawFd,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Component, Path, PathBuf},
+};
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+/// Ensure a path cannot leave its containing directory.
+pub fn relative(path: &Path) -> Result<()> {
+    ensure!(
+        !path.as_os_str().is_empty()
+            && path.components().all(|c| matches!(c, Component::Normal(_))),
+        "Expected a nonempty relative path: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Use the canonical spelling of macOS system directory aliases.
+pub fn system_alias(path: &Path) -> PathBuf {
+    for alias in ["/tmp", "/var", "/etc"] {
+        if let Ok(rest) = path.strip_prefix(alias) {
+            return Path::new("/private")
+                .join(alias.trim_start_matches('/'))
+                .join(rest);
+        }
+    }
+    path.to_owned()
+}
+
+/// Resolve a path lexically and reject aliases along every existing component.
+pub fn checked(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute(),
+        "Expected an absolute path: {}",
+        path.display()
+    );
+    let path = system_alias(path);
+    let mut current = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir => continue,
+            Component::Normal(part) => current.push(part),
+            _ => bail!("Invalid path: {}", path.display()),
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => ensure!(!meta.is_symlink(), "Symbolic link: {}", current.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(current)
+}
+
+#[derive(PartialEq, Eq)]
+struct Fingerprint {
+    volume: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+thread_local! {
+    static HASH_CACHE: RefCell<HashMap<PathBuf, (Fingerprint, String)>> = RefCell::default();
+}
+
+fn fingerprint(metadata: &fs::Metadata) -> Fingerprint {
+    Fingerprint {
+        volume: metadata.dev(),
+        inode: metadata.ino(),
+        size: metadata.len(),
+        modified: (metadata.mtime(), metadata.mtime_nsec()),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    }
+}
+
+fn available(metadata: &fs::Metadata, path: &Path) -> Result<()> {
+    use std::os::macos::fs::MetadataExt;
+    ensure!(
+        metadata.st_flags() & 0x4000_0000 == 0,
+        "File is offline: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn inventory_hash(path: &Path) -> Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    available(&metadata, path)?;
+    ensure!(
+        metadata.is_file() && !metadata.is_symlink(),
+        "Unsupported file: {}",
+        path.display()
+    );
+    let current = fingerprint(&metadata);
+    HASH_CACHE.with_borrow_mut(|cache| {
+        if let Some((_, digest)) = cache.get(path).filter(|(previous, _)| *previous == current) {
+            return Ok(digest.clone());
+        }
+        let digest = hash(path)?;
+        if cache.len() >= 100_000 {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), (current, digest.clone()));
+        Ok(digest)
+    })
+}
+
+/// Estimate logical size and file count without opening file contents.
+pub fn logical_size(path: &Path) -> Result<(u64, u64)> {
+    let path = checked(path)?;
+    WalkDir::new(path)
+        .into_iter()
+        .try_fold((0_u64, 0_u64), |(bytes, files), entry| {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                return Ok((bytes, files));
+            }
+            Ok((
+                bytes.saturating_add(entry.metadata()?.len()),
+                files.saturating_add(1),
+            ))
+        })
+}
+
+/// Report free bytes on the volume that would hold a destination.
+pub fn free_bytes(path: &Path) -> Result<u64> {
+    let ancestor = path
+        .ancestors()
+        .find(|path| path.exists())
+        .context("Storage volume is unavailable")?;
+    let name = CString::new(ancestor.as_os_str().as_bytes())?;
+    let mut output = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // The path is NUL-terminated and statvfs initializes the result on success.
+    if unsafe { libc::statvfs(name.as_ptr(), output.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let output = unsafe { output.assume_init() };
+    Ok(u64::from(output.f_bavail).saturating_mul(output.f_frsize))
+}
+
+/// Read a stable content digest while allowing metadata-only File Provider updates.
+pub fn hash(path: &Path) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut previous = None;
+    for _ in 0..3 {
+        let observed = fs::symlink_metadata(path)?;
+        ensure!(
+            observed.is_file() && !observed.is_symlink(),
+            "Unsupported file: {}",
+            path.display()
+        );
+        available(&observed, path)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let before = fingerprint(&file.metadata()?);
+        ensure!(
+            (before.volume, before.inode) == (observed.dev(), observed.ino()),
+            "File was replaced while opening: {}",
+            path.display()
+        );
+        let mut digest = blake3::Hasher::new();
+        io::copy(&mut file, &mut digest)?;
+        let after = fingerprint(&fs::symlink_metadata(path)?);
+        ensure!(
+            (before.volume, before.inode, before.size, before.modified)
+                == (after.volume, after.inode, after.size, after.modified),
+            "File changed while reading: {}",
+            path.display()
+        );
+        let digest = digest.finalize().to_hex().to_string();
+        if let Some(previous) = &previous {
+            ensure!(
+                previous == &digest,
+                "File content changed while reading: {}",
+                path.display()
+            );
+            return Ok(digest);
+        }
+        if before.changed == after.changed {
+            return Ok(digest);
+        }
+        // File Provider can set extended attributes on a newly created file during verification.
+        previous = Some(digest);
+    }
+    bail!("Unable to verify a stable file: {}", path.display())
+}
+
+/// Inventory supported files and directories by relative path.
+pub fn scan(root: &Path, excludes: &GlobSet) -> Result<BTreeMap<PathBuf, String>> {
+    checked(root)?;
+    let mut entries = BTreeMap::new();
+    for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
+        entry.depth() == 0
+            || !excludes.is_match(entry.path().strip_prefix(root).unwrap_or(entry.path()))
+    }) {
+        let entry = entry?;
+        let relative = entry.path().strip_prefix(root)?.to_owned();
+        let value = if entry.file_type().is_dir() {
+            available(&entry.metadata()?, entry.path())?;
+            "directory".to_string()
+        } else {
+            inventory_hash(entry.path())?
+        };
+        entries.insert(relative, value);
+    }
+    Ok(entries)
+}
+
+/// Publish a staged path atomically while refusing to overwrite an existing entry.
+pub fn publish_new(staged: &Path, target: &Path) -> Result<()> {
+    let source = CString::new(staged.as_os_str().as_bytes())?;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    // Both paths are NUL-terminated and live for the duration of renamex_np.
+    if unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Write a new file and atomically publish it within its parent directory.
+pub fn atomic(path: &Path, write: impl FnOnce(&Path, &mut File) -> Result<()>) -> Result<()> {
+    staged_write(path, false, write)
+}
+
+/// Write a new file and atomically publish it within its parent directory.
+fn staged_write(
+    path: &Path,
+    exclusive: bool,
+    write: impl FnOnce(&Path, &mut File) -> Result<()>,
+) -> Result<()> {
+    checked(path)?;
+    let parent = path.parent().context("No parent directory")?;
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".dropboxmate-{}.tmp", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let result = write(&temp, &mut file).and_then(|()| {
+        file.sync_all()?;
+        if exclusive {
+            publish_new(&temp, path)?;
+        } else {
+            fs::rename(&temp, path)?;
+        }
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+struct CopyProgress<'a> {
+    update: &'a mut dyn FnMut(u64) -> Result<()>,
+    error: Option<anyhow::Error>,
+}
+
+extern "C" fn copy_progress(
+    kind: libc::c_int,
+    stage: libc::c_int,
+    state: libc::copyfile_state_t,
+    _: *const libc::c_char,
+    _: *const libc::c_char,
+    context: *mut libc::c_void,
+) -> libc::c_int {
+    if context.is_null() || kind != libc::COPYFILE_COPY_DATA || stage != libc::COPYFILE_PROGRESS {
+        return libc::COPYFILE_CONTINUE;
+    }
+    // The synchronous copy holds a unique, valid callback context on its worker's stack.
+    let progress = unsafe { &mut *context.cast::<CopyProgress<'_>>() };
+    let mut bytes: libc::off_t = 0;
+    // COPYFILE_STATE_COPIED writes one off_t to the supplied address.
+    let result = unsafe {
+        libc::copyfile_state_get(
+            state,
+            libc::COPYFILE_STATE_COPIED as u32,
+            std::ptr::from_mut(&mut bytes).cast(),
+        )
+    };
+    if result != 0 {
+        return libc::COPYFILE_CONTINUE;
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (progress.update)(bytes.max(0) as u64)
+    })) {
+        Ok(Ok(())) => libc::COPYFILE_CONTINUE,
+        result => {
+            progress.error = Some(
+                result
+                    .ok()
+                    .and_then(Result::err)
+                    .unwrap_or_else(|| anyhow::anyhow!("Transfer callback failed")),
+            );
+            libc::COPYFILE_QUIT
+        }
+    }
+}
+
+/// Publish a verified copy only if the destination still matches its observed state.
+pub fn copy(
+    source: &Path,
+    target: &Path,
+    expected: &str,
+    previous: Option<&str>,
+    mut update: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    let source = checked(source)?;
+    let target = checked(target)?;
+    if expected == "directory" {
+        fs::create_dir_all(&target)?;
+        return Ok(());
+    }
+    ensure!(
+        previous != Some("directory"),
+        "A directory occupies the file destination"
+    );
+    ensure!(
+        free_bytes(&target)? >= fs::metadata(&source)?.len(),
+        "Insufficient free space for {}",
+        target.display()
+    );
+    staged_write(&target, previous.is_none(), |temp, output| {
+        use std::os::unix::fs::OpenOptionsExt;
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&source)?;
+        available(&input.metadata()?, &source)?;
+        let flags = libc::COPYFILE_METADATA | libc::COPYFILE_DATA | libc::COPYFILE_DATA_SPARSE;
+        let mut progress = CopyProgress {
+            update: &mut update,
+            error: None,
+        };
+        // A copy state owns the callback registration until fcopyfile returns.
+        let state = unsafe { libc::copyfile_state_alloc() };
+        ensure!(!state.is_null(), "Could not allocate file copy state");
+        // The context and both descriptors stay alive throughout this synchronous operation.
+        let status = unsafe {
+            let callback = libc::copyfile_state_set(
+                state,
+                libc::COPYFILE_STATE_STATUS_CB as u32,
+                copy_progress as *const libc::c_void,
+            );
+            let context = libc::copyfile_state_set(
+                state,
+                libc::COPYFILE_STATE_STATUS_CTX as u32,
+                std::ptr::from_mut(&mut progress).cast(),
+            );
+            let result = if callback == 0 && context == 0 {
+                libc::fcopyfile(input.as_raw_fd(), output.as_raw_fd(), state, flags)
+            } else {
+                -1
+            };
+            let error = (result != 0).then(io::Error::last_os_error);
+            libc::copyfile_state_free(state);
+            error
+        };
+        if let Some(error) = progress.error {
+            return Err(error);
+        }
+        update(input.metadata()?.len())?;
+        if let Some(error) = status {
+            return Err(error).with_context(|| format!("Copy failed: {}", source.display()));
+        }
+        ensure!(
+            hash(temp)? == expected && hash(&source)? == expected,
+            "Verification failed: {}",
+            source.display()
+        );
+        if let Some(previous) = previous {
+            ensure!(
+                hash(&target)? == previous,
+                "Destination changed during transfer: {}",
+                target.display()
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Persist serialized data with atomic replacement.
+pub fn json(path: &Path, data: &impl serde::Serialize) -> Result<()> {
+    atomic(path, |_, file| {
+        serde_json::to_writer_pretty(&mut *file, data)?;
+        file.write_all(b"\n")?;
+        Ok(())
+    })
+}
+
+/// Persist a serialized file only at a new local path.
+pub fn json_new(path: &Path, data: &impl serde::Serialize) -> Result<()> {
+    staged_write(path, true, |_, file| {
+        serde_json::to_writer_pretty(&mut *file, data)?;
+        file.write_all(b"\n")?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ensure traversal and path aliases cannot bypass destination validation.
+    #[test]
+    fn confines_relative_paths() {
+        assert!(relative(Path::new("photos/2026")).is_ok());
+        assert!(relative(Path::new("../photos")).is_err());
+        assert!(relative(Path::new("/photos")).is_err());
+        assert!(relative(Path::new("")).is_err());
+        assert_eq!(
+            checked(Path::new("/tmp/dropboxmate")).unwrap(),
+            Path::new("/private/tmp/dropboxmate")
+        );
+    }
+
+    /// Ensure writes and target aliases are handled safely.
+    #[test]
+    fn verifies_content_and_rejects_aliases() -> Result<()> {
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let source = root.join("source");
+            let target = root.join("target");
+            let link = root.join("alias");
+            fs::write(&source, "before")?;
+            let original = inventory_hash(&source)?;
+            fs::write(&source, "change")?;
+            assert_ne!(original, inventory_hash(&source)?);
+            assert!(copy(&source, &target, &original, None, |_| Ok(())).is_err());
+            assert!(!target.exists());
+            copy(&source, &target, &hash(&source)?, None, |_| Ok(()))?;
+            assert_eq!(fs::read(&target)?, b"change");
+            std::os::unix::fs::symlink(&target, &link)?;
+            assert!(checked(&link).is_err());
+            assert!(copy(&source, &link, &hash(&source)?, None, |_| Ok(())).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+}

@@ -1,0 +1,35 @@
+# Use DropBoxMate
+
+[Back to the overview](../README.md)
+
+## Connect Dropbox
+
+Open **Settings** from the sidebar or press **Command–Comma**. Under **Storage**, use the detected folder or choose your existing local Dropbox folder. The default managed directory is `Dropbox/DropBoxMate`, where the app keeps managed copies, archives, recovery files and the portable manifest. The storage engine uses the local filesystem. The Dropbox desktop app handles upload, download and hydration.
+
+## Pick a policy
+
+Open **Managed Storage**, add a file or folder, and review the selected policy and destination before queuing work. Open **Activity** to check progress or inspect file transfers.
+
+- **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. A timed retention period is applied during reconciliation.
+- **Two-way Sync** reconciles changes from either location. When both versions change independently, review the conflict and choose a version, preserve both, or resolve it manually.
+- **Linked Storage** verifies a managed copy, then links the original path to it. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
+- **Cloud Archive** verifies the mounted copy and keeps the original until you confirm the upload in Dropbox. After upload, use Dropbox in Finder to make an archive online-only if desired.
+- **Dropbox Reference** registers an existing Dropbox location. Use **Restore To** to write a verified local copy at a new path.
+
+Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
+
+## Configure background work
+
+**Settings → Processing** controls concurrency, per-worker speed, the disk space reserve and battery behaviour. Two workers process independent jobs by default, with a choice of one to four. Jobs for a single item run in order, and storage-changing transitions run exclusively. Pause or cancel at a safe checkpoint.
+
+Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Background Service** controls the queue and login startup. The menu bar companion provides quick actions and can start at login. Notification delivery requires macOS permission.
+
+## Recover on another Mac
+
+Select the Dropbox directory containing your manifest. Review the definitions in the recovery wizard, import suspended, review local mappings and choose which items to restore or activate. **Settings → Machine Recovery** also accepts standalone configuration files and can export a copy.
+
+Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed on this Mac through recovery stay suspended until you review them.
+
+## Inspect a problem
+
+Use **Activity** for a specific operation and **Settings → Diagnostics** for the service version, local state and device identifier. If an archive or restore cannot read an online-only file, make the relevant file available locally in Dropbox and retry from Activity.

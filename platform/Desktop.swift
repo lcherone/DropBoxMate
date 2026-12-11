@@ -1,0 +1,1297 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+typealias Record = [String: Any]
+
+/// Talks to the separately running Rust storage service.
+final class StorageModel: ObservableObject {
+    @Published var status: Record = [:]
+    @Published var items: [Record] = []
+    @Published var jobs: [Record] = []
+    @Published var conflicts: [Record] = []
+    @Published var error = ""
+    @Published var selected: String?
+    private let queue = DispatchQueue(label: "local.dropboxmate.desktop", qos: .userInitiated)
+    private var refreshing = false
+    private let bin = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS")
+
+    /// Start the service and optional accessory from the application bundle.
+    func start() {
+        queue.async {
+            if (try? self.call(["command":"status"])) == nil {
+                let service = Process()
+                service.executableURL = self.bin.appendingPathComponent("dropboxmate-service")
+                service.standardOutput = FileHandle.nullDevice
+                service.standardError = FileHandle.nullDevice
+                try? service.run()
+            }
+        }
+        if ProcessInfo.processInfo.environment["DROPBOXMATE_STATE_DIR"] == nil {
+            let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DropBoxMateMenu.app")
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = false
+            NSWorkspace.shared.openApplication(at: helper, configuration: configuration)
+        }
+    }
+
+    /// Collect data without blocking interaction.
+    func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        let selection = selected
+        queue.async {
+            let status = (try? self.call(["command":"status"])) as? Record ?? [:]
+            let items = (try? self.call(["command":"list"])) as? [Record] ?? []
+            let jobs = (try? self.call(["command":"jobs"])) as? [Record] ?? []
+            let conflicts = selection.flatMap { (try? self.call(["command":"conflicts", "id":$0])) as? [Record] } ?? []
+            DispatchQueue.main.async {
+                self.refreshing = false
+                self.status = status
+                if let serviceProtocol = status["protocol_version"] as? Int, serviceProtocol != 1, self.error.isEmpty {
+                    self.error = "The background service is from an incompatible DropBoxMate release. Restart it from this installation."
+                }
+                self.items = items
+                self.jobs = jobs
+                if selection == self.selected { self.conflicts = conflicts }
+            }
+        }
+    }
+
+    /// Send one or more ordered requests and surface service errors.
+    func send(_ requests: [Record], then: ((Any?) -> Void)? = nil) {
+        send(requests, onFailure: nil, then: then)
+    }
+
+    /// Surface failures inline when a form owns the request.
+    func send(_ requests: [Record], onFailure: ((String) -> Void)?, then: ((Any?) -> Void)? = nil) {
+        queue.async {
+            do {
+                var value: Any?
+                for request in requests { value = try self.call(request) }
+                let response = value
+                DispatchQueue.main.async { then?(response); self.refresh() }
+            } catch {
+                DispatchQueue.main.async {
+                    if let onFailure { onFailure(error.localizedDescription) }
+                    else { self.error = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    /// Run the bundled command-line client with structured arguments.
+    private func call(_ request: Record) throws -> Any {
+        let data = try JSONSerialization.data(withJSONObject: request)
+        let task = Process()
+        let output = Pipe()
+        let errors = Pipe()
+        task.executableURL = bin.appendingPathComponent("dropboxmate-cli")
+        task.arguments = [String(decoding: data, as: UTF8.self)]
+        task.standardOutput = output
+        task.standardError = errors
+        try task.run()
+        let response = output.fileHandleForReading.readDataToEndOfFile()
+        let error = errors.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        if task.terminationStatus != 0 {
+            throw NSError(domain: "DropBoxMate", code: Int(task.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: String(decoding: error, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            ])
+        }
+        return try JSONSerialization.jsonObject(with: response, options: .fragmentsAllowed)
+    }
+
+    /// Enable or disable the bundled launch agent.
+    func login(_ enable: Bool) {
+        queue.async {
+            let task = Process()
+            let errors = Pipe()
+            task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/login-agent.sh")
+            task.arguments = [enable ? "enable" : "disable", Bundle.main.bundlePath]
+            task.standardError = errors
+            do {
+                try task.run()
+                let output = errors.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                if task.terminationStatus != 0 {
+                    DispatchQueue.main.async { self.error = String(decoding: output, as: UTF8.self) }
+                }
+            } catch {
+                DispatchQueue.main.async { self.error = error.localizedDescription }
+            }
+        }
+    }
+}
+
+/// Navigation destinations for the main window.
+enum Section: String, CaseIterable, Identifiable {
+    case storage = "Managed Storage"
+    case activity = "Activity"
+    case settings = "Settings"
+    var id: Self { self }
+    var symbol: String {
+        switch self { case .storage: return "externaldrive"; case .activity: return "clock"; case .settings: return "gearshape" }
+    }
+}
+
+/// An editable storage registration.
+struct Draft: Identifiable {
+    var id = UUID().uuidString.lowercased()
+    var path: String
+    var name: String
+    var destination: String
+    var mode: String
+    var schedule = "manual"
+    var catchUp = true
+    var seconds = "3600"
+    var deletion = "preserve"
+    var retentionDays = "30"
+    var exclusions = ""
+    var notifications = true
+    var editing = false
+    var advanced = false
+    var preview = false
+}
+
+/// A portable revision awaiting explicit review.
+struct RecoveryDraft: Identifiable {
+    let id = UUID()
+    let file: URL?
+    let manifest: Record
+    let conflicting: Bool
+}
+
+/// A path field that routes a confirmed value to the requested operation.
+struct PathEntry: Identifiable {
+    let id = UUID()
+    let title: String
+    let label: String
+    let kind: PathInputKind
+    let complete: (String) -> Void
+}
+
+/// Native navigation, item details, activity and first-run recovery.
+struct DesktopView: View {
+    @StateObject var model = StorageModel()
+    @State private var section: Section? = .storage
+    @State private var search = ""
+    @State private var descending = false
+    @State private var filter = "all"
+    @State private var operationFiles: [Int: [Record]] = [:]
+    @State private var draft: Draft?
+    @State private var recovery: RecoveryDraft?
+    @State private var offeredRecovery = false
+    @State private var pathEntry: PathEntry?
+    @State private var pathCompletion: (() -> Void)?
+    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private let names = ["backup":"Backup", "sync":"Two-way Sync", "linked":"Linked Storage", "archive":"Cloud Archive", "reference":"Dropbox Reference"]
+    private var environment: Record? { model.status["environment"] as? Record }
+    @Environment(\.colorScheme) private var scheme
+    private var preferredScheme: ColorScheme? {
+        switch (model.status["preferences"] as? Record)?["appearance"] as? String {
+        case "dark": return .dark
+        case "light": return .light
+        default: return nil
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            VStack(spacing: 0) {
+                Text((section ?? .storage).rawValue)
+                    .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 22).padding(.vertical, 14)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                Divider()
+                switch section ?? .storage {
+                case .storage: storage
+                case .activity: activity
+                case .settings: settings
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(minWidth: 760, minHeight: 520)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .accentColor(Brand.accent)
+        .tint(Brand.accent)
+        .onAppear { model.start(); model.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .openDropBoxMateSettings)) { _ in
+            section = .settings
+        }
+        .onOpenURL { url in if url.scheme == "dropboxmate", url.host == "activity" { section = .activity } }
+        .onReceive(timer) { _ in model.refresh() }
+        .preferredColorScheme(preferredScheme)
+        .sheet(item: $draft) { value in setup(value).preferredColorScheme(preferredScheme) }
+        .sheet(item: $recovery) { value in
+            RecoveryView(draft: value, model: model) {
+                recovery = nil
+                section = .storage
+            }.preferredColorScheme(preferredScheme)
+        }
+        .onReceive(model.$status) { status in
+            if !offeredRecovery, status["portable_configuration"] as? Bool == true,
+               status["portable_revision"] is NSNull {
+                offeredRecovery = true
+                reviewRecovery(nil)
+            }
+        }
+        .sheet(item: $pathEntry, onDismiss: {
+            let complete = pathCompletion
+            pathCompletion = nil
+            complete?()
+        }) { entry in
+            LocalPathView(title: entry.title, label: entry.label, kind: entry.kind) { path in
+                pathCompletion = { entry.complete(path) }
+                pathEntry = nil
+            } cancel: { pathEntry = nil }
+                .preferredColorScheme(preferredScheme)
+        }
+        .alert("DropBoxMate", isPresented: Binding(get: { !model.error.isEmpty }, set: { if !$0 { model.error = "" } })) {
+            Button("OK", role: .cancel) { model.error = "" }
+        } message: { Text(model.error) }
+    }
+
+    /// Keep primary navigation in the window content below the system title bar.
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 9) {
+                BrandMark().frame(width: 30, height: 30)
+                Text("DropBoxMate").font(.headline)
+            }.padding(.horizontal, 8).padding(.bottom, 15)
+            ForEach(Section.allCases) { page in
+                WorkspaceNavigationButton(title: page.rawValue, symbol: page.symbol, selected: section == page) {
+                    section = page
+                }
+            }
+            Spacer(minLength: 10)
+            Label(model.status.isEmpty ? "Service unavailable" : "Service connected",
+                  systemImage: model.status.isEmpty ? "circle" : "checkmark.circle.fill")
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, 8).padding(.bottom, 3)
+        }.padding(12).frame(width: 182, alignment: .leading)
+            .frame(maxHeight: .infinity).background(Brand.canvas(scheme))
+    }
+
+    private var storage: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if environment == nil {
+                if model.status.isEmpty {
+                    PageMessage(title: "Background service unavailable", symbol: "externaldrive.badge.exclamationmark",
+                                message: "Connect to the background service to manage your storage.") {
+                        Button("Try Again") { model.start(); model.refresh() }.buttonStyle(BrandPrimaryButton())
+                    }
+                } else {
+                    PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
+                                message: "Select the local folder Dropbox already syncs on this Mac.") {
+                        Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                        TextField("Search managed storage", text: $search).textFieldStyle(.plain)
+                        if !search.isEmpty {
+                            Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                                .buttonStyle(.plain).accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+                    Button { descending.toggle() } label: { Label("Name", systemImage: descending ? "arrow.down" : "arrow.up") }
+                    Menu {
+                        Button("All Policies") { filter = "all" }
+                        ForEach(["backup","sync","linked","archive","reference"], id: \.self) { mode in
+                            Button(names[mode] ?? mode) { filter = mode }
+                        }
+                    } label: { Label(names[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease") }
+                    Spacer()
+                    Menu {
+                        Button("Choose File or Folder…") { choose(folder: false, then: begin) }
+                        Button("Enter Path…") {
+                            enter("Enter a local path", label: "File or folder path", kind: .existing) {
+                                begin(URL(fileURLWithPath: $0))
+                            }
+                        }
+                    } label: { Label("Add Item", systemImage: "plus") }
+                    .menuStyle(.borderedButton)
+                }.padding(16).background(Brand.canvas(scheme))
+                if !model.items.isEmpty { overview.padding(.horizontal, 16).padding(.vertical, 10) }
+                Divider()
+                if model.items.isEmpty {
+                    PageMessage(title: "No managed items yet", symbol: "folder.badge.plus",
+                                message: "Choose a file or folder, or drop one here to set a storage policy.") {
+                        Button("Choose File or Folder…") { choose(folder: false, then: begin) }
+                            .buttonStyle(BrandPrimaryButton())
+                    }
+                } else if filtered.isEmpty {
+                    PageMessage(title: "No matching items", symbol: "magnifyingglass",
+                                message: "Try another search or clear the filters.") {
+                        Button("Clear Filters") { search = ""; filter = "all" }.buttonStyle(BrandPrimaryButton())
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(filtered, id: \.key) { row in
+                                storageRow(id: row.key, item: row.item, value: row.value)
+                                Divider().padding(.horizontal, 10)
+                            }
+                        }.padding(12)
+                    }
+                    if let id = model.selected, let row = filtered.first(where: { $0.key == id }) {
+                        Divider()
+                        ScrollView { details(id, row.value).padding(18) }
+                            .frame(maxHeight: 190).background(Brand.canvas(scheme))
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            guard let provider = providers.first else { return false }
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                if let url { DispatchQueue.main.async { begin(url) } }
+            }
+            return true
+        }
+    }
+
+    /// Keep row labels and status readable at the minimum window width.
+    private func storageRow(id: String, item: Record, value: Record) -> some View {
+        let selected = model.selected == id
+        let name = item["name"] as? String ?? ""
+        let path = (value["source_override"] as? String) ?? (item["source"] as? String) ?? (item["destination"] as? String ?? "")
+        let policy = names[item["mode"] as? String ?? ""] ?? ""
+        return Button { model.selected = id } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "folder").foregroundStyle(Brand.accent)
+                    .frame(width: 26).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(name).font(.body.weight(.semibold)).lineLimit(1)
+                    Text(path).font(.caption).foregroundStyle(.secondary).truncationMode(.middle).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(policy).font(.subheadline)
+                    Text(itemState(id, value)).font(.caption).foregroundStyle(.secondary)
+                }.multilineTextAlignment(.trailing).frame(maxWidth: 175, alignment: .trailing)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 10)
+            .contentShape(Rectangle())
+            .background(selected ? Brand.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? [.isSelected] : [])
+            .help(path)
+    }
+
+    /// Summarize known logical sizes independently of free and allocated disk space.
+    private var overview: some View {
+        let rows = model.items.compactMap { row -> (String, Int64)? in
+            guard let item = row["item"] as? Record, let mode = item["mode"] as? String,
+                  let status = row["status"] as? Record, let size = status["logical_bytes"] as? Int64 else { return nil }
+            return (mode, size)
+        }
+        let total = rows.reduce(Int64(0)) { $0 + $1.1 }
+        let archived = rows.filter { $0.0 == "archive" }.reduce(Int64(0)) { $0 + $1.1 }
+        let duplicated = rows.filter { $0.0 == "backup" || $0.0 == "sync" }.reduce(Int64(0)) { $0 + $1.1 }
+        return HStack(spacing: 12) {
+            Label("\(model.items.count) managed", systemImage: "folder")
+            Text(ByteCountFormatter.string(fromByteCount: total, countStyle:.file) + " logical")
+            Text(ByteCountFormatter.string(fromByteCount: archived, countStyle:.file) + " archived")
+            Text(ByteCountFormatter.string(fromByteCount: duplicated, countStyle:.file) + " estimated duplicates")
+            Spacer()
+        }.font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.82)
+    }
+
+    private var filtered: [(key: String, item: Record, value: Record)] {
+        model.items.compactMap { row in
+            guard let item = row["item"] as? Record, let id = item["id"] as? String,
+                  let name = item["name"] as? String,
+                  filter == "all" || item["mode"] as? String == filter,
+                  search.isEmpty || name.localizedCaseInsensitiveContains(search) else { return nil }
+            return (id, item, row)
+        }.sorted {
+            let first = $0.item["name"] as? String ?? ""
+            let second = $1.item["name"] as? String ?? ""
+            return descending ? first.localizedStandardCompare(second) == .orderedDescending : first.localizedStandardCompare(second) == .orderedAscending
+        }
+    }
+
+    private func itemState(_ id: String, _ row: Record) -> String {
+        if row["enabled"] as? Bool == false { return "Suspended" }
+        let status = row["status"] as? Record ?? [:]
+        if (status["conflicts"] as? Int ?? 0) > 0 { return "Conflict" }
+        if status["cloud_confirmed"] is NSNumber { return "Cloud confirmed by you" }
+        if status["local_verified"] is NSNumber { return "Awaiting Dropbox confirmation" }
+        if status["local_present"] as? Bool == false { return "Source unavailable" }
+        let state = model.jobs.first { $0["item"] as? String == id }?["state"] as? String ?? "Ready"
+        return state.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+
+    private func details(_ id: String, _ row: Record) -> some View {
+        let item = row["item"] as? Record ?? [:]
+        let mode = item["mode"] as? String ?? ""
+        let enabled = row["enabled"] as? Bool ?? false
+        let status = row["status"] as? Record ?? [:]
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(item["name"] as? String ?? "").font(.headline)
+            Text("Destination: \(item["destination"] as? String ?? "")").font(.caption).foregroundStyle(.secondary)
+            if let bytes = status["logical_bytes"] as? Int64, let count = status["files"] as? Int {
+                Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) logical · \(count) files")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Run Now") { plan(id, ["kind":"reconcile"]) }.disabled(!enabled)
+                Button("Verify") { plan(id, ["kind":"verify"]) }
+                Button("Restore To…") { enter("Restore to a new location", label: "Restore destination", kind: .absolute) { plan(id, ["kind":"restore", "target":$0]) } }
+                Menu("More") {
+                    if let path = status["dropbox_path"] as? String, status["dropbox_present"] as? Bool == true {
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
+                    }
+                    Button("Edit Policy…") { edit(item) }
+                    Button(enabled ? "Suspend" : "Activate") { model.send([["command":"enable", "id":id, "enabled":!enabled]]) }
+                    Button("Map Local Path…") { enter("Map this Mac’s path", label: "Local path", kind: .absolute) { model.send([["command":"enable", "id":id, "enabled":enabled, "source_override":$0]]) } }
+                    if mode == "linked" {
+                        Button("Restore Ordinary Files…") { plan(id, ["kind":"unlink"]) }
+                        Button("Release Retained Original…") { plan(id, ["kind":"release_linked_original"]) }
+                    }
+                    if mode == "archive" { Button("Confirm Upload and Release…") { plan(id, ["kind":"commit_archive", "cloud_confirmed":true]) } }
+                    if mode == "reference" {
+                        Button("Change Dropbox Location…") {
+                            enter("Change Dropbox location", label: "Dropbox-relative path", kind: .relative) { path in
+                                plan(id, ["kind":"remap_reference", "destination":path])
+                            }
+                        }
+                        Menu("Convert Reference") {
+                            ForEach(["backup","sync","linked","archive"], id: \.self) { value in
+                                Button(names[value] ?? value) {
+                                    enter("Set the new local copy", label: "Local destination", kind: .absolute) { path in
+                                        plan(id, ["kind":"convert_reference", "mode":value, "target":path,
+                                            "destination":URL(fileURLWithPath:path).lastPathComponent])
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if mode != "reference" {
+                        Menu("Change Storage Mode") {
+                            ForEach(["backup","sync","linked","archive"].filter { $0 != mode }, id: \.self) { value in
+                                Button(names[value] ?? value) { plan(id, ["kind":"transition", "mode":value]) }
+                            }
+                        }
+                    }
+                    Divider()
+                    Menu("Unmanage") {
+                        Button("Keep Current Files…") { plan(id, ["kind":"unmanage","remove_link":false,"restore_original":false]) }
+                        if mode != "reference" {
+                            Button("Restore Original and Unmanage…") { plan(id, ["kind":"unmanage","remove_link":false,"restore_original":true]) }
+                        }
+                        if mode == "linked" {
+                            Button("Remove Link and Unmanage…") { plan(id, ["kind":"unmanage","remove_link":true,"restore_original":false]) }
+                        }
+                    }
+                }.fixedSize()
+            }
+            ForEach(model.conflicts.indices, id: \.self) { index in
+                let path = model.conflicts[index]["path"] as? String ?? ""
+                HStack {
+                    Label(path.isEmpty ? "Item conflict" : path, systemImage: "exclamationmark.triangle")
+                    Menu("Resolve") {
+                        ForEach(["local","dropbox","both","manual"], id: \.self) { choice in
+                            Button(["local":"Use Local", "dropbox":"Use Dropbox", "both":"Keep Both", "manual":"Resolved Manually"][choice] ?? choice) {
+                                plan(id, ["kind":"resolve", "path":path, "choice":choice])
+                            }
+                        }
+                    }
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var activity: some View {
+        Group {
+        if model.jobs.isEmpty {
+            PageMessage(title: "No activity yet", symbol: "clock",
+                        message: "Queued and completed operations will appear here.") {
+                Button("Managed Storage") { section = .storage }.buttonStyle(BrandPrimaryButton())
+            }
+        } else {
+        List {
+            ForEach(model.jobs.compactMap { $0["id"] as? Int }, id: \.self) { jobID in
+                let job = model.jobs.first { $0["id"] as? Int == jobID } ?? [:]
+                let id = job["id"] as? Int ?? 0
+                let state = job["state"] as? String ?? ""
+                let action = (job["action"] as? Record)?["kind"] as? String ?? ""
+                let name = model.items.first { ($0["item"] as? Record)?["id"] as? String == job["item"] as? String }
+                    .flatMap { ($0["item"] as? Record)?["name"] as? String } ?? "Unmanaged item"
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(name).fontWeight(.semibold)
+                        Text(action.replacingOccurrences(of: "_", with: " ").capitalized).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(state.replacingOccurrences(of: "_", with: " ").capitalized).foregroundStyle(.secondary)
+                        if ["queued","running","paused"].contains(state) {
+                            Button("Cancel") { model.send([["command":"cancel", "job":id]]) }
+                        } else if ["cancelled","failed","recovery_required"].contains(state) {
+                            Button("Retry") { model.send([["command":"retry", "job":id]]) }
+                        }
+                    }
+                    if let total = job["total_files"] as? Double, let files = job["processed_files"] as? Double {
+                        ProgressView(value: files, total: max(total, 1))
+                        Text("\(Int(files)) of \(Int(total)) entries · \(ByteCountFormatter.string(fromByteCount: job["processed_bytes"] as? Int64 ?? 0, countStyle: .file)) copied")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let error = job["error"] as? String { Text(error).font(.caption).foregroundStyle(.secondary) }
+                    if state == "running", let path = job["current"] as? String {
+                        Text(path).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                    }
+                    DisclosureGroup("File Activity", isExpanded: Binding(
+                        get: { operationFiles[id] != nil },
+                        set: { open in
+                            if open {
+                                operationFiles[id] = []
+                                model.send([["command":"job_details", "job":id]]) { operationFiles[id] = $0 as? [Record] ?? [] }
+                            } else { operationFiles[id] = nil }
+                        })) {
+                            if let files = operationFiles[id], files.isEmpty { Text("No completed file transfers recorded.").font(.caption) }
+                            ForEach((operationFiles[id] ?? []).indices, id: \.self) { index in
+                                Text(operationFiles[id]?[index]["path"] as? String ?? "").lineLimit(1).font(.caption)
+                            }
+                        }.font(.caption).foregroundStyle(.secondary)
+                }.padding(.vertical, 5)
+            }
+        }.listStyle(.inset)
+        }
+        }
+    }
+
+    private var settings: some View {
+        SettingsWorkspace(original: model.status["preferences"] as? Record ?? [:],
+                          available: !model.status.isEmpty) { category in
+            settingsActions(category)
+        } save: { value, onFailure, completion in
+            model.send([["command":"preferences","value":value]], onFailure: onFailure) { _ in completion() }
+        }
+    }
+
+    /// Render settings that act directly on storage or the service.
+    @ViewBuilder private func settingsActions(_ category: SettingsCategory) -> some View {
+        switch category {
+        case .storage:
+            Form {
+            SwiftUI.Section("Dropbox") {
+                if let root = environment?["dropbox"] as? String { LabeledContent("Local folder", value: root) }
+                if let bytes = model.status["free_bytes"] as? Int64 {
+                    LabeledContent("Free local space", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                }
+                if environment == nil, let root = model.status["discovered"] as? String {
+                    Button("Use Detected Dropbox") { configure(URL(fileURLWithPath: root)) }.buttonStyle(BrandPrimaryButton())
+                }
+                Button("Choose Folder…") { choose(folder: true, then: configure) }
+                if let root = environment?["dropbox"] as? String, let namespace = environment?["namespace"] as? String {
+                    LabeledContent("Managed directory", value: namespace)
+                    Button("Change Managed Directory…") {
+                        enter("Change managed directory", label: "Dropbox-relative directory", kind: .relative) { value in
+                            model.send([["command":"configure","dropbox":root,"namespace":value]])
+                        }
+                    }.disabled(!model.items.isEmpty)
+                }
+            }
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
+        case .service:
+            Form {
+            SwiftUI.Section {
+                let paused = model.status["paused"] as? Bool ?? false
+                Button(paused ? "Resume Queue" : "Pause Queue") { model.send([["command":"pause", "paused":!paused]]) }
+                if model.status["battery_paused"] as? Bool == true {
+                    Label("Processing paused on battery", systemImage: "battery.50")
+                }
+                Menu("Login Startup") {
+                    Button("Enable at Login") { model.login(true) }
+                    Button("Disable at Login") { model.login(false) }
+                }
+            }
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
+        case .recovery:
+            Form {
+            SwiftUI.Section {
+                if model.status["configuration_changed"] as? Bool == true {
+                    Label("Review the Dropbox configuration revision", systemImage: "exclamationmark.icloud")
+                }
+                Text("Imported items stay suspended until you review their paths and activate them.").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Button("Review Dropbox Configuration…") { reviewRecovery(nil) }
+                    Button("Import File…") {
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.json]
+                        panel.begin { if $0 == .OK, let url = panel.url { reviewRecovery(url) } }
+                    }
+                    Button("Export Configuration File…") {
+                        let panel = NSSavePanel()
+                        panel.allowedContentTypes = [.json]
+                        panel.nameFieldStringValue = "DropBoxMate Configuration.json"
+                        panel.begin { if $0 == .OK, let url = panel.url {
+                            model.send([["command":"export_configuration", "file":url.path]])
+                        } }
+                    }
+                }.disabled(environment == nil)
+            }
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
+        case .diagnostics:
+            Form {
+            SwiftUI.Section {
+                if let version = model.status["version"] as? String { LabeledContent("Service version", value:version) }
+                if let device = model.status["device"] as? String {
+                    LabeledContent("This Mac’s device identifier", value:device).textSelection(.enabled)
+                }
+                Button("Show Local Operational State") {
+                    let state = ProcessInfo.processInfo.environment["DROPBOXMATE_STATE_DIR"] ??
+                        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/DropBoxMate").path
+                    NSWorkspace.shared.open(URL(fileURLWithPath:state))
+                }
+            }
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
+        default:
+            EmptyView()
+        }
+    }
+
+    /// Open the recovery wizard using the exact reviewed revision.
+    private func reviewRecovery(_ file: URL?) {
+        var command: Record = ["command":"inspect_configuration"]
+        if let file { command["file"] = file.path }
+        model.send([command]) { response in
+            if let manifest = response as? Record {
+                recovery = RecoveryDraft(file: file, manifest: manifest,
+                    conflicting: !model.items.isEmpty && model.status["configuration_changed"] as? Bool == true)
+            }
+        }
+    }
+
+    /// Prepare a storage draft from the native picker, manual path or drag and drop.
+    private func begin(_ url: URL) {
+        guard let root = environment?["dropbox"] as? String else { section = .settings; return }
+        let path = url.standardizedFileURL.path
+        let name = url.lastPathComponent
+        let inside = path.hasPrefix(root + "/")
+        let defaults = model.status["preferences"] as? Record ?? [:]
+        var value = Draft(path: path, name: name, destination: inside ? String(path.dropFirst(root.count + 1)) : name,
+                          mode: inside ? "reference" : "backup")
+        value.deletion = defaults["default_deletion"] as? String ?? "preserve"
+        value.retentionDays = String(defaults["default_retention_days"] as? Int ?? 30)
+        value.exclusions = (defaults["default_exclusions"] as? [String] ?? []).joined(separator: ", ")
+        draft = value
+    }
+
+    /// Edit preferences while keeping the registered source and destination.
+    private func edit(_ item: Record) {
+        let schedule = item["schedule"] as? Record ?? [:]
+        var value = Draft(path: item["source"] as? String ?? "", name: item["name"] as? String ?? "",
+            destination: item["destination"] as? String ?? "", mode: item["mode"] as? String ?? "backup")
+        value.id = item["id"] as? String ?? value.id
+        value.editing = true
+        value.advanced = true
+        value.schedule = schedule["kind"] as? String ?? "manual"
+        value.catchUp = schedule["catch_up"] as? Bool ?? true
+        value.seconds = String(schedule["seconds"] as? Int ?? 3600)
+        value.deletion = item["deletion"] as? String ?? "preserve"
+        value.retentionDays = String((item["retention_seconds"] as? Int ?? 2_592_000) / 86400)
+        value.exclusions = (item["exclusions"] as? [String] ?? []).joined(separator: ",")
+        value.notifications = item["notifications"] as? Bool ?? true
+        draft = value
+    }
+
+    /// Present the draft and explicit confirmation before registration.
+    private func setup(_ value: Draft) -> some View {
+        SetupView(value: value, names: names) { draft, onFailure in
+            let interval = ["hourly":3600,"daily":86400,"weekly":604800][draft.schedule] ?? Int(draft.seconds) ?? 0
+            let schedule: Record = ["hourly","daily","weekly","interval"].contains(draft.schedule)
+                ? ["kind":"interval", "seconds":interval, "catch_up":draft.catchUp] : ["kind":draft.schedule]
+            let item: Record = ["id":draft.id, "name":draft.name, "source":draft.mode == "reference" ? NSNull() as Any : draft.path,
+                                 "destination":draft.destination, "mode":draft.mode, "schedule":schedule, "deletion":draft.deletion,
+                                 "notifications":draft.notifications,
+                                 "retention_seconds":min(max(Int(draft.retentionDays) ?? 30, 1), 36500) * 86400,
+                                 "exclusions":draft.exclusions.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }]
+            let requests: [Record] = draft.editing ? [["command":"update_item","item":item]] :
+                [["command":"add", "item":item], ["command":"queue", "id":draft.id, "action":["kind":"reconcile"]]]
+            model.send(requests, onFailure: onFailure) { _ in
+                self.draft = nil
+                self.model.selected = draft.id
+            }
+        } cancel: { draft = nil }
+    }
+
+    /// Configure the namespace after selecting the local Dropbox directory.
+    private func configure(_ url: URL) {
+        let namespace = ProcessInfo.processInfo.environment["DROPBOXMATE_TEST_NAMESPACE"] ?? "DropBoxMate"
+        model.send([["command":"configure", "dropbox":url.path, "namespace":namespace]])
+    }
+
+    /// Review the service plan before queueing it.
+    private func plan(_ id: String, _ action: Record) {
+        model.send([["command":"plan", "id":id, "action":action]]) { result in
+            let plan = result as? Record ?? [:]
+            var message = plan["effects"] as? String ?? ""
+            if let target = action["target"] as? String {
+                message += "\n\nLocal destination: " + target
+            } else if let source = plan["source"] as? String {
+                message += "\n\nLocal: " + source
+            }
+            if let destination = plan["destination"] as? String { message += "\nDropbox: " + destination }
+            if let bytes = plan["estimated_bytes"] as? Int64 {
+                message += "\n\nEstimated logical size: " + ByteCountFormatter.string(fromByteCount:bytes, countStyle:.file)
+            }
+            if plan["target_exists"] as? Bool == true {
+                model.error = "The chosen destination already exists. Choose a different local path."
+                return
+            }
+            if action["kind"] as? String == "commit_archive" { message += "\n\nConfirm that Dropbox shows the upload has completed." }
+            confirm("Review Storage Operation", message, "Queue Operation") {
+                model.send([["command":"queue", "id":id, "action":action]])
+            }
+        }
+    }
+
+    private func choose(folder: Bool, then: @escaping (URL) -> Void) {
+        let dialog = NSOpenPanel()
+        dialog.canChooseFiles = !folder
+        dialog.canChooseDirectories = true
+        dialog.allowsMultipleSelection = false
+        dialog.begin { result in if result == .OK, let url = dialog.url { then(url) } }
+    }
+
+    private func confirm(_ title: String, _ message: String, _ button: String, _ action: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        if let window = NSApp.keyWindow {
+            alert.beginSheetModal(for: window) { if $0 == .alertFirstButtonReturn { action() } }
+        }
+    }
+
+    /// Present the shared path field for a storage action.
+    private func enter(_ title: String, label: String, kind: PathInputKind, _ action: @escaping (String) -> Void) {
+        pathEntry = PathEntry(title: title, label: label, kind: kind, complete: action)
+    }
+
+}
+
+/// The sections shown in the settings workspace.
+enum SettingsCategory: String, CaseIterable, Identifiable {
+    case storage = "Storage"
+    case processing = "Processing"
+    case backup = "Backup Defaults"
+    case service = "Background Service"
+    case appearance = "Appearance"
+    case notifications = "Notifications"
+    case recovery = "Machine Recovery"
+    case diagnostics = "Diagnostics"
+
+    var id: Self { self }
+    var symbol: String {
+        switch self {
+        case .storage: return "externaldrive"
+        case .processing: return "slider.horizontal.3"
+        case .backup: return "arrow.up.doc"
+        case .service: return "gearshape"
+        case .appearance: return "circle.lefthalf.filled"
+        case .notifications: return "bell"
+        case .recovery: return "clock.arrow.circlepath"
+        case .diagnostics: return "stethoscope"
+        }
+    }
+
+    var editsPreferences: Bool {
+        switch self {
+        case .processing, .backup, .appearance, .notifications: return true
+        default: return false
+        }
+    }
+}
+
+/// One workspace for app settings, preference edits and service actions.
+struct SettingsWorkspace<Actions: View>: View {
+    let original: Record
+    let available: Bool
+    @ViewBuilder let actions: (SettingsCategory) -> Actions
+    let save: (Record, @escaping (String) -> Void, @escaping () -> Void) -> Void
+    @State private var draft: Record?
+    @State private var page: SettingsCategory? = .storage
+    @State private var pacing: String?
+    @State private var reserve: String?
+    @State private var retention: String?
+    @State private var exclusionInput: String?
+    @State private var saving = false
+    @State private var failure: String?
+    @State private var saved = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var value: Record { draft ?? original }
+    private var category: SettingsCategory { page ?? .storage }
+    private var modified: Bool { draft != nil || pacing != nil || reserve != nil || retention != nil || exclusionInput != nil }
+
+    /// Bind one typed control to the preferences payload.
+    private func binding<T>(_ key: String, _ fallback: T) -> Binding<T> {
+        Binding { value[key] as? T ?? fallback } set: {
+            var updated = value
+            updated[key] = $0
+            draft = updated
+            saved = false
+        }
+    }
+
+    /// Keep raw input visible until validation succeeds.
+    private func numeric(_ input: Binding<String?>, key: String, fallback: Int) -> Binding<String> {
+        Binding { input.wrappedValue ?? String(value[key] as? Int ?? fallback) }
+            set: { input.wrappedValue = $0 }
+    }
+
+    private var pacingText: Binding<String> { numeric($pacing, key: "transfer_mib_per_second", fallback: 0) }
+    private var reserveText: Binding<String> { numeric($reserve, key: "minimum_free_mib", fallback: 0) }
+    private var retentionText: Binding<String> { numeric($retention, key: "default_retention_days", fallback: 30) }
+    private var pacingIssue: String? { UInt64(pacingText.wrappedValue) == nil ? "Enter zero or a positive whole number." : nil }
+    private var reserveIssue: String? { UInt64(reserveText.wrappedValue) == nil ? "Enter zero or a positive whole number." : nil }
+    private var retentionIssue: String? { !(1...36500).contains(Int(retentionText.wrappedValue) ?? 0) ? "Enter between 1 and 36,500 days." : nil }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(SettingsCategory.allCases) { item in
+                        WorkspaceNavigationButton(title: item.rawValue, symbol: item.symbol, selected: category == item) {
+                            page = item
+                        }
+                    }
+                }.padding(10)
+            }.frame(width: 176).accessibilityLabel("Settings sections")
+            Divider()
+            VStack(spacing: 0) {
+                FormHeading(title: category.rawValue, symbol: category.symbol, subtitle: "")
+                    .padding(20)
+                Divider()
+                if category.editsPreferences {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            switch category {
+                            case .backup: backupDefaults
+                            case .appearance: appearance
+                            case .notifications: notifications
+                            default: processing
+                            }
+                            if let failure {
+                                Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                            }
+                        }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+                    }.disabled(!available || saving)
+                } else {
+                    actions(category)
+                }
+                if category.editsPreferences || modified {
+                    FormFooter {
+                        Button("Revert", action: reset).disabled(!modified || saving)
+                        Spacer()
+                        if saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
+                        if saved && !modified { Label("Saved", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+                        Button("Save Preferences", action: commit).buttonStyle(BrandPrimaryButton())
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(!available || !modified || saving || pacingIssue != nil || reserveIssue != nil || retentionIssue != nil)
+                    }
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.background(Brand.canvas(scheme))
+    }
+
+    private var processing: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Stepper("Concurrent jobs: \(value["concurrent_jobs"] as? Int ?? 2)",
+                    value: binding("concurrent_jobs", 2), in: 1...4)
+            Text("Jobs for the same item run in order.").font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 12) {
+                LabelledField(title: "Speed per worker", placeholder: "0", text: pacingText,
+                              issue: pacingIssue, unit: "MiB/s")
+                LabelledField(title: "Free-space reserve", placeholder: "0", text: reserveText,
+                              issue: reserveIssue, unit: "MiB")
+            }
+            Text("Set either limit to zero to turn it off.").font(.caption).foregroundStyle(.secondary)
+            Toggle("Pause processing on battery", isOn: binding("pause_on_battery", false))
+        }
+    }
+
+    private var backupDefaults: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Picker("Deleted files", selection: binding("default_deletion", "preserve")) {
+                Text("Preserve").tag("preserve")
+                Text("Move to Recovery").tag("recover")
+                Text("Retain, then move to Recovery").tag("retain")
+                Text("Mirror").tag("mirror")
+            }
+            LabelledField(title: "Default retention", placeholder: "30", text: retentionText, issue: retentionIssue, unit: "days")
+            LabelledField(title: "Default exclusions", placeholder: "*.tmp, cache/**", text: Binding(
+                get: { exclusionInput ?? (value["default_exclusions"] as? [String] ?? []).joined(separator: ", ") },
+                set: { exclusionInput = $0 }))
+        }
+    }
+
+    private var appearance: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Appearance").font(.subheadline.weight(.semibold))
+            FormChoices(options: [("system", "Match Mac"), ("light", "Light"), ("dark", "Dark")],
+                        choice: binding("appearance", "system"))
+        }
+    }
+
+    private var notifications: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Send operation notifications", isOn: binding("notifications", true))
+            Text("macOS controls notification permission for the DropBoxMate menu bar companion.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    /// Reset unsaved editing state while preserving saved preferences.
+    private func reset() {
+        draft = nil
+        pacing = nil
+        reserve = nil
+        retention = nil
+        exclusionInput = nil
+        failure = nil
+    }
+
+    /// Send only validated values to the service.
+    private func commit() {
+        guard let speed = UInt64(pacingText.wrappedValue), let space = UInt64(reserveText.wrappedValue),
+              let retention = Int(retentionText.wrappedValue), (1...36500).contains(retention) else { return }
+        var value = self.value
+        value["transfer_mib_per_second"] = speed
+        value["minimum_free_mib"] = space
+        value["default_retention_days"] = retention
+        if let exclusionInput {
+            value["default_exclusions"] = exclusionInput.components(separatedBy: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        saving = true
+        failure = nil
+        save(value, { error in
+            saving = false
+            failure = error
+        }, {
+            saving = false
+            reset()
+            saved = true
+        })
+    }
+}
+
+/// Reviews portable definitions first, then offers individual mapping and restore actions.
+struct RecoveryView: View {
+    let draft: RecoveryDraft
+    @ObservedObject var model: StorageModel
+    let close: () -> Void
+    @State private var imported = false
+    @State private var selected: String?
+    @State private var path = ""
+    @State private var restorePlan: Record?
+    @State private var working = false
+    @State private var otherRevision: Record?
+    private var items: [Record] { draft.manifest["items"] as? [Record] ?? [] }
+    private var selection: Record? { items.first { $0["id"] as? String == selected } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            FormHeading(title: imported ? "Map Items on This Mac" : "Review Portable Configuration",
+                        symbol: "clock.arrow.circlepath",
+                        subtitle: imported ? "Choose an item to map its path, restore its contents or activate its schedule." :
+                            "Review the definitions before importing. New and changed items begin suspended.")
+            List(selection: $selected) {
+                ForEach(items.indices, id: \.self) { index in
+                    let item = items[index]
+                    VStack(alignment: .leading) {
+                        Text(item["name"] as? String ?? "Untitled item")
+                        Text(item["source"] as? String ?? item["destination"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
+                    }.tag(item["id"] as? String ?? "")
+                }
+            }.frame(height: 175)
+            if !imported, let revisions = model.status["divergent_revisions"] as? [String], !revisions.isEmpty {
+                Menu("Inspect Other Published Revisions") {
+                    ForEach(revisions, id: \.self) { revision in
+                        Button(String(revision.prefix(8))) {
+                            model.send([["command":"inspect_configuration","revision":revision]]) { otherRevision = $0 as? Record }
+                        }
+                    }
+                }
+                if let otherRevision, let otherItems = otherRevision["items"] as? [Record] {
+                    Text("Other revision: " + otherItems.compactMap { $0["name"] as? String }.joined(separator: ", "))
+                        .font(.caption).textSelection(.enabled)
+                }
+            }
+            if imported, let item = selection, let id = item["id"] as? String {
+                LabelledField(title: "Local path", placeholder: "/Users/…", text: $path,
+                              symbol: "folder", issue: PathInputKind.absolute.issue(for: path))
+                    .onChange(of: path) { _ in restorePlan = nil }
+                HStack {
+                    Button("Save Mapping") { model.send([["command":"enable", "id":id, "enabled":false, "source_override":path]]) }
+                    Button("Activate") { model.send([["command":"enable", "id":id, "enabled":true, "source_override":path]]) }
+                    Button("Review Restore…") {
+                        model.send([["command":"plan", "id":id, "action":["kind":"restore", "target":path]]]) {
+                            restorePlan = $0 as? Record
+                        }
+                    }
+                }.disabled(!path.hasPrefix("/"))
+                if let restorePlan, let target = (restorePlan["action"] as? Record)?["target"] as? String {
+                    let bytes = restorePlan["estimated_bytes"] as? Int64
+                    Text(bytes.map { "Estimated restore size: " + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Estimated restore size unavailable.")
+                    Text(target).font(.caption).foregroundStyle(.secondary)
+                    Button("Queue Verified Restore") {
+                        model.send([["command":"queue", "id":id, "action":["kind":"restore", "target":target]]])
+                        self.restorePlan = nil
+                    }.disabled(restorePlan["target_exists"] as? Bool == true)
+                    if restorePlan["target_exists"] as? Bool == true { Text("Choose a new path. This destination contains files.") }
+                }
+            }
+            if !model.error.isEmpty { Text(model.error).foregroundStyle(.red).textSelection(.enabled) }
+            HStack {
+                Button(imported ? "Done" : "Cancel", action: close).keyboardShortcut(.cancelAction)
+                Spacer()
+                if !imported {
+                    if draft.conflicting { Button("Publish This Mac’s Definitions") { apply(keepLocal: true) } }
+                    Button(draft.conflicting ? "Use Reviewed Dropbox Revision" : "Import Suspended") {
+                        apply(keepLocal: false)
+                    }.buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
+                }
+            }.disabled(working)
+        }.padding(24).frame(width: 620)
+        .onChange(of: selected) { _ in
+            path = ""
+            restorePlan = nil
+        }
+        .onChange(of: model.error) { _ in working = false }
+    }
+
+    /// Apply only the revision shown by the wizard.
+    private func apply(keepLocal: Bool) {
+        guard let revision = draft.manifest["revision"] as? String else { return }
+        working = true
+        var request: Record = ["command":"recover_configuration", "revision":revision, "keep_local":keepLocal]
+        if let file = draft.file { request["file"] = file.path }
+        model.send([request]) { _ in
+            working = false
+            if keepLocal { close() } else { imported = true }
+        }
+    }
+}
+
+/// Lets the user select a policy, review its effects and register the item.
+struct SetupView: View {
+    @State var value: Draft
+    let names: [String: String]
+    let save: (Draft, @escaping (String) -> Void) -> Void
+    let cancel: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var saving = false
+    @State private var failure: String?
+
+    private let symbols = ["backup":"arrow.up.doc", "sync":"arrow.triangle.2.circlepath",
+                           "linked":"link", "archive":"archivebox", "reference":"cloud"]
+    private let summaries = ["backup":"Keep a copy of local changes.", "sync":"Keep both locations in sync.",
+                             "linked":"Work from one managed location.", "archive":"Store a verified archive.",
+                             "reference":"Use an existing Dropbox item."]
+    private let schedules = ["manual":"Manually", "continuous":"When files change", "startup":"At service startup",
+                             "hourly":"Hourly", "daily":"Daily", "weekly":"Weekly", "interval":"Custom interval"]
+    private var effect: String {
+        switch value.mode {
+        case "backup": return "Keep the original and copy changes into Dropbox."
+        case "sync": return "Maintain both copies and preserve independently changed versions for review."
+        case "linked": return "Replace the original path with a symbolic link after verifying the copy. Keep a retained original for recovery."
+        case "archive": return "Keep the original until you confirm Dropbox has uploaded the verified archive."
+        default: return "Register this Dropbox location so you can restore copies when needed."
+        }
+    }
+    private var nameIssue: String? {
+        value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Enter a name." : nil
+    }
+    private var destinationIssue: String? {
+        value.destination.isEmpty ? "Enter a Dropbox destination." : PathInputKind.relative.issue(for: value.destination)
+    }
+    private var intervalIssue: String? {
+        value.schedule == "interval" && (Int(value.seconds) ?? 0) < 1 ? "Enter a positive number of seconds." : nil
+    }
+    private var retentionIssue: String? {
+        value.mode == "backup" && value.deletion == "retain" && !(1...36500).contains(Int(value.retentionDays) ?? 0)
+            ? "Enter between 1 and 36,500 days." : nil
+    }
+    private var valid: Bool {
+        [nameIssue, destinationIssue, intervalIssue, retentionIssue].allSatisfy { $0 == nil }
+    }
+    private var policySymbol: String { symbols[value.mode] ?? "folder" }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 19) {
+                    FormHeading(
+                        title: value.preview ? "Review Storage Policy" : value.editing ? "Edit Storage Policy" : "Add Managed Item",
+                        symbol: value.preview ? "checklist" : "folder.badge.plus",
+                        subtitle: value.preview ? "" : "Choose what DropBoxMate should do with this item."
+                    )
+                    if !value.path.isEmpty {
+                        Label(value.path, systemImage: "folder")
+                            .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                            .lineLimit(2).textSelection(.enabled)
+                    }
+                    if value.preview { review } else { fields }
+                    if let failure {
+                        Label(failure, systemImage: "exclamationmark.circle.fill")
+                            .foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }.padding(24)
+            }
+            FormFooter {
+                Button(value.preview ? "Back" : "Cancel") {
+                    failure = nil
+                    if value.preview { value.preview = false } else { cancel() }
+                }.keyboardShortcut(.cancelAction).disabled(saving)
+                Spacer()
+                if saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
+                Button(value.preview ? (value.editing ? "Save Changes" : "Confirm and Queue") : "Review Policy") {
+                    if value.preview {
+                        saving = true
+                        failure = nil
+                        save(value) { error in
+                            saving = false
+                            failure = error
+                        }
+                    } else {
+                        value.preview = true
+                    }
+                }.buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
+                    .disabled(!valid || saving)
+            }
+        }.frame(width: 590, height: value.preview ? 416 : (value.advanced ? 580 : 476))
+            .background(Brand.canvas(scheme)).interactiveDismissDisabled(saving)
+    }
+
+    private var fields: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if !value.editing && value.mode != "reference" {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Storage policy").font(.subheadline.weight(.semibold))
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        ForEach(["backup", "sync", "linked", "archive"], id: \.self) { policy in policyOption(policy) }
+                    }
+                }
+            } else {
+                Label(names[value.mode] ?? value.mode, systemImage: policySymbol)
+                    .font(.headline).foregroundStyle(Brand.accent)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                LabelledField(title: "Name", placeholder: "Design files", text: $value.name, issue: nameIssue)
+                LabelledField(title: "Dropbox destination", placeholder: "Projects/Design", text: $value.destination,
+                              symbol: "folder", issue: destinationIssue)
+                    .disabled(value.editing)
+            }
+            DisclosureGroup("Scheduling and file rules", isExpanded: $value.advanced) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("Run backup", selection: $value.schedule) {
+                        ForEach(["manual","continuous","startup","hourly","daily","weekly","interval"], id: \.self) {
+                            Text(schedules[$0] ?? $0).tag($0)
+                        }
+                    }
+                    if value.schedule == "interval" {
+                        LabelledField(title: "Interval", placeholder: "3600", text: $value.seconds, issue: intervalIssue, unit: "seconds")
+                    }
+                    if ["hourly","daily","weekly","interval"].contains(value.schedule) { Toggle("Catch up after downtime", isOn: $value.catchUp) }
+                    if value.mode == "backup" {
+                        Picker("Deleted files", selection: $value.deletion) {
+                            Text("Preserve").tag("preserve")
+                            Text("Move to Recovery").tag("recover")
+                            Text("Retain, then move to Recovery").tag("retain")
+                            Text("Mirror deletions").tag("mirror")
+                        }
+                        if value.deletion == "retain" {
+                            LabelledField(title: "Retention period", placeholder: "30", text: $value.retentionDays, issue: retentionIssue, unit: "days")
+                        }
+                    }
+                    Toggle("Send notifications for this item", isOn: $value.notifications)
+                    LabelledField(title: "Exclusion patterns", placeholder: "*.tmp, cache/**", text: $value.exclusions)
+                    Text("Separate multiple patterns with commas.").font(.caption).foregroundStyle(.secondary)
+                }.padding(.top, 12)
+            }
+        }
+        .onAppear {
+            if intervalIssue != nil || retentionIssue != nil { value.advanced = true }
+        }
+    }
+
+    private func policyOption(_ policy: String) -> some View {
+        let selected = value.mode == policy
+        return Button {
+            value.mode = policy
+        } label: {
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: symbols[policy] ?? "folder").frame(width: 18).foregroundStyle(Brand.accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(names[policy] ?? policy).font(.subheadline.weight(.semibold))
+                    Text(summaries[policy] ?? "").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 1)
+                if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(Brand.accent).accessibilityHidden(true) }
+            }
+            .padding(10).frame(maxWidth: .infinity, minHeight: 61, alignment: .leading)
+            .background(selected ? Brand.accent.opacity(0.1) : Color(nsColor: .controlBackgroundColor),
+                        in: RoundedRectangle(cornerRadius: 9))
+            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(selected ? Brand.accent : Brand.border(scheme)) }
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private var review: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            LabeledContent("Name", value: value.name)
+            LabeledContent("Policy", value: names[value.mode] ?? value.mode)
+            LabeledContent("Dropbox destination", value: value.destination)
+            LabeledContent("Schedule", value: value.schedule == "interval" ? "Every \(value.seconds) seconds" :
+                            (schedules[value.schedule] ?? value.schedule))
+            if !value.exclusions.isEmpty { LabeledContent("Exclusions", value: value.exclusions) }
+            Divider()
+            Label(effect, systemImage: policySymbol).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(Brand.accent)
+        }.padding(16)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
+            .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Brand.border(scheme)) }
+    }
+}
+
+extension Notification.Name {
+    static let openDropBoxMateSettings = Self("DropBoxMate.openSettings")
+}
+
+/// Activate the main window for launches from Finder or the menu bar helper.
+final class DesktopDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+@main
+struct DropBoxMateApp: App {
+    @NSApplicationDelegateAdaptor(DesktopDelegate.self) private var delegate
+    var body: some Scene {
+        Window("DropBoxMate", id: "main") { DesktopView() }
+            .defaultSize(width: 920, height: 650)
+            .windowStyle(.titleBar)
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") {
+                        NotificationCenter.default.post(name: .openDropBoxMateSettings, object: nil)
+                    }.keyboardShortcut(",", modifiers: .command)
+                }
+            }
+    }
+}

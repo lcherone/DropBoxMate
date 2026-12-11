@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Exercise the installed service against an isolated namespace in the real Dropbox."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import uuid
+
+
+def main():
+    """Run storage, recovery, watcher, scheduling and job scenarios."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    parser.add_argument("dropbox", type=Path)
+    args = parser.parse_args()
+    bins = args.app.resolve() / "Contents/MacOS"
+    dropbox = args.dropbox.resolve(strict=True)
+    assert (dropbox / "DropBoxMate").is_dir()
+    namespace = Path("DropBoxMate") / f".integration-{uuid.uuid4()}"
+    root = dropbox / namespace
+    root.mkdir()
+    processes = []
+    try:
+        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="dbm-") as temp:
+            local = Path(temp)
+            state_a = local / "a"
+            state_b = local / "b"
+
+            def call(state, command, ok=True, **kwargs):
+                """Send one request and assert its expected exit status."""
+                env = {**os.environ, "DROPBOXMATE_STATE_DIR": str(state)}
+                request = json.dumps({"command": command, **kwargs})
+                result = subprocess.run([bins / "dropboxmate-cli", request], env=env, text=True, capture_output=True)
+                assert (result.returncode == 0) == ok, (request, result.stderr, result.stdout)
+                return json.loads(result.stdout) if ok else result.stderr
+
+            def start(state):
+                """Start a packaged service process and wait for its socket."""
+                env = {**os.environ, "DROPBOXMATE_STATE_DIR": str(state)}
+                process = subprocess.Popen([bins / "dropboxmate-service"], env=env)
+                processes.append(process)
+                for _ in range(100):
+                    assert process.poll() is None
+                    ready = subprocess.run([bins / "dropboxmate-cli", "status"], env=env, capture_output=True)
+                    if ready.returncode == 0:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError("Service did not become ready")
+                return process
+
+            def wait(predicate, description, interval=.1):
+                """Wait for a bounded asynchronous condition."""
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    if value := predicate():
+                        return value
+                    time.sleep(interval)
+                raise AssertionError(description)
+
+            def configure(state):
+                """Select the existing Dropbox directory and the test namespace."""
+                return call(state, "configure", dropbox=str(dropbox), namespace=str(namespace))
+
+            def add(name, mode, source=None, destination=None, deletion="preserve", schedule=None, exclusions=(), retention_seconds=None):
+                """Register a fixture item using the normal client protocol."""
+                item = dict(id=str(uuid.uuid4()), name=name, source=str(source) if source else None,
+                            destination=str(destination or name), mode=mode, deletion=deletion,
+                            schedule=schedule or {"kind": "manual"}, exclusions=list(exclusions), retention_seconds=retention_seconds)
+                call(state_a, "add", item=item)
+                return item["id"]
+
+            def job(id_, kind="reconcile", outcome="completed", **fields):
+                """Plan, queue and await a durable job."""
+                action = {"kind": kind, **fields}
+                assert call(state_a, "plan", id=id_, action=action)["effects"]
+                number = call(state_a, "queue", id=id_, action=action)
+                row = wait(lambda: next((row for row in call(state_a, "jobs") if row["id"] == number
+                                        and row["state"] not in ("queued", "running")), None), f"job {number}")
+                assert row["state"] == outcome, row
+                return row
+
+            def directory(name):
+                """Make an isolated local source directory."""
+                path = local / name
+                path.mkdir()
+                return path
+
+            def put(path, content):
+                """Write a synthetic fixture."""
+                path.write_text(content, encoding="utf-8")
+
+            first = start(state_a)
+            assert Path(call(state_a, "status")["discovered"]).samefile(dropbox)
+            assert configure(state_a)["portable_configuration"] is False
+            backup = directory("backup")
+            put(backup / "résumé.txt", "first")
+            put(backup / ".hidden", "hidden")
+            put(backup / "ignored.tmp", "omit")
+            (backup / "empty").mkdir()
+            identifier = add("backup", "backup", backup, exclusions=["*.tmp"])
+            first_job = job(identifier)
+            assert call(state_a, "job_details", job=first_job["id"])
+            destination = root / "Managed/backup"
+            assert (destination / "résumé.txt").read_text() == "first"
+            assert (destination / ".hidden").read_text() == "hidden"
+            assert (destination / "empty").is_dir()
+            assert not (destination / "ignored.tmp").exists()
+            put(backup / "résumé.txt", "second")
+            job(identifier)
+            assert (destination / "résumé.txt").read_text() == "second"
+            assert next((root / "Recovery" / identifier).glob("*/résumé.txt")).read_text() == "first"
+            (backup / "résumé.txt").unlink()
+            job(identifier)
+            assert (destination / "résumé.txt").exists()
+            job(identifier, "verify")
+            existing = local / "restore"
+            job(identifier, "restore", target=str(existing))
+            job(identifier, "restore", "failed", target=str(existing))
+            assert (existing / "résumé.txt").read_text() == "second"
+            assert "overlap" in call(state_a, "add", ok=False, item=dict(id=str(uuid.uuid4()), name="nested",
+                source=str(backup / "subfolder"), mode="backup", destination="nested")).lower()
+            for policy in ("recover", "mirror"):
+                source = directory(policy)
+                put(source / "deleted", "fixture")
+                id_ = add(policy, "backup", source, deletion=policy)
+                job(id_)
+                (source / "deleted").unlink()
+                job(id_)
+                assert not (root / "Managed" / policy / "deleted").exists()
+                assert (root / "Recovery" / id_).exists() == (policy == "recover")
+                source.rename(local / f"missing-{policy}")
+                job(id_, outcome="failed")
+            retained = directory("retained")
+            put(retained / "deleted", "retained")
+            id_retained = add("retained", "backup", retained, deletion="retain", retention_seconds=2)
+            job(id_retained)
+            (retained / "deleted").unlink()
+            job(id_retained)
+            retained_copy = root / "Managed/retained/deleted"
+            assert retained_copy.exists()
+            time.sleep(2)
+            job(id_retained)
+            assert not retained_copy.exists()
+            assert next((root / "Recovery" / id_retained).glob("*/deleted")).read_text() == "retained"
+            print("PASS backup, exclusions, versions, timed retention, deletion policies, restore and unavailable source", flush=True)
+
+            sync = directory("sync")
+            put(sync / "shared", "initial")
+            id_sync = add("sync", "sync", sync)
+            job(id_sync)
+            sync_remote = root / "Managed/sync/shared"
+            put(sync_remote, "cloud edit")
+            job(id_sync)
+            assert (sync / "shared").read_text() == "cloud edit"
+            for choice in ("local", "dropbox", "both", "manual"):
+                put(sync / "shared", f"local-{choice}")
+                put(sync_remote, f"dropbox-{choice}")
+                job(id_sync)
+                conflict, = call(state_a, "conflicts", id=id_sync)
+                assert Path(conflict["versions"]["preserved"]).read_text() == f"dropbox-{choice}"
+                if choice == "manual":
+                    job(id_sync, "resolve", "failed", path="shared", choice=choice)
+                    put(sync / "shared", "manually reconciled")
+                    put(sync_remote, "manually reconciled")
+                job(id_sync, "resolve", path="shared", choice=choice)
+                assert (sync / "shared").read_text() == sync_remote.read_text()
+                assert not call(state_a, "conflicts", id=id_sync)
+            sync_remote.unlink()
+            (sync / "dir").mkdir()
+            put(sync / "dir/nested", "nested")
+            job(id_sync)
+            assert (root / "Managed/sync/dir/nested").exists()
+            shutil.rmtree(sync / "dir")
+            job(id_sync)
+            assert not (root / "Managed/sync/dir").exists()
+            assert not (sync / "shared").exists()
+            job(id_sync, "transition", mode="backup")
+            print("PASS two-way sync, conflict choices, recoverable deletion and transition", flush=True)
+
+            link = directory("link")
+            put(link / "image", "image")
+            id_link = add("link", "linked", link)
+            job(id_link)
+            assert link.is_symlink() and (link / "image").read_text() == "image"
+            link.unlink()
+            job(id_link)
+            assert link.is_symlink()
+            retained_link = link.with_name(f".dropboxmate-original-{id_link}")
+            assert retained_link.exists()
+            job(id_link, "release_linked_original")
+            assert not retained_link.exists()
+            job(id_link, "unlink")
+            assert link.is_dir() and not link.is_symlink()
+            assert (link / "image").read_text() == "image"
+            assert (root / "Managed/link/image").read_text() == "image"
+            link_remove = directory("link-remove")
+            put(link_remove / "file", "keep Dropbox copy")
+            remove_identifier = add("link-remove", "linked", link_remove)
+            job(remove_identifier)
+            job(remove_identifier, "unmanage", remove_link=True, restore_original=False)
+            assert not os.path.lexists(link_remove) and (root / "Managed/link-remove/file").exists()
+            print("PASS linked storage, retained-copy release, link removal and verified reversal", flush=True)
+
+            archive = directory("archive")
+            put(archive / "record", "archive")
+            id_archive = add("archive", "archive", archive)
+            job(id_archive)
+            assert archive.exists()
+            job(id_archive, "commit_archive", "failed", cloud_confirmed=False)
+            put(archive / "record", "changed")
+            job(id_archive, "commit_archive", "failed", cloud_confirmed=True)
+            assert (archive / "record").read_text() == "changed"
+            job(id_archive)
+            job(id_archive, "commit_archive", cloud_confirmed=True)
+            assert not archive.exists()
+            job(id_archive, "commit_archive", cloud_confirmed=True)
+            assert not archive.exists()
+            job(id_archive, "transition", mode="backup")
+            assert (archive / "record").read_text() == "changed"
+            reference_path = root / "reference.txt"
+            put(reference_path, "Dropbox only")
+            id_ref = add("reference", "reference", destination=namespace / "reference.txt")
+            job(id_ref)
+            job(id_ref, "restore", target=str(local / "reference-copy"))
+            assert (local / "reference-copy").read_text() == "Dropbox only"
+            second_reference = root / "second-reference.txt"
+            put(second_reference, "remapped")
+            job(id_ref, "remap_reference", destination=str(namespace / second_reference.name))
+            converted = local / "converted-reference.txt"
+            job(id_ref, "convert_reference", mode="backup", target=str(converted), destination="converted-reference.txt")
+            assert converted.read_text() == "remapped"
+            assert (root / "Managed/converted-reference.txt").read_text() == "remapped"
+            call(state_a, "remove", id=id_ref)
+            assert reference_path.read_text() == "Dropbox only"
+            assert second_reference.read_text() == "remapped"
+            print("PASS cloud-confirmation guard, archive recovery, reference and unmanage", flush=True)
+
+            paced = []
+            for number in range(2):
+                source = directory(f"paced-{number}")
+                (source / "payload").write_bytes(b"x" * (4 * 1024 * 1024))
+                paced.append(add(f"paced-{number}", "backup", source))
+            preferences = call(state_a, "status")["preferences"]
+            assert preferences["concurrent_jobs"] == 2
+            call(state_a, "preferences", value=dict(preferences, transfer_mib_per_second=1))
+            paced_jobs = [call(state_a, "queue", id=id_, action={"kind":"reconcile"}) for id_ in paced]
+            def paced_running():
+                """Check for concurrent execution and report early job failures."""
+                rows = [row for row in call(state_a, "jobs") if row["id"] in paced_jobs]
+                assert all(row["state"] not in ("failed", "recovery_required") for row in rows), rows
+                return len(rows) == len(paced_jobs) and all(row["state"] == "running" for row in rows)
+
+            wait(paced_running, "independent transfers never ran in parallel")
+            call(state_a, "pause", paused=True)
+            wait(lambda: all(any(row["id"] == id_ and row["state"] == "paused" for row in call(state_a, "jobs"))
+                             for id_ in paced_jobs), "active transfers did not pause")
+            call(state_a, "cancel", job=paced_jobs[0])
+            wait(lambda: any(row["id"] == paced_jobs[0] and row["state"] == "cancelled" for row in call(state_a, "jobs")),
+                 "paused transfer did not cancel")
+            call(state_a, "pause", paused=False)
+            wait(lambda: any(row["id"] == paced_jobs[1] and row["state"] == "completed" for row in call(state_a, "jobs")),
+                 "paused transfer did not resume")
+            call(state_a, "preferences", value={"minimum_free_mib": 1_000_000_000})
+            payload = directory("reserve")
+            put(payload / "file", "reserve")
+            reserve = add("reserve", "backup", payload)
+            assert "reserve" in job(reserve, outcome="failed")["error"]
+            call(state_a, "preferences", value={})
+            job(reserve)
+            assert (root / "Managed/reserve/file").read_text() == "reserve"
+            print("PASS bounded parallel operations, live pause and cancellation, transfer pacing and disk reserve", flush=True)
+
+            volume = directory("volume")
+            for number in range(512):
+                child = volume / f"group-{number // 32}"
+                child.mkdir(exist_ok=True)
+                put(child / f"file-{number}", f"entry {number}")
+            with (volume / "sparse").open("wb") as sparse:
+                sparse.seek(256 * 1024 * 1024 - 1)
+                sparse.write(b"!")
+            put(volume / "hard-link-original", "hard link")
+            os.link(volume / "hard-link-original", volume / "hard-link-sibling")
+            subprocess.run(["/usr/bin/xattr", "-w", "local.dropboxmate.test", "extended attribute", volume / "hard-link-original"], check=True)
+            volume_id = add("volume", "backup", volume)
+            volume_job = job(volume_id)
+            volume_copy = root / "Managed/volume"
+            assert len(list(volume_copy.glob("group-*/*"))) == 512
+            assert (volume_copy / "sparse").stat().st_size == 256 * 1024 * 1024
+            assert (volume_copy / "sparse").stat().st_blocks * 512 < 4 * 1024 * 1024
+            assert subprocess.check_output(["/usr/bin/xattr", "-p", "local.dropboxmate.test", volume_copy / "hard-link-original"]).strip() == b"extended attribute"
+            assert (volume_copy / "hard-link-original").stat().st_ino == (volume_copy / "hard-link-sibling").stat().st_ino
+            assert volume_job["total_bytes"] >= 256 * 1024 * 1024
+            volume_record = next(row for row in call(state_a, "list") if row["item"]["id"] == volume_id)
+            definition = volume_record["item"]
+            definition["name"] = "Volume policy edited"
+            definition["notifications"] = False
+            assert call(state_a, "update_item", item=definition)["item"]["name"] == "Volume policy edited"
+            print("PASS 512-file tree, 256 MiB sparse file, hard links, extended attributes and policy edits", flush=True)
+
+            watch = directory("watch")
+            put(watch / "first", "watch")
+            add("watch", "backup", watch, schedule={"kind": "continuous"})
+            time.sleep(3)
+            put(watch / "change", "watcher")
+            wait(lambda: (root / "Managed/watch/change").exists(), "filesystem watcher did not copy")
+            put(watch / "change", "incremental watcher")
+            wait(lambda: (root / "Managed/watch/change").read_text() == "incremental watcher",
+                 "watcher did not reconcile the modified file")
+            assert any(row["action"]["kind"] == "incremental" for row in call(state_a, "jobs"))
+            periodic = directory("periodic")
+            put(periodic / "file", "timer")
+            add("periodic", "backup", periodic, schedule={"kind": "interval", "seconds": 2, "catch_up": True})
+            wait(lambda: (root / "Managed/periodic/file").exists(), "scheduled backup did not run")
+            startup = directory("startup")
+            put(startup / "file", "startup")
+            add("startup", "backup", startup, schedule={"kind": "startup"})
+            call(state_a, "pause", paused=True)
+            action = {"kind": "verify"}
+            cancelled = call(state_a, "queue", id=identifier, action=action)
+            call(state_a, "cancel", job=cancelled)
+            call(state_a, "retry", job=cancelled)
+            first.terminate()
+            first.wait(timeout=5)
+            with closing(sqlite3.connect(state_a / "local.sqlite3")) as db:
+                db.execute("UPDATE jobs SET state='running' WHERE id=?", (cancelled,))
+                db.commit()
+            start(state_a)
+            assert next(row for row in call(state_a, "jobs") if row["id"] == cancelled)["state"] == "recovery_required"
+            call(state_a, "retry", job=cancelled)
+            call(state_a, "pause", paused=False)
+            wait(lambda: (root / "Managed/startup/file").exists(), "startup backup did not run")
+            wait(lambda: next(row for row in call(state_a, "jobs") if row["id"] == cancelled)["state"] == "completed", "retried job did not complete")
+            print("PASS real filesystem watcher, interval and startup schedules, job pause, cancellation and crash recovery", flush=True)
+
+            start(state_b)
+            assert configure(state_b)["portable_configuration"]
+            reviewed = call(state_b, "inspect_configuration")
+            call(state_b, "recover_configuration", ok=False, revision=str(uuid.uuid4()), keep_local=False)
+            imported = call(state_b, "recover_configuration", revision=reviewed["revision"], keep_local=False)
+            assert imported and all(not row["enabled"] for row in imported)
+            assert not call(state_b, "jobs")
+            call(state_b, "queue", ok=False, id=identifier, action={"kind": "reconcile"})
+            call(state_b, "export")
+            assert call(state_a, "status")["configuration_changed"]
+            assert "configuration changed" in call(state_a, "export", ok=False).lower()
+            reviewed = call(state_a, "inspect_configuration")
+            rows = call(state_a, "recover_configuration", revision=reviewed["revision"], keep_local=True)
+            assert any(row["enabled"] for row in rows)
+            call(state_a, "pause", paused=True)
+
+            def publish_sibling(head, base, changes):
+                """Write a competing immutable revision as another Dropbox device would."""
+                sibling = dict(head, revision=str(uuid.uuid4()), parents=[base["revision"]], items=changes)
+                history = root / ".dropboxmate/history"
+                (history / f'{sibling["revision"]}.json').write_text(json.dumps(sibling))
+                edge = sibling["revision"] + "_" + base["revision"] + ".revision"
+                (history / edge).write_text("null")
+                return sibling
+
+            baseline = call(state_a, "inspect_configuration")
+            call(state_a, "update_item", item=dict(next(item for item in baseline["items"] if item["id"] == identifier),
+                                                   name="Head backup edit"))
+            head = call(state_a, "inspect_configuration")
+            call(state_b, "recover_configuration", revision=head["revision"], keep_local=False)
+            sibling_items = [dict(item, name="Sibling archive edit") if item["id"] == id_archive else item
+                             for item in baseline["items"]]
+            sibling = publish_sibling(head, baseline, sibling_items)
+            wait(lambda: not call(state_a, "status")["divergent_revisions"], "compatible Dropbox branches did not merge")
+            merged = call(state_a, "inspect_configuration")
+            names = {item["id"]: item["name"] for item in merged["items"]}
+            assert names[identifier] == "Head backup edit" and names[id_archive] == "Sibling archive edit"
+            assert set(merged["parents"]) == {head["revision"], sibling["revision"]}
+            wait(lambda: call(state_b, "status")["portable_revision"] == merged["revision"],
+                 "second device did not adopt the reconciled revision")
+            rows = {row["item"]["id"]: row for row in call(state_a, "list")}
+            assert rows[identifier]["enabled"] and not rows[id_archive]["enabled"]
+
+            call(state_a, "update_item", item=dict(next(item for item in merged["items"] if item["id"] == identifier),
+                                                   name="Conflicting head edit"))
+            head = call(state_a, "inspect_configuration")
+            sibling_items = [dict(item, name="Conflicting sibling edit") if item["id"] == identifier else item
+                             for item in merged["items"]]
+            sibling = publish_sibling(head, merged, sibling_items)
+            time.sleep(5.2)
+            assert call(state_a, "status")["divergent_revisions"] == [sibling["revision"]]
+            assert call(state_a, "inspect_configuration", revision=sibling["revision"])["items"] == sibling["items"]
+            call(state_a, "export", ok=False)
+            call(state_a, "recover_configuration", revision=head["revision"], keep_local=True)
+            assert not call(state_a, "status")["divergent_revisions"]
+            print("PASS automatic merges for independent edits and review for incompatible edits", flush=True)
+            exported = local / "snapshot.json"
+            call(state_a, "export_configuration", file=str(exported))
+            call(state_a, "export_configuration", ok=False, file=str(exported))
+            snapshot = call(state_b, "inspect_configuration", file=str(exported))
+            assert snapshot["items"]
+            previous_namespace = namespace
+            file_namespace = root / ".file-recovery"
+            file_namespace.mkdir()
+            state_c = local / "c"
+            start(state_c)
+            call(state_c, "configure", dropbox=str(dropbox), namespace=str(previous_namespace / file_namespace.name))
+            from_file = call(state_c, "recover_configuration", file=str(exported), revision=snapshot["revision"], keep_local=False)
+            assert len(from_file) == len(snapshot["items"]) and all(not row["enabled"] for row in from_file)
+            assert len(list((root / ".dropboxmate/devices").glob("*.json"))) == 2
+            assert not list(root.rglob("*.sqlite3"))
+            print("PASS second-device recovery, suspended defaults, revision conflict and local-only database", flush=True)
+    finally:
+        for process in reversed(processes):
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+        shutil.rmtree(root)
+
+
+if __name__ == "__main__":
+    main()

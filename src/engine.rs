@@ -1,0 +1,2438 @@
+//! Durable storage engine, independent of the desktop process.
+
+mod files;
+
+use crate::{
+    Action, Deletion, Item, Mode, Preferences, Resolution, Schedule, expand_path, protocol::Request,
+};
+use anyhow::{Context, Result, bail, ensure};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::{MetadataExt, symlink},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Environment {
+    dropbox: PathBuf,
+    namespace: PathBuf,
+    #[serde(default)]
+    provider: crate::storage::Provider,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    schema: u32,
+    environment: String,
+    revision: String,
+    #[serde(default)]
+    parents: Vec<String>,
+    created: u64,
+    minimum_version: String,
+    writer: String,
+    items: Vec<Item>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Managed {
+    item: Item,
+    enabled: bool,
+    source_override: Option<PathBuf>,
+    last_run: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Conflict {
+    local: Option<String>,
+    dropbox: Option<String>,
+    preserved: PathBuf,
+}
+
+type Inventory = BTreeMap<PathBuf, String>;
+
+/// A durable job reserved for execution by the worker.
+pub struct Work {
+    id: i64,
+    item: String,
+    action: String,
+}
+
+/// Owns persistent local state and serializes filesystem changes.
+pub struct Engine {
+    db: Connection,
+    state: PathBuf,
+    device: String,
+    active: std::cell::Cell<Option<i64>>,
+    power: std::cell::Cell<(u64, bool)>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn overlaps(first: &Path, second: &Path) -> bool {
+    let first = PathBuf::from(first.to_string_lossy().to_lowercase());
+    let second = PathBuf::from(second.to_string_lossy().to_lowercase());
+    first.starts_with(&second) || second.starts_with(&first)
+}
+
+impl Engine {
+    /// Open the operational database and mark interrupted jobs for review.
+    pub fn open(state: &Path) -> Result<Self> {
+        fs::create_dir_all(state)?;
+        let state = state.canonicalize()?;
+        let db = Connection::open(state.join("local.sqlite3"))?;
+        db.busy_timeout(std::time::Duration::from_secs(3))?;
+        db.execute_batch("
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, item TEXT NOT NULL, action TEXT NOT NULL,
+                state TEXT NOT NULL, queued INTEGER NOT NULL, started INTEGER, finished INTEGER, error TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS item_stats (item TEXT PRIMARY KEY, logical_bytes INTEGER, files INTEGER);
+            CREATE TABLE IF NOT EXISTS archive_release (item TEXT PRIMARY KEY, inventory TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS archive_state (item TEXT PRIMARY KEY, local_verified INTEGER, cloud_confirmed INTEGER);
+            CREATE TABLE IF NOT EXISTS retained_deletions (
+                item TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL, observed INTEGER NOT NULL,
+                PRIMARY KEY (item,path));
+            CREATE TABLE IF NOT EXISTS baseline (item TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS conflicts (item TEXT, path TEXT, data TEXT, PRIMARY KEY(item,path));
+            CREATE TABLE IF NOT EXISTS job_files (job INTEGER, entry INTEGER, path TEXT, bytes INTEGER,
+                PRIMARY KEY(job,entry));
+            CREATE TABLE IF NOT EXISTS transfer_estimates (job INTEGER PRIMARY KEY, bytes INTEGER);
+            CREATE TABLE IF NOT EXISTS progress (job INTEGER PRIMARY KEY, total INTEGER NOT NULL,
+                files INTEGER NOT NULL, bytes INTEGER NOT NULL, current TEXT);
+            UPDATE jobs SET state='recovery_required', error='Service interrupted this operation' WHERE state IN ('running','paused','cancelling');
+        ")?;
+        let mut engine = Self {
+            db,
+            state,
+            device: String::new(),
+            active: std::cell::Cell::new(None),
+            power: std::cell::Cell::new((0, false)),
+        };
+        engine.device = engine
+            .get::<String>("device")?
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        engine.set("device", &engine.device)?;
+        Ok(engine)
+    }
+
+    /// Open the bounded worker's independent connection without recovering jobs.
+    pub fn worker(state: &Path) -> Result<Self> {
+        let state = state.canonicalize()?;
+        let db = Connection::open(state.join("local.sqlite3"))?;
+        db.busy_timeout(std::time::Duration::from_secs(3))?;
+        let mut engine = Self {
+            db,
+            state,
+            device: String::new(),
+            active: std::cell::Cell::new(None),
+            power: std::cell::Cell::new((0, false)),
+        };
+        engine.device = engine.get("device")?.context("Local device is missing")?;
+        Ok(engine)
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let data: Option<String> = self
+            .db
+            .query_row("SELECT data FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        data.map(|data| serde_json::from_str(&data))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn set(&self, key: &str, value: &impl Serialize) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO settings VALUES (?1,?2)",
+            params![key, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    /// Resolve the permitted number of simultaneous independent jobs.
+    pub fn concurrency(&self) -> Result<usize> {
+        Ok(self.preferences()?.concurrent_jobs)
+    }
+
+    fn preferences(&self) -> Result<Preferences> {
+        Ok(self.get("preferences")?.unwrap_or_default())
+    }
+
+    fn battery_pause(&self) -> Result<bool> {
+        if !self.preferences()?.pause_on_battery {
+            return Ok(false);
+        }
+        let (observed, battery) = self.power.get();
+        if now().saturating_sub(observed) < 5 {
+            return Ok(battery);
+        }
+        let battery = std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .output()
+            .is_ok_and(|output| {
+                String::from_utf8_lossy(&output.stdout).contains("'Battery Power'")
+            });
+        self.power.set((now(), battery));
+        Ok(battery)
+    }
+
+    fn copy(
+        &self,
+        source: &Path,
+        target: &Path,
+        digest: &str,
+        previous: Option<&str>,
+    ) -> Result<()> {
+        let preferences = self.preferences()?;
+        let size = if digest == "directory" {
+            0
+        } else {
+            fs::metadata(source)?.len()
+        };
+        if size > 0 && preferences.minimum_free_mib > 0 {
+            let reserve = preferences.minimum_free_mib.saturating_mul(1024 * 1024);
+            ensure!(
+                files::free_bytes(target)? >= reserve.saturating_add(size),
+                "Insufficient disk space above the configured reserve"
+            );
+        }
+        let started = std::time::Instant::now();
+        let mut last_check = started;
+        files::copy(source, target, digest, previous, |bytes| {
+            let rate = preferences.transfer_mib_per_second;
+            if bytes == size || last_check.elapsed() >= std::time::Duration::from_millis(150) {
+                self.checkpoint()?;
+                last_check = std::time::Instant::now();
+            }
+            if rate > 0 {
+                let seconds = bytes as f64 / (rate as f64 * 1048576.0);
+                let budget = std::time::Duration::from_secs_f64(seconds);
+                while started.elapsed() < budget {
+                    self.checkpoint()?;
+                    std::thread::sleep(
+                        budget
+                            .saturating_sub(started.elapsed())
+                            .min(std::time::Duration::from_millis(200)),
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn environment(&self) -> Result<Environment> {
+        self.get("environment")?
+            .context("Choose a Dropbox directory first")
+    }
+
+    fn root(&self) -> Result<PathBuf> {
+        let env = self.environment()?;
+        ensure!(env.dropbox.is_dir(), "Dropbox directory is unavailable");
+        files::checked(&env.dropbox.join(env.namespace))
+    }
+
+    fn items(&self) -> Result<Vec<Managed>> {
+        self.db
+            .prepare("SELECT data FROM items ORDER BY id")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect()
+    }
+
+    /// Return stored inventory and current availability without walking watched trees.
+    fn listing(&self) -> Result<Value> {
+        let mut values = Vec::new();
+        for managed in self.items()? {
+            let id = &managed.item.id;
+            let stats = self
+                .db
+                .query_row(
+                    "SELECT logical_bytes,files FROM item_stats WHERE item=?1",
+                    [id],
+                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+                )
+                .optional()?;
+            let archive = self
+                .db
+                .query_row(
+                    "SELECT local_verified,cloud_confirmed FROM archive_state WHERE item=?1",
+                    [id],
+                    |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?)),
+                )
+                .optional()?;
+            let verification = self.db.query_row(
+                "SELECT state FROM jobs WHERE item=?1 AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
+                [id], |row| row.get::<_,String>(0)).optional()?;
+            let conflicts: u64 = self.db.query_row(
+                "SELECT COUNT(*) FROM conflicts WHERE item=?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            let paths = self.paths(&managed).ok();
+            let overdue = match managed.item.schedule {
+                Schedule::Interval { seconds, .. } if managed.enabled && managed.last_run > 0 => {
+                    now().saturating_sub(managed.last_run) > seconds.saturating_mul(2)
+                }
+                _ => false,
+            };
+            let mut value = json!(managed);
+            value["status"] = json!({
+                "logical_bytes":stats.map(|value|value.0), "files":stats.map(|value|value.1),
+                "local_present":paths.as_ref().and_then(|value| value.0.as_ref()).map(|path| path.exists()),
+                "dropbox_present":paths.as_ref().is_some_and(|value| value.1.exists()),
+                "dropbox_path":paths.as_ref().map(|value| &value.1),
+                "local_verified":archive.and_then(|value|value.0),
+                "cloud_confirmed":archive.and_then(|value|value.1),
+                "verification":verification, "conflicts":conflicts, "backup_overdue":overdue,
+            });
+            values.push(value);
+        }
+        Ok(json!(values))
+    }
+
+    fn item(&self, id: &str) -> Result<Managed> {
+        let raw: String = self
+            .db
+            .query_row("SELECT data FROM items WHERE id=?1", [id], |row| row.get(0))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    fn save(&self, managed: &Managed) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO items VALUES (?1,?2)",
+            params![managed.item.id, serde_json::to_string(managed)?],
+        )?;
+        Ok(())
+    }
+
+    fn paths(&self, managed: &Managed) -> Result<(Option<PathBuf>, PathBuf)> {
+        let env = self.environment()?;
+        files::relative(&managed.item.destination)?;
+        let root = self.root()?;
+        let destination = if managed.item.mode == Mode::Reference {
+            env.dropbox.join(&managed.item.destination)
+        } else {
+            let bucket = if managed.item.mode == Mode::Archive {
+                "Archives"
+            } else {
+                "Managed"
+            };
+            root.join(bucket).join(&managed.item.destination)
+        };
+        let source = managed
+            .source_override
+            .as_ref()
+            .or(managed.item.source.as_ref())
+            .map(|source| files::system_alias(&expand_path(source, &env.dropbox)));
+        if let Some(source) = &source {
+            ensure!(
+                source.is_absolute()
+                    && source.parent().is_some()
+                    && !overlaps(source, &env.dropbox)
+                    && !overlaps(source, &self.state),
+                "Local source overlaps Dropbox or operational state"
+            );
+        }
+        Ok((source, files::checked(&destination)?))
+    }
+
+    fn exclusions(item: &Item) -> Result<GlobSet> {
+        let mut builder = GlobSetBuilder::new();
+        for rule in &item.exclusions {
+            builder.add(Glob::new(rule)?);
+        }
+        Ok(builder.build()?)
+    }
+
+    fn validate(&self, candidate: &Managed) -> Result<()> {
+        Uuid::parse_str(&candidate.item.id)?;
+        ensure!(!candidate.item.name.trim().is_empty(), "Enter an item name");
+        let (source, dest) = self.paths(candidate)?;
+        if candidate.item.mode != Mode::Reference && candidate.enabled {
+            let source = source.as_ref().context("Choose a local source")?;
+            if candidate.item.mode != Mode::Linked
+                || fs::read_link(source).ok().as_ref() != Some(&dest)
+            {
+                files::checked(source)?;
+            }
+        }
+        if candidate.item.mode == Mode::Reference {
+            ensure!(
+                !overlaps(&dest, &self.root()?.join(".dropboxmate")),
+                "Configuration is reserved"
+            );
+        }
+        Self::exclusions(&candidate.item)?;
+        ensure!(
+            !matches!(
+                candidate.item.schedule,
+                Schedule::Interval { seconds: 0, .. }
+            ),
+            "Interval must be positive"
+        );
+        for other in self
+            .items()?
+            .into_iter()
+            .filter(|other| other.item.id != candidate.item.id)
+        {
+            let (other_source, other_dest) = self.paths(&other)?;
+            ensure!(
+                !overlaps(&dest, &other_dest)
+                    && !source
+                        .as_ref()
+                        .zip(other_source.as_ref())
+                        .is_some_and(|(left, right)| overlaps(left, right)),
+                "Overlaps managed item {}",
+                other.item.name
+            );
+        }
+        Ok(())
+    }
+
+    fn manifest_path(&self) -> Result<PathBuf> {
+        Ok(self.root()?.join(".dropboxmate/manifest.json"))
+    }
+
+    fn read_manifest(&self) -> Result<Option<Manifest>> {
+        let path = self.manifest_path()?;
+        files::checked(&path)?;
+        match fs::read(path) {
+            Ok(bytes) => {
+                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    manifest.schema == 1,
+                    "Unsupported portable configuration schema"
+                );
+                Ok(Some(manifest))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Find independently published heads without opening their snapshot contents.
+    fn divergent_revisions(&self, head: &Manifest) -> Result<Vec<String>> {
+        let directory = self.root()?.join(".dropboxmate/history");
+        files::checked(&directory)?;
+        let mut graph = BTreeMap::new();
+        match fs::read_dir(directory) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(edge) = name
+                        .to_str()
+                        .and_then(|name| name.strip_suffix(".revision"))
+                    else {
+                        continue;
+                    };
+                    let (revision, parents) = edge.split_once('_').unwrap_or((edge, ""));
+                    if Uuid::parse_str(revision).is_err() {
+                        continue;
+                    }
+                    graph.insert(
+                        revision.to_string(),
+                        parents
+                            .split('+')
+                            .filter(|id| Uuid::parse_str(id).is_ok())
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        }
+        let mut reachable = BTreeSet::new();
+        let mut pending = vec![head.revision.clone()];
+        while let Some(revision) = pending.pop() {
+            if reachable.insert(revision.clone()) {
+                if let Some(parents) = graph.get(&revision) {
+                    pending.extend(parents.iter().cloned());
+                }
+            }
+        }
+        let referenced = graph.values().flatten().collect::<BTreeSet<_>>();
+        Ok(graph
+            .keys()
+            .filter(|revision| !reachable.contains(*revision) && !referenced.contains(*revision))
+            .cloned()
+            .collect())
+    }
+
+    /// Publish the head and retain a uniquely named revision for concurrent edit recovery.
+    fn publish_manifest(&self, manifest: &Manifest) -> Result<()> {
+        let directory = self.root()?.join(".dropboxmate/history");
+        files::json(
+            &directory.join(format!("{}.json", manifest.revision)),
+            manifest,
+        )?;
+        files::json(&self.manifest_path()?, manifest)?;
+        let edge = format!(
+            "{}_{}.revision",
+            manifest.revision,
+            manifest.parents.join("+")
+        );
+        files::json(&directory.join(edge), &())?;
+        Ok(())
+    }
+
+    /// Confirm that the shared revision still matches this device's imported revision.
+    fn ensure_current_revision(&self) -> Result<()> {
+        let revision = self.get::<String>("revision")?;
+        let head = self.read_manifest()?;
+        ensure!(
+            head.as_ref().map(|manifest| &manifest.revision) == revision.as_ref(),
+            "Dropbox configuration changed. Review the current revision to continue."
+        );
+        if let Some(head) = head {
+            ensure!(
+                self.divergent_revisions(&head)?.is_empty(),
+                "Dropbox configuration changed. Resolve independently published revisions before continuing."
+            );
+        }
+        Ok(())
+    }
+
+    fn export(&self) -> Result<Value> {
+        let previous = self.read_manifest()?;
+        let revision = self.get::<String>("revision")?;
+        ensure!(
+            previous.as_ref().map(|value| &value.revision) == revision.as_ref(),
+            "Dropbox configuration changed. Review and import its current revision before exporting."
+        );
+        if let Some(current) = &previous {
+            ensure!(
+                self.divergent_revisions(current)?.is_empty(),
+                "Dropbox configuration changed. Resolve independently published revisions before exporting."
+            );
+        }
+        let manifest = self.snapshot(previous.as_ref())?;
+        self.publish_manifest(&manifest)?;
+        self.set("revision", &manifest.revision)?;
+        self.write_device()?;
+        Ok(json!(manifest))
+    }
+
+    /// Create a portable revision without changing local operational state.
+    fn snapshot(&self, previous: Option<&Manifest>) -> Result<Manifest> {
+        Ok(Manifest {
+            schema: 1,
+            environment: previous
+                .map(|value| value.environment.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            revision: Uuid::new_v4().to_string(),
+            parents: previous
+                .map(|manifest| vec![manifest.revision.clone()])
+                .unwrap_or_default(),
+            created: previous.map(|value| value.created).unwrap_or_else(now),
+            minimum_version: env!("CARGO_PKG_VERSION").to_string(),
+            writer: self.device.clone(),
+            items: self.items()?.into_iter().map(|row| row.item).collect(),
+        })
+    }
+
+    /// Load and validate a portable manifest before presenting any recovery actions.
+    fn portable(&self, file: Option<&Path>) -> Result<Manifest> {
+        let manifest = match file {
+            Some(path) => {
+                let path = files::checked(path)?;
+                let input = fs::File::open(path)?;
+                ensure!(
+                    input.metadata()?.len() <= 32 * 1024 * 1024,
+                    "Configuration file is too large"
+                );
+                serde_json::from_reader(input)?
+            }
+            None => self
+                .read_manifest()?
+                .context("No existing Dropbox configuration")?,
+        };
+        ensure!(
+            manifest.schema == 1,
+            "Unsupported portable configuration schema"
+        );
+        let version = |value: &str| {
+            value
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<std::result::Result<Vec<_>, _>>()
+        };
+        ensure!(
+            version(&manifest.minimum_version)? <= version(env!("CARGO_PKG_VERSION"))?,
+            "This configuration requires DropBoxMate {}",
+            manifest.minimum_version
+        );
+        Uuid::parse_str(&manifest.environment)?;
+        Uuid::parse_str(&manifest.revision)?;
+        let mut seen = BTreeSet::new();
+        for item in &manifest.items {
+            Uuid::parse_str(&item.id)?;
+            ensure!(
+                seen.insert(&item.id),
+                "Configuration contains duplicate item identifiers"
+            );
+            files::relative(&item.destination)?;
+            Self::exclusions(item)?;
+        }
+        Ok(manifest)
+    }
+
+    /// Reconcile an explicitly reviewed revision and suspend every changed definition.
+    fn recover_configuration(
+        &mut self,
+        file: Option<&Path>,
+        revision: &str,
+        keep_local: bool,
+    ) -> Result<Value> {
+        let manifest = self.portable(file)?;
+        ensure!(
+            manifest.revision == revision,
+            "Configuration changed during review. Reopen recovery to continue."
+        );
+        let current = self.read_manifest()?;
+        if keep_local {
+            ensure!(
+                file.is_none(),
+                "Choose the Dropbox revision to publish local definitions"
+            );
+            let mut replacement = self.snapshot(Some(&manifest))?;
+            replacement
+                .parents
+                .extend(self.divergent_revisions(&manifest)?);
+            ensure!(
+                self.read_manifest()?
+                    .is_some_and(|remote| remote.revision == revision),
+                "Dropbox configuration changed during review"
+            );
+            self.publish_manifest(&replacement)?;
+            self.set("revision", &replacement.revision)?;
+            self.write_device()?;
+            return Ok(json!(self.items()?));
+        }
+        if file.is_some() {
+            ensure!(
+                current.is_none() && self.items()?.is_empty(),
+                "Recover a standalone file into an empty environment to preserve the existing Dropbox configuration"
+            );
+        }
+        let divergent = if file.is_none() {
+            self.divergent_revisions(&manifest)?
+        } else {
+            Vec::new()
+        };
+        self.apply_configuration(&manifest, file.is_none())?;
+        if file.is_some() {
+            self.export()?;
+        } else if !divergent.is_empty() {
+            let mut replacement = self.snapshot(Some(&manifest))?;
+            replacement.parents.extend(divergent);
+            self.publish_manifest(&replacement)?;
+            self.set("revision", &replacement.revision)?;
+            self.write_device()?;
+        } else {
+            self.write_device()?;
+        }
+        Ok(json!(self.items()?))
+    }
+
+    /// Apply a portable definition set while preserving unchanged device settings.
+    fn apply_configuration(&mut self, manifest: &Manifest, remember_revision: bool) -> Result<()> {
+        let existing = self
+            .items()?
+            .into_iter()
+            .map(|row| (row.item.id.clone(), row))
+            .collect::<BTreeMap<_, _>>();
+        let incoming = manifest
+            .items
+            .iter()
+            .map(|item| &item.id)
+            .collect::<BTreeSet<_>>();
+        let tx = self.db.transaction()?;
+        for (id, row) in &existing {
+            if !incoming.contains(id) {
+                tx.execute("DELETE FROM items WHERE id=?1", [id])?;
+            }
+            let unchanged = manifest
+                .items
+                .iter()
+                .find(|item| item.id == *id)
+                .is_some_and(|item| json!(item) == json!(row.item));
+            if !unchanged {
+                tx.execute("UPDATE jobs SET state='cancelled' WHERE item=?1 AND state IN ('queued','recovery_required')", [id])?;
+                tx.execute("DELETE FROM baseline WHERE item=?1", [id])?;
+                tx.execute("DELETE FROM conflicts WHERE item=?1", [id])?;
+                tx.execute("DELETE FROM retained_deletions WHERE item=?1", [id])?;
+                tx.execute("DELETE FROM item_stats WHERE item=?1", [id])?;
+                tx.execute("DELETE FROM archive_state WHERE item=?1", [id])?;
+                tx.execute("DELETE FROM archive_release WHERE item=?1", [id])?;
+            }
+        }
+        for item in &manifest.items {
+            if existing
+                .get(&item.id)
+                .is_some_and(|row| json!(row.item) == json!(item))
+            {
+                continue;
+            }
+            let row = Managed {
+                item: item.clone(),
+                enabled: false,
+                source_override: None,
+                last_run: 0,
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO items VALUES (?1,?2)",
+                params![item.id, serde_json::to_string(&row)?],
+            )?;
+        }
+        if remember_revision {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings VALUES ('revision',?1)",
+                [serde_json::to_string(&manifest.revision)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read an immutable portable revision by identifier.
+    fn history_revision(&self, revision: &str) -> Result<Manifest> {
+        Uuid::parse_str(revision)?;
+        let path = self
+            .root()?
+            .join(".dropboxmate/history")
+            .join(format!("{revision}.json"));
+        let manifest = self.portable(Some(&path))?;
+        ensure!(
+            manifest.revision == revision,
+            "Portable history revision does not match its filename"
+        );
+        Ok(manifest)
+    }
+
+    fn ancestors(&self, start: &Manifest) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeSet::new();
+        let mut pending = start.parents.clone();
+        while let Some(revision) = pending.pop() {
+            if seen.insert(revision.clone()) {
+                let ancestor = self.history_revision(&revision)?;
+                ensure!(
+                    ancestor.environment == start.environment,
+                    "Portable history spans different environments"
+                );
+                pending.extend(ancestor.parents);
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Merge compatible published branches automatically when no file operation is active.
+    pub fn reconcile_portable_branches(&mut self) -> Result<()> {
+        if self.get::<Environment>("environment")?.is_none() {
+            return Ok(());
+        }
+        let Some(mut head) = self.read_manifest()? else {
+            return Ok(());
+        };
+        let Some(local_revision) = self.get::<String>("revision")? else {
+            return Ok(());
+        };
+        let branches = self.divergent_revisions(&head)?;
+        let can_publish = !branches.is_empty()
+            && (local_revision == head.revision || branches.contains(&local_revision));
+        let can_adopt =
+            branches.is_empty() && head.parents.len() > 1 && head.parents.contains(&local_revision);
+        if !can_publish && !can_adopt {
+            return Ok(());
+        }
+        let active: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('running','paused','cancelling'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if active {
+            return Ok(());
+        }
+        let current = self
+            .items()?
+            .into_iter()
+            .map(|row| (row.item.id.clone(), row))
+            .collect::<BTreeMap<_, _>>();
+        let local = self.history_revision(&local_revision)?;
+        if local.environment != head.environment
+            || current.len() != local.items.len()
+            || local.items.iter().any(|item| {
+                !current
+                    .get(&item.id)
+                    .is_some_and(|row| json!(row.item) == json!(item))
+            })
+        {
+            return Ok(());
+        }
+        let Some(merged) = (if can_publish {
+            self.merge_published_definitions(&head, &branches)?
+        } else {
+            Some(head.items.clone())
+        }) else {
+            return Ok(());
+        };
+        let mut paths = Vec::new();
+        for item in &merged {
+            let source_override = current
+                .get(&item.id)
+                .filter(|row| json!(row.item) == json!(item))
+                .and_then(|row| row.source_override.clone());
+            let row = Managed {
+                item: item.clone(),
+                enabled: false,
+                source_override,
+                last_run: 0,
+            };
+            let (source, destination) = self.paths(&row)?;
+            if (item.mode == Mode::Reference
+                && overlaps(&destination, &self.root()?.join(".dropboxmate")))
+                || paths
+                    .iter()
+                    .any(|(other_source, other_dest): &(Option<PathBuf>, PathBuf)| {
+                        overlaps(&destination, other_dest)
+                            || source
+                                .as_ref()
+                                .zip(other_source.as_ref())
+                                .is_some_and(|(a, b)| overlaps(a, b))
+                    })
+            {
+                return Ok(());
+            }
+            paths.push((source, destination));
+        }
+        if self
+            .read_manifest()?
+            .as_ref()
+            .map(|current| &current.revision)
+            != Some(&head.revision)
+            || self.divergent_revisions(&head)? != branches
+        {
+            return Ok(());
+        }
+        if can_publish {
+            let previous = head.revision.clone();
+            head.revision = Uuid::new_v4().to_string();
+            head.writer = self.device.clone();
+            head.parents = std::iter::once(previous).chain(branches).collect();
+            head.items = merged;
+            self.publish_manifest(&head)?;
+        }
+        self.apply_configuration(&head, true)?;
+        self.write_device()?;
+        Ok(())
+    }
+
+    fn merge_published_definitions(
+        &self,
+        head: &Manifest,
+        branches: &[String],
+    ) -> Result<Option<Vec<Item>>> {
+        let definitions = |revision: &Manifest| {
+            revision
+                .items
+                .iter()
+                .map(|item| (item.id.clone(), json!(item)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut revisions = Vec::new();
+        for branch in branches {
+            let revision = self.history_revision(branch)?;
+            ensure!(
+                revision.environment == head.environment,
+                "Portable branches belong to different environments"
+            );
+            revisions.push(revision);
+        }
+        if revisions
+            .iter()
+            .all(|revision| definitions(revision) == definitions(head))
+        {
+            return Ok(Some(head.items.clone()));
+        }
+        let mut common = self.ancestors(head)?;
+        for revision in &revisions {
+            common = common
+                .intersection(&self.ancestors(revision)?)
+                .cloned()
+                .collect();
+        }
+        // Independent definitions require one unambiguous common baseline.
+        let mut latest = common.clone();
+        for revision in &common {
+            for parent in self.history_revision(revision)?.parents {
+                latest.remove(&parent);
+            }
+        }
+        if latest.len() != 1 {
+            return Ok(None);
+        }
+        let baseline = latest.first().context("No merge baseline")?;
+        let base = self
+            .history_revision(baseline)?
+            .items
+            .into_iter()
+            .map(|item| (item.id.clone(), item))
+            .collect::<BTreeMap<_, _>>();
+        let mut changes = BTreeMap::<String, Option<Item>>::new();
+        for items in
+            std::iter::once(&head.items).chain(revisions.iter().map(|revision| &revision.items))
+        {
+            let items = items
+                .iter()
+                .map(|item| (&item.id, item))
+                .collect::<BTreeMap<_, _>>();
+            for id in base
+                .keys()
+                .chain(items.keys().copied())
+                .collect::<BTreeSet<_>>()
+            {
+                let value = items.get(id).copied();
+                if json!(value) == json!(base.get(id)) {
+                    continue;
+                }
+                if let Some(existing) = changes.get(id) {
+                    if json!(existing) != json!(value) {
+                        return Ok(None);
+                    }
+                } else {
+                    changes.insert(id.clone(), value.cloned());
+                }
+            }
+        }
+        let mut merged = base;
+        for (id, item) in changes {
+            if let Some(item) = item {
+                merged.insert(id, item);
+            } else {
+                merged.remove(&id);
+            }
+        }
+        Ok(Some(merged.into_values().collect()))
+    }
+
+    fn write_device(&self) -> Result<()> {
+        let mappings = self.items()?.into_iter().map(|entry| {
+            json!({"id": entry.item.id, "enabled": entry.enabled, "source_override": entry.source_override})
+        }).collect::<Vec<_>>();
+        let hostname = std::process::Command::new("/bin/hostname")
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+        files::json(
+            &self
+                .root()?
+                .join(".dropboxmate/devices")
+                .join(format!("{}.json", self.device)),
+            &json!({"schema":1,"device":self.device,"hostname":hostname,"os":std::env::consts::OS,
+                "version":env!("CARGO_PKG_VERSION"),"last_seen":now(),"mappings":mappings}),
+        )
+    }
+
+    fn import(&mut self) -> Result<Value> {
+        let manifest = self
+            .read_manifest()?
+            .context("No existing Dropbox configuration")?;
+        ensure!(
+            self.items()?.is_empty(),
+            "Import requires an empty local configuration"
+        );
+        let tx = self.db.transaction()?;
+        for item in manifest.items {
+            Uuid::parse_str(&item.id)?;
+            files::relative(&item.destination)?;
+            let data = serde_json::to_string(&Managed {
+                item,
+                enabled: false,
+                source_override: None,
+                last_run: 0,
+            })?;
+            let row: Managed = serde_json::from_str(&data)?;
+            tx.execute(
+                "INSERT INTO items VALUES (?1,?2)",
+                params![row.item.id, data],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO settings VALUES ('revision',?1)",
+            [serde_json::to_string(&manifest.revision)?],
+        )?;
+        tx.commit()?;
+        self.write_device()?;
+        Ok(json!(self.items()?))
+    }
+
+    fn inventory(&self, id: &str) -> Result<Inventory> {
+        let raw: Option<String> = self
+            .db
+            .query_row("SELECT data FROM baseline WHERE item=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(raw
+            .map(|data| serde_json::from_str(&data))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    fn baseline(&self, id: &str, entries: &Inventory) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO baseline VALUES (?1,?2)",
+            params![id, serde_json::to_string(entries)?],
+        )?;
+        Ok(())
+    }
+
+    fn scan_optional(path: &Path, exclude: &GlobSet) -> Result<Inventory> {
+        files::checked(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(_) => files::scan(path, exclude),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Inventory::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn entry(root: &Path, key: &Path) -> PathBuf {
+        if key.as_os_str().is_empty() {
+            root.to_owned()
+        } else {
+            root.join(key)
+        }
+    }
+
+    fn transfer(
+        &self,
+        source: &Path,
+        destination: &Path,
+        entries: &Inventory,
+        current: &Inventory,
+    ) -> Result<()> {
+        let mut bytes = 0_u64;
+        let mut linked = BTreeMap::<(u64, u64), (PathBuf, String)>::new();
+        let mut last_update = std::time::Instant::now();
+        if let Some(job) = self.active.get() {
+            let estimate = entries
+                .iter()
+                .filter(|(key, value)| *value != "directory" && current.get(*key) != Some(*value))
+                .filter_map(|(key, _)| fs::metadata(Self::entry(source, key)).ok())
+                .fold(0_u64, |total, metadata| {
+                    total.saturating_add(metadata.len())
+                });
+            self.db.execute(
+                "INSERT OR REPLACE INTO transfer_estimates VALUES (?1,?2)",
+                params![job, estimate],
+            )?;
+        }
+        for (index, (key, hash)) in entries.iter().enumerate() {
+            self.checkpoint()?;
+            let from = Self::entry(source, key);
+            let to = Self::entry(destination, key);
+            let metadata = if hash == "directory" {
+                None
+            } else {
+                Some(fs::symlink_metadata(&from)?)
+            };
+            if current.get(key) != Some(hash) {
+                let previous = current.get(key).map(String::as_str);
+                let alias = metadata
+                    .as_ref()
+                    .and_then(|meta| linked.get(&(meta.dev(), meta.ino())))
+                    .filter(|(_, original_hash)| original_hash == hash && previous.is_none());
+                let reused = if let Some((original, _)) = alias {
+                    files::checked(original)?;
+                    files::checked(&to)?;
+                    if files::hash(original)? == *hash && files::hash(&from)? == *hash {
+                        fs::create_dir_all(to.parent().context("No destination parent")?)?;
+                        fs::hard_link(original, &to).is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !reused {
+                    self.copy(&from, &to, hash, previous)?;
+                }
+                if let Some(metadata) = &metadata {
+                    let size = metadata.len();
+                    bytes = bytes.saturating_add(size);
+                    if let Some(job) = self
+                        .active
+                        .get()
+                        .filter(|_| index < 100 || index + 1 == entries.len())
+                    {
+                        self.db.execute(
+                            "INSERT OR REPLACE INTO job_files VALUES (?1,?2,?3,?4)",
+                            params![job, index, from.to_string_lossy(), size],
+                        )?;
+                    }
+                }
+            }
+            if let Some(metadata) = metadata.filter(|meta| meta.nlink() > 1) {
+                linked
+                    .entry((metadata.dev(), metadata.ino()))
+                    .or_insert((to, hash.clone()));
+            }
+            if let Some(job) = self.active.get().filter(|_| {
+                index == 0
+                    || index + 1 == entries.len()
+                    || last_update.elapsed() >= std::time::Duration::from_millis(250)
+            }) {
+                self.db.execute(
+                    "INSERT OR REPLACE INTO progress VALUES (?1,?2,?3,?4,?5)",
+                    params![job, entries.len(), index + 1, bytes, from.to_string_lossy()],
+                )?;
+                last_update = std::time::Instant::now();
+            }
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&self) -> Result<()> {
+        if let Some(job) = self.active.get() {
+            loop {
+                let state: String =
+                    self.db
+                        .query_row("SELECT state FROM jobs WHERE id=?1", [job], |row| {
+                            row.get(0)
+                        })?;
+                ensure!(
+                    state != "cancelling",
+                    "Cancelled between filesystem operations"
+                );
+                if !self.get::<bool>("paused")?.unwrap_or(false) && !self.battery_pause()? {
+                    if state == "paused" {
+                        self.db.execute(
+                            "UPDATE jobs SET state='running' WHERE id=?1 AND state='paused'",
+                            [job],
+                        )?;
+                    }
+                    break;
+                }
+                if state == "running" {
+                    self.db.execute(
+                        "UPDATE jobs SET state='paused' WHERE id=?1 AND state='running'",
+                        [job],
+                    )?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        Ok(())
+    }
+
+    fn recovery(&self, id: &str) -> Result<PathBuf> {
+        Ok(self
+            .root()?
+            .join("Recovery")
+            .join(id)
+            .join(Uuid::new_v4().to_string()))
+    }
+
+    fn recover_entry(&self, id: &str, path: &Path, digest: &str) -> Result<PathBuf> {
+        let target = self
+            .recovery(id)?
+            .join(path.file_name().context("Missing file name")?);
+        if digest == "directory" {
+            let contents = files::scan(path, &GlobSet::empty())?;
+            self.transfer(path, &target, &contents, &Inventory::new())?;
+            ensure!(
+                files::scan(&target, &GlobSet::empty())? == contents,
+                "Directory recovery verification failed"
+            );
+        } else {
+            self.copy(path, &target, digest, None)?;
+        }
+        Ok(target)
+    }
+
+    fn backup(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
+        let exclude = Self::exclusions(&managed.item)?;
+        let local = files::scan(source, &exclude)?;
+        let remote = Self::scan_optional(destination, &exclude)?;
+        for (key, hash) in &remote {
+            if hash != "directory" && local.get(key).is_some_and(|local| local != hash) {
+                self.recover_entry(&managed.item.id, &Self::entry(destination, key), hash)?;
+            }
+        }
+        self.transfer(source, destination, &local, &remote)?;
+        let baseline = self.inventory(&managed.item.id)?;
+        for (key, hash) in baseline.iter().rev() {
+            self.checkpoint()?;
+            if !key.as_os_str().is_empty()
+                && hash == "directory"
+                && !local.contains_key(key)
+                && remote.get(key) == Some(hash)
+                && matches!(managed.item.deletion, Deletion::Mirror)
+            {
+                Self::prune_empty(&Self::entry(destination, key))?;
+            }
+            if !key.as_os_str().is_empty()
+                && hash != "directory"
+                && !local.contains_key(key)
+                && remote.get(key) == Some(hash)
+            {
+                let target = Self::entry(destination, key);
+                match managed.item.deletion {
+                    Deletion::Preserve => {}
+                    Deletion::Retain => {
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO retained_deletions VALUES (?1,?2,?3,?4)",
+                            params![
+                                managed.item.id,
+                                key.to_str().context("Unsupported retained filename")?,
+                                hash,
+                                now()
+                            ],
+                        )?;
+                    }
+                    Deletion::Recover => {
+                        self.recover_entry(&managed.item.id, &target, hash)?;
+                        ensure!(
+                            files::hash(&target)? == *hash,
+                            "Destination changed during recovery"
+                        );
+                        fs::remove_file(target)?;
+                    }
+                    Deletion::Mirror => {
+                        ensure!(
+                            files::hash(&target)? == *hash,
+                            "Destination changed before deletion"
+                        );
+                        fs::remove_file(target)?;
+                    }
+                }
+            }
+        }
+        if matches!(managed.item.deletion, Deletion::Retain) {
+            self.expire_retention(managed, destination, &local, &remote)?;
+        }
+        self.baseline(&managed.item.id, &local)
+    }
+
+    /// Reconcile a coalesced set of regular files. Fall back to a full scan after structural changes.
+    fn incremental(
+        &self,
+        managed: &Managed,
+        source: &Path,
+        destination: &Path,
+        paths: Vec<PathBuf>,
+    ) -> Result<()> {
+        ensure!(
+            managed.item.mode == Mode::Backup && managed.enabled,
+            "Incremental jobs require an active backup"
+        );
+        files::checked(source)?;
+        let exclude = Self::exclusions(&managed.item)?;
+        let mut entries = Inventory::new();
+        for relative in paths {
+            files::relative(&relative)?;
+            if relative.ancestors().any(|path| exclude.is_match(path)) {
+                continue;
+            }
+            let from = source.join(&relative);
+            if !from.is_file() || fs::symlink_metadata(&from)?.is_symlink() {
+                return self.backup(managed, source, destination);
+            }
+            files::checked(&from)?;
+            entries.insert(relative, files::hash(&from)?);
+        }
+        let mut current = Inventory::new();
+        for (relative, hash) in &entries {
+            let target = files::checked(&destination.join(relative))?;
+            if target.exists() {
+                let previous = files::hash(&target)?;
+                if &previous != hash {
+                    self.recover_entry(&managed.item.id, &target, &previous)?;
+                }
+                current.insert(relative.clone(), previous);
+            }
+        }
+        self.transfer(source, destination, &entries, &current)?;
+        let mut baseline = self.inventory(&managed.item.id)?;
+        baseline.extend(entries);
+        self.baseline(&managed.item.id, &baseline)
+    }
+
+    fn expire_retention(
+        &self,
+        managed: &Managed,
+        destination: &Path,
+        local: &Inventory,
+        remote: &Inventory,
+    ) -> Result<()> {
+        let id = &managed.item.id;
+        let retention = managed.item.retention_seconds.unwrap_or(30 * 86400);
+        let mut statement = self
+            .db
+            .prepare("SELECT path,hash,observed FROM retained_deletions WHERE item=?1")?;
+        let entries = statement
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (key, hash, observed) in entries {
+            self.checkpoint()?;
+            let path = Path::new(&key);
+            files::relative(path)?;
+            if !local.contains_key(path) && remote.get(path) == Some(&hash) {
+                if now().saturating_sub(observed) < retention {
+                    continue;
+                }
+                let target = Self::entry(destination, path);
+                self.recover_entry(id, &target, &hash)?;
+                ensure!(
+                    files::hash(&target)? == hash,
+                    "Retained backup changed during recovery"
+                );
+                fs::remove_file(target)?;
+            }
+            self.db.execute(
+                "DELETE FROM retained_deletions WHERE item=?1 AND path=?2",
+                params![id, key],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Prune only empty directories so new, excluded or conflicted files are preserved.
+    fn prune_empty(path: &Path) -> Result<bool> {
+        let path = files::checked(path)?;
+        match fs::remove_dir(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn sync(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
+        let exclude = Self::exclusions(&managed.item)?;
+        let local = files::scan(source, &exclude)?;
+        let remote = Self::scan_optional(destination, &exclude)?;
+        let id = &managed.item.id;
+        let baseline = self.inventory(id)?;
+        ensure!(
+            !remote.is_empty() || baseline.is_empty(),
+            "Dropbox destination is unavailable"
+        );
+        let keys: BTreeSet<_> = local
+            .keys()
+            .chain(remote.keys())
+            .chain(baseline.keys())
+            .collect();
+        let mut next = baseline.clone();
+        let mut prune = Vec::new();
+        let mut blocked = BTreeSet::<PathBuf>::new();
+        for key in keys {
+            if key
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| blocked.contains(ancestor))
+            {
+                continue;
+            }
+            self.checkpoint()?;
+            let (left, right, old) = (local.get(key), remote.get(key), baseline.get(key));
+            let a = Self::entry(source, key);
+            let b = Self::entry(destination, key);
+            let recorded: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT data FROM conflicts WHERE item=?1 AND path=?2",
+                    params![id, key.to_str().context("Unsupported file name")?],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if left == right {
+                if let Some(value) = left {
+                    next.insert(key.clone(), value.clone());
+                } else {
+                    next.remove(key);
+                }
+                self.db.execute(
+                    "DELETE FROM conflicts WHERE item=?1 AND path=?2",
+                    params![id, key.to_str()],
+                )?;
+            } else if recorded.is_some() {
+                if left.is_some_and(|value| value == "directory")
+                    || right.is_some_and(|value| value == "directory")
+                {
+                    blocked.insert(key.clone());
+                }
+                continue;
+            } else if (left != old && right != old)
+                || (left.is_some()
+                    && right.is_some()
+                    && left.is_some_and(|value| value == "directory")
+                        != right.is_some_and(|value| value == "directory"))
+            {
+                if left.is_some_and(|value| value == "directory")
+                    || right.is_some_and(|value| value == "directory")
+                {
+                    blocked.insert(key.clone());
+                }
+                let digest = right.or(left).context("Missing conflicting file")?;
+                let preserved =
+                    self.recover_entry(id, if right.is_some() { &b } else { &a }, digest)?;
+                let conflict = Conflict {
+                    local: left.cloned(),
+                    dropbox: right.cloned(),
+                    preserved,
+                };
+                self.db.execute(
+                    "INSERT INTO conflicts VALUES (?1,?2,?3)",
+                    params![id, key.to_str(), serde_json::to_string(&conflict)?],
+                )?;
+            } else {
+                let (from, to, digest) = if left != old {
+                    (&a, &b, left)
+                } else {
+                    (&b, &a, right)
+                };
+                if digest.is_none() && old.is_some_and(|value| value == "directory") {
+                    if !key.as_os_str().is_empty() {
+                        prune.push((key.clone(), to.to_owned()));
+                    }
+                    continue;
+                }
+                self.sync_entry(id, from, to, digest, old)?;
+                if let Some(value) = digest {
+                    next.insert(key.clone(), value.clone());
+                } else {
+                    next.remove(key);
+                }
+            }
+        }
+        for (key, directory) in prune.into_iter().rev() {
+            if Self::prune_empty(&directory)? {
+                next.remove(&key);
+            }
+        }
+        self.baseline(id, &next)
+    }
+
+    fn sync_entry(
+        &self,
+        id: &str,
+        from: &Path,
+        to: &Path,
+        value: Option<&String>,
+        old: Option<&String>,
+    ) -> Result<()> {
+        if let Some(value) = value {
+            self.copy(from, to, value, old.map(String::as_str))?;
+        } else if let Some(old) = old.filter(|value| *value != "directory") {
+            self.recover_entry(id, to, old)?;
+            ensure!(files::hash(to)? == *old, "File changed before deletion");
+            fs::remove_file(to)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&self, destination: &Path, target: &Path) -> Result<()> {
+        let target = files::checked(target)?;
+        ensure!(
+            !overlaps(&target, &self.environment()?.dropbox) && !overlaps(&target, &self.state),
+            "Restore target overlaps Dropbox or operational state"
+        );
+        ensure!(!target.exists(), "Restore target already exists");
+        let entries = files::scan(destination, &GlobSet::empty())?;
+        let parent = target.parent().context("Invalid restore target")?;
+        let stage = parent.join(format!(".dropboxmate-restore-{}", Uuid::new_v4()));
+        let result = (|| {
+            self.transfer(destination, &stage, &entries, &Inventory::new())?;
+            ensure!(
+                files::scan(&stage, &GlobSet::empty())? == entries,
+                "Restore verification failed"
+            );
+            files::publish_new(&stage, &target)
+        })();
+        if result.is_err() {
+            if stage.is_dir() {
+                let _ = fs::remove_dir_all(&stage);
+            } else {
+                let _ = fs::remove_file(&stage);
+            }
+        }
+        result
+    }
+
+    fn link(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
+        if fs::read_link(source).ok().as_deref() == Some(destination) {
+            ensure!(destination.exists(), "The link destination is unavailable");
+            return Ok(());
+        }
+        ensure!(
+            managed.item.exclusions.is_empty(),
+            "Linked storage requires all source contents"
+        );
+        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unavailable")?);
+        let safe = source.starts_with(&home)
+            && !source.starts_with(home.join("Library"))
+            && !source.starts_with(home.join("Applications"));
+        ensure!(
+            safe || source.starts_with("/private/tmp"),
+            "Choose a regular user folder for linked storage"
+        );
+        let retained = source.with_file_name(format!(".dropboxmate-original-{}", managed.item.id));
+        if matches!(fs::symlink_metadata(source), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            && retained.exists()
+        {
+            ensure!(
+                files::scan(&retained, &GlobSet::empty())?
+                    == files::scan(destination, &GlobSet::empty())?,
+                "Interrupted link retained its original. Compare it with the Dropbox copy before proceeding."
+            );
+            symlink(destination, source)?;
+            ensure!(
+                source.canonicalize()? == destination,
+                "Could not verify the recovered link"
+            );
+            return Ok(());
+        }
+        let local = files::scan(source, &GlobSet::empty())?;
+        let remote = Self::scan_optional(destination, &GlobSet::empty())?;
+        ensure!(
+            remote
+                .iter()
+                .all(|(key, digest)| local.get(key) == Some(digest)),
+            "Dropbox destination contains different content"
+        );
+        self.transfer(source, destination, &local, &remote)?;
+        ensure!(
+            files::scan(destination, &GlobSet::empty())? == local
+                && files::scan(source, &GlobSet::empty())? == local,
+            "Link verification failed"
+        );
+        ensure!(
+            !retained.exists(),
+            "An earlier original is retained at {}",
+            retained.display()
+        );
+        fs::rename(source, &retained)?;
+        if let Err(error) = symlink(destination, source) {
+            fs::rename(retained, source)?;
+            return Err(error.into());
+        }
+        ensure!(
+            source.canonicalize()? == destination,
+            "Link could not be verified; original retained at {}",
+            retained.display()
+        );
+        Ok(())
+    }
+
+    fn unlink(&self, source: &Path, destination: &Path) -> Result<()> {
+        ensure!(
+            fs::read_link(source)? == destination,
+            "Source is not the expected link"
+        );
+        let stage = source.with_file_name(format!(".dropboxmate-unlink-{}", Uuid::new_v4()));
+        self.restore(destination, &stage)?;
+        ensure!(
+            fs::read_link(source)? == destination,
+            "Source link changed during restore"
+        );
+        fs::rename(&stage, source).or_else(|_| {
+            fs::remove_file(source)?;
+            fs::rename(&stage, source).or_else(|error| {
+                let _ = symlink(destination, source);
+                Err(error)
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Release the original only after recording the exact inventory approved by the user.
+    fn release_archive(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
+        let retained = source.with_file_name(format!(".dropboxmate-archive-{}", managed.item.id));
+        let id = &managed.item.id;
+        let remote = files::scan(destination, &GlobSet::empty())?;
+        let approval: Option<String> = self
+            .db
+            .query_row(
+                "SELECT inventory FROM archive_release WHERE item=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if source.exists() {
+            ensure!(
+                !retained.exists(),
+                "An earlier archive is retained for recovery"
+            );
+            let entries = files::scan(source, &GlobSet::empty())?;
+            ensure!(remote == entries, "Archive differs from original");
+            self.db.execute(
+                "INSERT OR REPLACE INTO archive_release VALUES (?1,?2)",
+                params![id, serde_json::to_string(&entries)?],
+            )?;
+            files::publish_new(source, &retained)?;
+            if !files::scan(&retained, &GlobSet::empty()).is_ok_and(|current| current == entries) {
+                files::publish_new(&retained, source)?;
+                bail!("Original changed while preparing release");
+            }
+        } else {
+            let approved: Inventory = serde_json::from_str(
+                &approval
+                    .context("Original unavailable and no approved archive release was recorded")?,
+            )?;
+            ensure!(
+                remote == approved,
+                "Dropbox changed since the archive release was approved"
+            );
+            if retained.exists() {
+                ensure!(
+                    files::scan(&retained, &GlobSet::empty())?
+                        .iter()
+                        .all(|(path, digest)| approved.get(path) == Some(digest)),
+                    "Interrupted release retained files that differ from the approved archive"
+                );
+            }
+        }
+        if retained.is_dir() {
+            fs::remove_dir_all(retained)?;
+        } else if retained.exists() {
+            fs::remove_file(retained)?;
+        }
+        self.db.execute(
+            "INSERT OR REPLACE INTO archive_state VALUES (?1,?2,?3)",
+            params![id, managed.last_run, now()],
+        )?;
+        Ok(())
+    }
+
+    fn plan(&self, managed: &Managed, action: &Action) -> Result<Value> {
+        let (source, destination) = self.paths(managed)?;
+        let effects = match action {
+            Action::Reconcile => match managed.item.mode {
+                Mode::Backup => {
+                    "Copy changed local files to Dropbox. Apply the configured deletion policy."
+                }
+                Mode::Sync => "Reconcile both locations. Preserve divergent changes for review.",
+                Mode::Linked => {
+                    "Verify the Dropbox copy and replace the source with a symbolic link. Retain the original beside the link for recovery."
+                }
+                Mode::Archive => {
+                    "Copy and verify the archive locally. Keep the original until cloud confirmation."
+                }
+                Mode::Reference => "Check the registered Dropbox location.",
+            },
+            Action::Incremental { .. } => {
+                "Copy verified changes detected by the filesystem watcher."
+            }
+            Action::Restore { .. } => {
+                "Verify and copy Dropbox content to a new local path. Keep the Dropbox copy."
+            }
+            Action::Verify => "Read and compare file contents.",
+            Action::CommitArchive { .. } => {
+                "Verify the archive against the original again before removing the original."
+            }
+            Action::Unlink => {
+                "Restore verified ordinary files in place of the managed link. Keep the Dropbox copy."
+            }
+            Action::ReleaseLinkedOriginal => {
+                "Compare the retained original with the linked Dropbox contents, then release the retained copy."
+            }
+            Action::Unmanage {
+                remove_link,
+                restore_original,
+            } => match (remove_link, restore_original) {
+                (true, _) => {
+                    "Remove the verified symbolic link and its registration. Keep the Dropbox files."
+                }
+                (_, true) => {
+                    "Restore verified content to the original location and remove the registration. Keep the Dropbox files."
+                }
+                _ => "Remove the registration. Keep the local and Dropbox files.",
+            },
+            Action::Transition { .. } => {
+                "Prepare the new storage location and retain the previous Dropbox copy."
+            }
+            Action::ConvertReference { .. } => {
+                "Restore a verified local copy and register a managed destination. Retain the existing Dropbox content."
+            }
+            Action::RemapReference { .. } => {
+                "Point this reference at a different existing Dropbox location. Keep both locations in place."
+            }
+            Action::Resolve { .. } => "Apply the selected resolution to the recorded conflict.",
+        };
+        let estimate_from = match action {
+            Action::Restore { .. } | Action::ConvertReference { .. } => Some(destination.as_path()),
+            Action::Reconcile | Action::Transition { .. } => source.as_deref(),
+            _ => None,
+        };
+        let estimate = estimate_from.and_then(|path| files::logical_size(path).ok());
+        let target_exists = match action {
+            Action::Restore { target } | Action::ConvertReference { target, .. } => {
+                Some(fs::symlink_metadata(files::checked(target)?).is_ok())
+            }
+            _ => None,
+        };
+        Ok(
+            json!({"action":action,"source":source,"destination":destination,"effects":effects,
+            "estimated_bytes":estimate.map(|value| value.0), "estimated_files":estimate.map(|value| value.1),
+            "target_exists":target_exists}),
+        )
+    }
+
+    fn run(&self, managed: &mut Managed, action: Action) -> Result<()> {
+        let (source, destination) = self.paths(managed)?;
+        let local = || source.as_deref().context("No local source");
+        match action {
+            Action::Reconcile => {
+                ensure!(managed.enabled, "Item is suspended");
+                match managed.item.mode {
+                    Mode::Backup | Mode::Archive => self.backup(managed, local()?, &destination)?,
+                    Mode::Sync => self.sync(managed, local()?, &destination)?,
+                    Mode::Linked => self.link(managed, local()?, &destination)?,
+                    Mode::Reference => {
+                        ensure!(destination.exists(), "Dropbox location is unavailable")
+                    }
+                }
+                managed.last_run = now();
+                if let Ok((bytes, files)) = files::logical_size(&destination) {
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO item_stats VALUES (?1,?2,?3)",
+                        params![managed.item.id, bytes, files],
+                    )?;
+                }
+                if managed.item.mode == Mode::Archive {
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO archive_state VALUES (?1,?2,NULL)",
+                        params![managed.item.id, now()],
+                    )?;
+                }
+                self.save(managed)?;
+            }
+            Action::Incremental { paths } => {
+                self.incremental(managed, local()?, &destination, paths)?;
+                managed.last_run = now();
+                self.save(managed)?;
+            }
+            Action::Verify => {
+                let exclude = Self::exclusions(&managed.item)?;
+                let remote = files::scan(&destination, &exclude)?;
+                if let Some(source) = source
+                    .as_ref()
+                    .filter(|source| source.exists() && managed.item.mode != Mode::Linked)
+                {
+                    ensure!(
+                        files::scan(source, &exclude)?
+                            .iter()
+                            .all(|(key, value)| remote.get(key) == Some(value)),
+                        "Verification found differences"
+                    );
+                }
+            }
+            Action::Restore { target } => self.restore(&destination, &target)?,
+            Action::CommitArchive { cloud_confirmed } => {
+                ensure!(
+                    managed.item.mode == Mode::Archive && cloud_confirmed && managed.last_run > 0,
+                    "A verified archive and explicit Dropbox confirmation are required"
+                );
+                ensure!(
+                    managed.item.exclusions.is_empty(),
+                    "Archive contains exclusions; original must be retained"
+                );
+                self.release_archive(managed, local()?, &destination)?;
+            }
+            Action::Unlink => {
+                ensure!(managed.item.mode == Mode::Linked, "Item is not linked");
+                self.ensure_current_revision()?;
+                self.unlink(local()?, &destination)?;
+                managed.item.mode = Mode::Backup;
+                managed.enabled = false;
+                self.save(managed)?;
+                self.export()?;
+            }
+            Action::ReleaseLinkedOriginal => {
+                ensure!(managed.item.mode == Mode::Linked, "The item is not linked");
+                let source = local()?;
+                ensure!(
+                    fs::read_link(source)? == destination,
+                    "Local path is not the managed link"
+                );
+                let retained =
+                    source.with_file_name(format!(".dropboxmate-original-{}", managed.item.id));
+                ensure!(
+                    files::scan(&retained, &GlobSet::empty())?
+                        == files::scan(&destination, &GlobSet::empty())?,
+                    "The retained original differs from Dropbox. Review both versions before releasing it."
+                );
+                if retained.is_dir() {
+                    fs::remove_dir_all(retained)?;
+                } else {
+                    fs::remove_file(retained)?;
+                }
+            }
+            Action::Unmanage {
+                remove_link,
+                restore_original,
+            } => {
+                ensure!(
+                    !(remove_link && restore_original),
+                    "Choose one action for the local path"
+                );
+                self.ensure_current_revision()?;
+                if remove_link {
+                    ensure!(
+                        managed.item.mode == Mode::Linked
+                            && fs::read_link(local()?)? == destination
+                            && destination.exists(),
+                        "The managed link or its destination is unavailable"
+                    );
+                    fs::remove_file(local()?)?;
+                } else if restore_original {
+                    if managed.item.mode == Mode::Linked {
+                        self.unlink(local()?, &destination)?;
+                    } else {
+                        self.restore(&destination, local()?)?;
+                    }
+                }
+                self.unregister(&managed.item.id)?;
+            }
+            Action::Transition { mode } => {
+                let previous = managed.item.mode;
+                ensure!(
+                    previous != mode && mode != Mode::Reference && previous != Mode::Reference,
+                    "Use a local restore and register it to convert an existing Dropbox reference"
+                );
+                let source = local()?;
+                let mut proposal = Managed {
+                    item: managed.item.clone(),
+                    enabled: managed.enabled,
+                    source_override: managed.source_override.clone(),
+                    last_run: managed.last_run,
+                };
+                proposal.item.mode = mode;
+                let (_, target) = self.paths(&proposal)?;
+                self.ensure_current_revision()?;
+                if previous == Mode::Linked {
+                    self.unlink(source, &destination)?;
+                }
+                if previous == Mode::Archive && !source.exists() {
+                    self.restore(&destination, source)?;
+                }
+                managed.item.mode = mode;
+                self.validate(managed)?;
+                if target != destination {
+                    self.baseline(&managed.item.id, &Inventory::new())?;
+                }
+                match mode {
+                    Mode::Linked => self.link(managed, source, &target)?,
+                    Mode::Backup | Mode::Archive => self.backup(managed, source, &target)?,
+                    Mode::Sync => {
+                        self.baseline(&managed.item.id, &Inventory::new())?;
+                        self.sync(managed, source, &target)?;
+                    }
+                    Mode::Reference => unreachable!(),
+                }
+                managed.last_run = now();
+                self.save(managed)?;
+                self.export()?;
+            }
+            Action::RemapReference { destination } => {
+                ensure!(
+                    managed.item.mode == Mode::Reference,
+                    "Only Dropbox references can be remapped"
+                );
+                self.ensure_current_revision()?;
+                managed.item.destination = destination;
+                self.validate(managed)?;
+                ensure!(
+                    self.paths(managed)?.1.exists(),
+                    "Choose an existing Dropbox location"
+                );
+                self.save(managed)?;
+                self.export()?;
+            }
+            Action::ConvertReference {
+                mode,
+                target,
+                destination: relative,
+            } => {
+                ensure!(
+                    managed.item.mode == Mode::Reference && mode != Mode::Reference,
+                    "Select a local storage policy for the Dropbox reference"
+                );
+                self.ensure_current_revision()?;
+                managed.item.mode = mode;
+                managed.item.source = Some(target.clone());
+                managed.item.destination = relative;
+                managed.source_override = None;
+                managed.enabled = true;
+                self.validate(managed)?;
+                let (source, managed_destination) = self.paths(managed)?;
+                let source = source.context("A local path is required")?;
+                self.restore(&destination, &source)?;
+                match mode {
+                    Mode::Backup | Mode::Archive => {
+                        self.backup(managed, &source, &managed_destination)?
+                    }
+                    Mode::Sync => self.sync(managed, &source, &managed_destination)?,
+                    Mode::Linked => self.link(managed, &source, &managed_destination)?,
+                    Mode::Reference => unreachable!(),
+                }
+                managed.last_run = now();
+                self.save(managed)?;
+                self.export()?;
+            }
+            Action::Resolve { path, choice } => {
+                if !path.as_os_str().is_empty() {
+                    files::relative(&path)?;
+                }
+                let key = path.to_str().context("Unsupported file name")?;
+                let id = &managed.item.id;
+                let raw: String = self.db.query_row(
+                    "SELECT data FROM conflicts WHERE item=?1 AND path=?2",
+                    params![id, key],
+                    |row| row.get(0),
+                )?;
+                let conflict: Conflict = serde_json::from_str(&raw)?;
+                let first = Self::entry(local()?, &path);
+                let second = Self::entry(&destination, &path);
+                let digest = |path: &Path| -> Result<Option<String>> {
+                    Ok(Self::scan_optional(path, &GlobSet::empty())?.remove(Path::new("")))
+                };
+                let (left, right) = (digest(&first)?, digest(&second)?);
+                if matches!(choice, Resolution::Manual) {
+                    ensure!(
+                        left == right,
+                        "Finish resolving both versions before clearing the conflict"
+                    );
+                } else {
+                    ensure!(
+                        left == conflict.local && right == conflict.dropbox,
+                        "A conflicting file changed; reconcile manually"
+                    );
+                    match choice {
+                        Resolution::Local | Resolution::Both => {
+                            self.sync_entry(id, &first, &second, left.as_ref(), right.as_ref())?
+                        }
+                        Resolution::Dropbox => {
+                            self.sync_entry(id, &second, &first, right.as_ref(), left.as_ref())?
+                        }
+                        Resolution::Manual => unreachable!(),
+                    }
+                }
+                let mut inventory = self.inventory(id)?;
+                if let Some(value) = digest(&first)? {
+                    inventory.insert(path.clone(), value);
+                } else {
+                    inventory.remove(&path);
+                }
+                self.baseline(id, &inventory)?;
+                self.db.execute(
+                    "DELETE FROM conflicts WHERE item=?1 AND path=?2",
+                    params![id, key],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Enqueue a reconciliation for each continuously monitored item.
+    pub fn changed(&self, paths: &[PathBuf]) -> Result<()> {
+        for managed in self
+            .items()?
+            .into_iter()
+            .filter(|item| item.enabled && matches!(item.item.schedule, Schedule::Continuous))
+        {
+            let Ok((source, destination)) = self.paths(&managed) else {
+                continue;
+            };
+            let relevant = paths
+                .iter()
+                .filter(|path| {
+                    source.as_ref().is_some_and(|root| overlaps(root, path))
+                        || (managed.item.mode == Mode::Sync && overlaps(&destination, path))
+                })
+                .collect::<Vec<_>>();
+            if relevant.is_empty() {
+                continue;
+            }
+            let delta = source
+                .as_ref()
+                .filter(|source| source.is_dir())
+                .and_then(|source| {
+                    relevant
+                        .iter()
+                        .map(|path| {
+                            path.strip_prefix(source)
+                                .ok()
+                                .filter(|relative| {
+                                    !relative.as_os_str().is_empty() && path.is_file()
+                                })
+                                .map(Path::to_path_buf)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                });
+            let action = match delta {
+                Some(paths)
+                    if managed.item.mode == Mode::Backup
+                        && paths.len() <= 128
+                        && !self.inventory(&managed.item.id)?.is_empty() =>
+                {
+                    Action::Incremental { paths }
+                }
+                _ => Action::Reconcile,
+            };
+            self.queue_watch(&managed.item.id, action)?;
+        }
+        Ok(())
+    }
+
+    /// Return the tree roots required by continuous policies.
+    pub fn watch_roots(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut roots = BTreeSet::new();
+        for managed in self
+            .items()?
+            .into_iter()
+            .filter(|item| item.enabled && matches!(item.item.schedule, Schedule::Continuous))
+        {
+            let (source, destination) = self.paths(&managed)?;
+            roots.extend(source);
+            if managed.item.mode == Mode::Sync {
+                roots.insert(destination);
+            }
+        }
+        Ok(roots)
+    }
+
+    fn queue_watch(&self, id: &str, action: Action) -> Result<()> {
+        let pending: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT id,action FROM jobs WHERE item=?1 AND state='queued'
+            AND json_extract(action,'$.kind') IN ('reconcile','incremental') ORDER BY id LIMIT 1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((job, existing)) = pending {
+            let existing = serde_json::from_str::<Action>(&existing)?;
+            let next = match (existing, action) {
+                (Action::Incremental { paths: before }, Action::Incremental { paths: after }) => {
+                    Action::Incremental {
+                        paths: before
+                            .into_iter()
+                            .chain(after)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect(),
+                    }
+                }
+                _ => Action::Reconcile,
+            };
+            let next = match next {
+                Action::Incremental { ref paths } if paths.len() > 128 => Action::Reconcile,
+                next => next,
+            };
+            self.db.execute(
+                "UPDATE jobs SET action=?2 WHERE id=?1",
+                params![job, serde_json::to_string(&next)?],
+            )?;
+        } else {
+            self.db.execute(
+                "INSERT INTO jobs(item,action,state,queued) SELECT ?1,?2,'queued',?3
+                WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state='recovery_required')",
+                params![id, serde_json::to_string(&action)?, now()],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn auto_queue(&self, id: &str) -> Result<()> {
+        let action = serde_json::to_string(&Action::Reconcile)?;
+        self.db.execute("INSERT INTO jobs(item,action,state,queued)
+            SELECT ?1,?2,'queued',?3 WHERE NOT EXISTS
+            (SELECT 1 FROM jobs WHERE item=?1 AND state IN ('queued','running','paused','cancelling','recovery_required'))",
+            params![id,action,now()])?;
+        Ok(())
+    }
+
+    /// Queue startup and interval jobs at their appropriate times.
+    pub fn schedule(&self, started: u64, startup: bool) -> Result<()> {
+        for managed in self.items()?.into_iter().filter(|item| item.enabled) {
+            match managed.item.schedule {
+                Schedule::Startup if startup => self.auto_queue(&managed.item.id)?,
+                Schedule::Continuous if startup => self.auto_queue(&managed.item.id)?,
+                Schedule::Interval { seconds, catch_up } => {
+                    let floor = if catch_up { 0 } else { started };
+                    let last: u64 = self.db.query_row(
+                        "SELECT COALESCE(MAX(queued),0) FROM jobs WHERE item=?1",
+                        [&managed.item.id],
+                        |row| row.get(0),
+                    )?;
+                    if now().saturating_sub(last.max(floor)) >= seconds {
+                        self.auto_queue(&managed.item.id)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserve the next queued job before handing it to the worker.
+    pub fn claim(&self) -> Result<Option<Work>> {
+        if self.get::<bool>("paused")?.unwrap_or(false) || self.battery_pause()? {
+            return Ok(None);
+        }
+        let job: Option<Work> = self
+            .db
+            .query_row(
+                "SELECT candidate.id,candidate.item,candidate.action FROM jobs AS candidate
+                 WHERE candidate.state='queued' AND NOT EXISTS (
+                    SELECT 1 FROM jobs AS active WHERE active.state IN ('running','paused','cancelling')
+                    AND (active.item=candidate.item
+                      OR json_extract(active.action,'$.kind') NOT IN ('reconcile','incremental','verify')
+                      OR EXISTS(SELECT 1 FROM items WHERE id IN (active.item,candidate.item)
+                                AND json_extract(data,'$.item.mode')='linked')
+                      OR json_extract(candidate.action,'$.kind') NOT IN ('reconcile','incremental','verify')))
+                 ORDER BY candidate.id LIMIT 1",
+                [],
+                |row| {
+                    Ok(Work {
+                        id: row.get(0)?,
+                        item: row.get(1)?,
+                        action: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(job) = &job {
+            self.db.execute(
+                "UPDATE jobs SET state='running',started=?2,attempts=attempts+1 WHERE id=?1",
+                params![job.id, now()],
+            )?;
+        }
+        Ok(job)
+    }
+
+    /// Execute a claimed job and persist the result.
+    pub fn execute(&self, job: Work) -> Result<()> {
+        self.active.set(Some(job.id));
+        let result = self
+            .checkpoint()
+            .and_then(|()| self.item(&job.item))
+            .and_then(|mut item| self.run(&mut item, serde_json::from_str(&job.action)?));
+        self.active.set(None);
+        let cancelled: bool = self.db.query_row(
+            "SELECT state='cancelling' FROM jobs WHERE id=?1",
+            [job.id],
+            |row| row.get(0),
+        )?;
+        let (state, error) = match result {
+            Err(_) if cancelled => ("cancelled", None),
+            Ok(()) => ("completed", None),
+            Err(error) => ("failed", Some(format!("{error:#}"))),
+        };
+        self.db.execute(
+            "UPDATE jobs SET state=?2,finished=?3,error=?4 WHERE id=?1",
+            params![job.id, state, now(), error],
+        )?;
+        Ok(())
+    }
+
+    /// Remove only operational registration and keep user content in place.
+    fn unregister(&self, id: &str) -> Result<Value> {
+        let managed = self.item(id)?;
+        self.db.execute("DELETE FROM items WHERE id=?1", [id])?;
+        if let Err(error) = self.export() {
+            self.save(&managed)?;
+            return Err(error);
+        }
+        self.db.execute(
+            "UPDATE jobs SET state='cancelled' WHERE item=?1 AND state='queued'",
+            [id],
+        )?;
+        for table in [
+            "baseline",
+            "conflicts",
+            "item_stats",
+            "archive_state",
+            "archive_release",
+            "retained_deletions",
+        ] {
+            self.db
+                .execute(&format!("DELETE FROM {table} WHERE item=?1"), [id])?;
+        }
+        Ok(Value::Null)
+    }
+
+    /// Handle a service operation without performing long-running transfers.
+    pub fn request(&mut self, request: Request) -> Result<Value> {
+        if matches!(
+            &request,
+            Request::Configure { .. }
+                | Request::Add { .. }
+                | Request::UpdateItem { .. }
+                | Request::Enable { .. }
+                | Request::Remove { .. }
+                | Request::Export
+                | Request::Import
+                | Request::RecoverConfiguration { .. }
+        ) {
+            let active: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('running','paused','cancelling'))", [], |row| row.get(0))?;
+            ensure!(
+                !active,
+                "Wait for the active operation before editing configuration"
+            );
+        }
+        match request {
+            Request::Status => {
+                let env = self.get::<Environment>("environment")?;
+                let manifest = env
+                    .as_ref()
+                    .and_then(|_| self.read_manifest().ok().flatten());
+                let portable = self.get::<String>("revision")?;
+                let divergent = manifest
+                    .as_ref()
+                    .and_then(|head| self.divergent_revisions(head).ok())
+                    .unwrap_or_default();
+                Ok(
+                    json!({"version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"device":self.device,"environment":env,
+                    "discovered":crate::storage::Provider::Dropbox.discover(),"free_bytes":files::free_bytes(&self.state).ok(),"paused":self.get::<bool>("paused")?.unwrap_or(false),
+                    "portable_configuration":manifest.is_some(),
+                    "dropbox_available":env.as_ref().map(|environment| environment.dropbox.is_dir()),
+                    "preferences":self.preferences()?, "battery_paused":self.battery_pause()?,
+                    "configuration_changed":!divergent.is_empty() || manifest.as_ref().map(|value| &value.revision) != portable.as_ref(),
+                    "divergent_revisions":divergent,
+                    "portable_revision":portable}),
+                )
+            }
+            Request::Preferences { value } => {
+                ensure!(
+                    (1..=4).contains(&value.concurrent_jobs),
+                    "Select between one and four concurrent jobs"
+                );
+                ensure!(
+                    matches!(value.appearance.as_str(), "system" | "light" | "dark"),
+                    "Unsupported appearance"
+                );
+                self.set("preferences", &value)?;
+                Ok(json!(value))
+            }
+            Request::List => self.listing(),
+            Request::Jobs => {
+                let mut statement = self.db.prepare("SELECT jobs.id,item,action,state,queued,started,finished,error,attempts, total,files,progress.bytes,current
+                    ,transfer_estimates.bytes FROM jobs LEFT JOIN progress ON progress.job=jobs.id
+                    LEFT JOIN transfer_estimates ON transfer_estimates.job=jobs.id ORDER BY jobs.id DESC LIMIT 250")?;
+                let rows = statement.query_map([], |row| {
+                    let action: String = row.get(2)?;
+                    Ok(json!({"id":row.get::<_,i64>(0)?,"item":row.get::<_,String>(1)?,
+                        "action":serde_json::from_str::<Value>(&action).unwrap_or_default(),
+                        "state":row.get::<_,String>(3)?,"queued":row.get::<_,u64>(4)?,
+                        "started":row.get::<_,Option<u64>>(5)?,"finished":row.get::<_,Option<u64>>(6)?,
+                        "error":row.get::<_,Option<String>>(7)?,"attempts":row.get::<_,u64>(8)?,
+                        "total_files":row.get::<_,Option<u64>>(9)?,"processed_files":row.get::<_,Option<u64>>(10)?,
+                        "processed_bytes":row.get::<_,Option<u64>>(11)?,"current":row.get::<_,Option<String>>(12)?,
+                        "total_bytes":row.get::<_,Option<u64>>(13)?}))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(json!(rows))
+            }
+            Request::JobDetails { job } => {
+                let mut statement = self
+                    .db
+                    .prepare("SELECT path,bytes FROM job_files WHERE job=?1 ORDER BY entry")?;
+                let rows = statement
+                    .query_map([job], |row| {
+                        Ok(json!({"path":row.get::<_,String>(0)?,"bytes":row.get::<_,u64>(1)?}))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(json!(rows))
+            }
+            Request::UpdateItem { item } => {
+                let before = self.item(&item.id)?;
+                ensure!(
+                    before.item.source == item.source
+                        && before.item.destination == item.destination
+                        && before.item.mode == item.mode,
+                    "Review a storage transition before changing paths or mode"
+                );
+                let after = Managed {
+                    item,
+                    enabled: before.enabled,
+                    source_override: before.source_override.clone(),
+                    last_run: before.last_run,
+                };
+                self.validate(&after)?;
+                self.save(&after)?;
+                if let Err(error) = self.export() {
+                    self.save(&before)?;
+                    return Err(error);
+                }
+                Ok(json!(after))
+            }
+            Request::Conflicts { id } => {
+                let mut statement = self
+                    .db
+                    .prepare("SELECT path,data FROM conflicts WHERE item=?1 ORDER BY path")?;
+                let rows = statement
+                    .query_map([id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .map(|row| -> Result<Value> {
+                        let (path, data) = row?;
+                        Ok(json!({"path":path,"versions":serde_json::from_str::<Conflict>(&data)?}))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!(rows))
+            }
+            Request::Configure { dropbox, namespace } => {
+                files::relative(&namespace)?;
+                let provider = crate::storage::Provider::Dropbox;
+                let dropbox = provider.validate_root(&dropbox)?;
+                ensure!(
+                    dropbox.is_dir()
+                        && dropbox.parent().is_some()
+                        && !overlaps(&dropbox, &self.state),
+                    "Choose an existing Dropbox directory outside local operational state"
+                );
+                files::checked(&dropbox.join(&namespace))?;
+                ensure!(
+                    self.items()?.is_empty(),
+                    "Remove existing item registrations before changing the root"
+                );
+                self.set(
+                    "environment",
+                    &Environment {
+                        dropbox,
+                        namespace,
+                        provider,
+                    },
+                )?;
+                self.db
+                    .execute("DELETE FROM settings WHERE key='revision'", [])?;
+                self.request(Request::Status)
+            }
+            Request::Add { mut item } => {
+                ensure!(self.item(&item.id).is_err(), "Item already exists");
+                if let (Some(source), Some(home)) = (item.source.as_mut(), std::env::var_os("HOME"))
+                {
+                    if let Ok(rest) = source.strip_prefix(home) {
+                        *source = Path::new("$HOME").join(rest);
+                    }
+                }
+                let managed = Managed {
+                    item,
+                    enabled: true,
+                    source_override: None,
+                    last_run: 0,
+                };
+                self.validate(&managed)?;
+                self.save(&managed)?;
+                if let Err(error) = self.export() {
+                    self.db
+                        .execute("DELETE FROM items WHERE id=?1", [&managed.item.id])?;
+                    return Err(error);
+                }
+                Ok(json!(managed))
+            }
+            Request::Enable {
+                id,
+                enabled,
+                source_override,
+            } => {
+                let mut managed = self.item(&id)?;
+                managed.enabled = enabled;
+                if source_override.is_some() {
+                    managed.source_override = source_override;
+                }
+                self.validate(&managed)?;
+                self.save(&managed)?;
+                self.write_device()?;
+                Ok(json!(managed))
+            }
+            Request::Remove { id } => self.unregister(&id),
+            Request::Plan { id, action } => self.plan(&self.item(&id)?, &action),
+            Request::Queue { id, action } => {
+                let item = self.item(&id)?;
+                if matches!(action, Action::Reconcile) {
+                    ensure!(item.enabled, "Item is suspended");
+                }
+                self.db.execute(
+                    "INSERT INTO jobs(item,action,state,queued) VALUES (?1,?2,'queued',?3)",
+                    params![id, serde_json::to_string(&action)?, now()],
+                )?;
+                Ok(json!(self.db.last_insert_rowid()))
+            }
+            Request::Pause { paused } => {
+                self.set("paused", &paused)?;
+                Ok(json!(paused))
+            }
+            Request::Cancel { job } => {
+                ensure!(self.db.execute("UPDATE jobs SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END WHERE id=?1 AND state IN ('queued','running','paused')", [job])? == 1,
+                    "Only queued or active jobs can be cancelled");
+                Ok(Value::Null)
+            }
+            Request::Retry { job } => {
+                ensure!(self.db.execute("UPDATE jobs SET state='queued',error=NULL WHERE id=?1 AND state IN ('failed','recovery_required','cancelled')", [job])? == 1,
+                    "This job cannot be retried");
+                Ok(Value::Null)
+            }
+            Request::Export => self.export(),
+            Request::Import => self.import(),
+            Request::InspectConfiguration { file, revision } => {
+                let history = if let Some(revision) = revision {
+                    ensure!(file.is_none(), "Choose a file or a Dropbox revision");
+                    Uuid::parse_str(&revision)?;
+                    Some(
+                        self.root()?
+                            .join(".dropboxmate/history")
+                            .join(format!("{revision}.json")),
+                    )
+                } else {
+                    file
+                };
+                Ok(json!(self.portable(history.as_deref())?))
+            }
+            Request::ExportConfiguration { file } => {
+                let file = files::checked(&file)?;
+                ensure!(
+                    !file.exists()
+                        && !overlaps(&file, &self.state)
+                        && !overlaps(&file, &self.root()?),
+                    "Choose a new configuration file outside the operational and managed directories"
+                );
+                let snapshot = self.snapshot(self.read_manifest()?.as_ref())?;
+                files::json_new(&file, &snapshot)?;
+                Ok(json!(file))
+            }
+            Request::RecoverConfiguration {
+                file,
+                revision,
+                keep_local,
+            } => self.recover_configuration(file.as_deref(), &revision, keep_local),
+        }
+    }
+}

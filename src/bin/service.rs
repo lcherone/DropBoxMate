@@ -1,0 +1,196 @@
+//! Background process and local socket endpoint.
+
+use anyhow::{Context, Result, ensure};
+use dropboxmate::{
+    engine::{Engine, Work},
+    protocol::{Request, Response, state_dir},
+};
+use notify::{Event, RecursiveMode, Watcher};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::PathBuf,
+    sync::mpsc::{self, TrySendError},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Read and dispatch one bounded request.
+fn serve(engine: &mut Engine, mut stream: UnixStream) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+    let mut line = String::new();
+    BufReader::new(&stream)
+        .take(1_048_577)
+        .read_line(&mut line)?;
+    ensure!(line.len() <= 1_048_576, "Command exceeds size limit");
+    let result = serde_json::from_str::<Request>(&line)
+        .map_err(Into::into)
+        .and_then(|request| engine.request(request));
+    let response = match result {
+        Ok(data) => Response {
+            data: Some(data),
+            error: None,
+        },
+        Err(error) => Response {
+            data: None,
+            error: Some(format!("{error:#}")),
+        },
+    };
+    serde_json::to_writer(&mut stream, &response)?;
+    stream.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Run the singleton background service.
+fn main() -> Result<()> {
+    let state = state_dir();
+    fs::create_dir_all(&state)?;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    let socket = state.join("service.sock");
+    let _lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state.join("service.lock"))?;
+    _lock
+        .try_lock()
+        .context("DropBoxMate's service is already running")?;
+    if socket.exists() {
+        fs::remove_file(&socket)?;
+    }
+    let mut engine = Engine::open(&state)?;
+    let listener = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    let (tx, rx) = mpsc::sync_channel(512);
+    let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = overflow.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        if matches!(tx.try_send(event), Err(TrySendError::Full(_))) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    })?;
+    let mut schedule_floor = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    engine.schedule(schedule_floor, true)?;
+    let (complete, completed) = mpsc::sync_channel(4);
+    let mut workers = Vec::new();
+    let mut idle = BTreeSet::new();
+    for index in 0..4 {
+        let (dispatch, work) = mpsc::sync_channel::<Work>(1);
+        let complete = complete.clone();
+        let worker = Engine::worker(&state)?;
+        thread::spawn(move || {
+            while let Ok(job) = work.recv() {
+                if let Err(error) = worker.execute(job) {
+                    eprintln!("{error:#}");
+                }
+                if complete.send(index).is_err() {
+                    break;
+                }
+            }
+        });
+        workers.push(dispatch);
+        idle.insert(index);
+    }
+    let mut watched = BTreeSet::new();
+    let mut events = BTreeSet::<PathBuf>::new();
+    let mut next_watch = Instant::now();
+    let mut last_event = Instant::now();
+    let mut last_flush = Instant::now();
+    let mut next_configuration_review = Instant::now();
+    loop {
+        while let Ok((stream, _)) = listener.accept() {
+            if let Err(error) = serve(&mut engine, stream) {
+                eprintln!("{error:#}");
+            }
+        }
+        if Instant::now() >= next_watch {
+            if Instant::now().saturating_duration_since(next_watch) > Duration::from_secs(5) {
+                events.extend(watched.iter().cloned());
+                schedule_floor = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            }
+            if let Err(error) = engine.schedule(schedule_floor, false) {
+                eprintln!("{error:#}");
+            }
+            if let Ok(roots) = engine.watch_roots() {
+                let roots = roots
+                    .into_iter()
+                    .filter_map(|path| {
+                        if path.is_dir() {
+                            Some(path)
+                        } else {
+                            path.parent().map(PathBuf::from)
+                        }
+                    })
+                    .collect::<BTreeSet<_>>();
+                for path in watched.difference(&roots) {
+                    let _ = watcher.unwatch(path);
+                }
+                let mut active = watched
+                    .intersection(&roots)
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                for path in roots.difference(&watched) {
+                    if watcher.watch(path, RecursiveMode::Recursive).is_ok() {
+                        active.insert(path.clone());
+                    }
+                }
+                watched = active;
+            }
+            next_watch = Instant::now() + Duration::from_secs(2);
+        }
+        for event in rx.try_iter().take(512) {
+            match event {
+                Ok(event) if !event.need_rescan() => {
+                    if event.kind.is_access() {
+                        continue;
+                    }
+                    events.extend(event.paths.into_iter().filter(|path| {
+                        !path
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with(".dropboxmate-"))
+                    }));
+                }
+                _ => events.extend(watched.iter().cloned()),
+            }
+            last_event = Instant::now();
+        }
+        if overflow.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            events.extend(watched.iter().cloned());
+        }
+        if !events.is_empty()
+            && (last_event.elapsed() > Duration::from_millis(650)
+                || last_flush.elapsed() > Duration::from_secs(5))
+        {
+            last_flush = Instant::now();
+            let paths = std::mem::take(&mut events).into_iter().collect::<Vec<_>>();
+            if let Err(error) = engine.changed(&paths) {
+                eprintln!("{error:#}");
+            }
+        }
+        idle.extend(completed.try_iter());
+        if idle.len() == workers.len() && Instant::now() >= next_configuration_review {
+            if let Err(error) = engine.reconcile_portable_branches() {
+                eprintln!("{error:#}");
+            }
+            next_configuration_review = Instant::now() + Duration::from_secs(5);
+        }
+        while workers.len() - idle.len() < engine.concurrency()? {
+            let Some(index) = idle.first().copied() else {
+                break;
+            };
+            let Some(job) = engine.claim()? else {
+                break;
+            };
+            idle.remove(&index);
+            workers[index].send(job)?;
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+}
