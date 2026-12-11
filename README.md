@@ -35,7 +35,7 @@ Run on demand, on a schedule or continuously. Continuous backups batch filesyste
 
 **Check Source** spots symbolic links and offline files before you commit to a regular run. Choose **Review Issues…** to see the affected paths, exclude an entry or folder, and check again. If the links belong in your backup, create a one-off compressed snapshot that preserves them.
 
-![Managed Storage showing one source issue in Studio Site and a shortcut to exclude its node_modules folder](docs/assets/screenshots/source-check.webp)
+![Source issue review showing a symbolic link, an Exclude menu and the option to create a compressed backup](docs/assets/screenshots/source-check.webp)
 
 ## See what ran and what changed
 

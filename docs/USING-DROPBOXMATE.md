@@ -10,7 +10,7 @@ Open **Settings** from the sidebar or press **Command–Comma**. Under **Storage
 
 Open **Managed Storage** and use **Choose File or Folder…** or **Enter Path…**. Both options move under **Add Item** after you add your first item. You can also drop a file or folder onto the page.
 
-Choose a source outside Dropbox to see the **Backup**, **Two-way Sync**, **Linked Storage** and **Cloud Archive** cards. Choose a file or folder already inside Dropbox to set up a **Dropbox Reference**.
+Choose a source outside Dropbox to see the **Backup**, **Two-way Sync**, **Linked Storage** and **Cloud Archive** cards. Choose a file or folder already inside Dropbox to set up a **Dropbox Reference**. [View the policy chooser](assets/screenshots/backup-policy.webp).
 
 Use **Review Policy** to check the destination and what DropBoxMate will do. **Confirm and Queue** registers the item. For **Backup**, **Two-way Sync** and **Cloud Archive**, a source check runs first. When it passes, select **Queue Operation** in **Review Storage Operation** to start the first run. For **Linked Storage** and **Dropbox Reference**, registration queues the first operation directly. Open **Activity** to check progress or inspect file transfers.
 
