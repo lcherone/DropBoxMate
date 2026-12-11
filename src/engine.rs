@@ -1664,15 +1664,16 @@ impl Engine {
             safe || source.starts_with("/private/tmp"),
             "Choose a regular user folder for linked storage"
         );
+        let exclude = GlobSet::empty();
         let retained = source.with_file_name(format!(".dropboxmate-original-{}", managed.item.id));
         if matches!(fs::symlink_metadata(source), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
             && retained.exists()
         {
             ensure!(
-                files::scan(&retained, &GlobSet::empty())?
-                    == files::scan(destination, &GlobSet::empty())?,
+                self.scan(&retained, &exclude)? == self.scan(destination, &exclude)?,
                 "Interrupted link retained its original. Compare it with the Dropbox copy before proceeding."
             );
+            self.checkpoint()?;
             symlink(destination, source)?;
             ensure!(
                 source.canonicalize()? == destination,
@@ -1680,8 +1681,8 @@ impl Engine {
             );
             return Ok(());
         }
-        let local = files::scan(source, &GlobSet::empty())?;
-        let remote = self.scan_optional(destination, &GlobSet::empty())?;
+        let local = self.scan(source, &exclude)?;
+        let remote = self.scan_optional(destination, &exclude)?;
         ensure!(
             remote
                 .iter()
@@ -1690,8 +1691,7 @@ impl Engine {
         );
         self.transfer(source, destination, &local, &remote)?;
         ensure!(
-            files::scan(destination, &GlobSet::empty())? == local
-                && files::scan(source, &GlobSet::empty())? == local,
+            self.scan(destination, &exclude)? == local && self.scan(source, &exclude)? == local,
             "Link verification failed"
         );
         ensure!(
@@ -1699,6 +1699,7 @@ impl Engine {
             "An earlier original is retained at {}",
             retained.display()
         );
+        self.checkpoint()?;
         fs::rename(source, &retained)?;
         if let Err(error) = symlink(destination, source) {
             fs::rename(retained, source)?;
@@ -3109,6 +3110,51 @@ mod tests {
             assert_eq!(fs::read(&source)?, b"same content");
             assert_eq!(fs::read(&archive)?, b"same content");
             assert!(!fixture.join(format!(".dropboxmate-archive-{id}")).exists());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Cancel Linked Storage setup after copying and leave the source at its ordinary path.
+    #[test]
+    fn cancelled_link_setup_keeps_source_in_place() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let source = fixture.join("original");
+            let destination = fixture.join("managed");
+            fs::write(&source, b"original data")?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"linked", "name":"Linked", "source":source, "destination":"managed",
+                    "mode":"linked"
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            let job = engine.enqueue("linked", &Action::Reconcile)?;
+            assert_eq!(engine.claim()?.context("Expected Linked Storage job")?.id, job);
+            engine.active.set(Some(job));
+            engine.db.execute_batch(
+                "CREATE TEMP TRIGGER cancel_link_after_copy AFTER INSERT ON progress
+                 WHEN NEW.files = NEW.total BEGIN
+                    UPDATE jobs SET state='cancelling' WHERE id=NEW.job;
+                 END;",
+            )?;
+            let error = engine
+                .link(&managed, &source, &destination)
+                .err()
+                .context("Linked Storage setup completed after cancellation")?;
+            assert!(error.to_string().contains("Cancelled"));
+            assert!(!fs::symlink_metadata(&source)?.is_symlink());
+            assert_eq!(fs::read(&source)?, b"original data");
+            assert_eq!(fs::read(&destination)?, b"original data");
+            assert!(!fixture.join(".dropboxmate-original-linked").exists());
             Ok(())
         })();
         drop(engine);
