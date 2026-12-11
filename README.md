@@ -2,73 +2,77 @@
   <img src="docs/assets/branding/hero.svg" width="100%" alt="DropBoxMate, with a mint storage mark and a folder connected to a drive">
 </p>
 
-<h1 align="center">Keep your files where they belong.</h1>
+<h1 align="center">Give every folder a plan.</h1>
 
 <p align="center">
-  DropBoxMate is a macOS app for backing up, syncing and archiving files through the Dropbox folder on your Mac.
-  Give each project its own storage policy and review what will happen before you queue it.
+  Keep active projects where you work, send a backup to Dropbox, and archive finished work when you need the space. DropBoxMate gives each folder its own rules, right from your Mac.
 </p>
 
-<p align="center"><strong>macOS 13+ · Local build · Version 0.2.0</strong></p>
+<p align="center"><strong>macOS 13 or later · Apple silicon download · Uses the Dropbox desktop app</strong></p>
 
 <p align="center">
-  <a href="#get-started"><strong>Get started</strong></a> ·
+  <a href="https://github.com/lcherone/DropBoxMate/releases/latest"><strong>Download for Mac</strong></a> ·
   <a href="#choose-how-each-folder-is-managed">Explore features</a> ·
-  <a href="#see-a-backup-in-action">Watch the demo</a> ·
+  <a href="#watch-a-backup">Watch a backup</a> ·
   <a href="docs/USING-DROPBOXMATE.md">User guide</a>
 </p>
 
-![DropBoxMate Activity showing the completed Trip Photos backup and recent jobs for four other sample projects](docs/assets/screenshots/backup-activity.webp)
+![DropBoxMate Activity showing a searchable table of recent operations for sample projects](docs/assets/screenshots/backup-activity.webp)
 
 ## Choose how each folder is managed
 
-Project files, shared drafts and finished work often need different rules. In DropBoxMate, each item has its own policy, schedule and destination.
-
-| Use | What happens |
+| Policy | When to use it |
 | :-- | :-- |
-| **Backup** | Keep working at the original location while DropBoxMate copies changes into Dropbox. |
-| **Two-way sync** | Work from either location and review independently changed versions when they conflict. |
-| **Linked storage** | Move work to one managed location while its original path continues to resolve. |
-| **Cloud archive** | Verify a copy locally, then release the original after you confirm the Dropbox upload. |
-| **Dropbox reference** | Register files already in Dropbox and restore local copies when needed. |
+| **Backup** | Keep working from the original folder while DropBoxMate copies updates to Dropbox. Choose how backups handle deleted files. |
+| **Two-way sync** | Work from either location. When copies change independently, review the conflict and decide what to keep. |
+| **Linked storage** | Move files into managed storage while keeping their original path usable. |
+| **Cloud archive** | File away finished work and reclaim local space after confirming Dropbox has uploaded the verified copy. |
+| **Dropbox reference** | Register something already in Dropbox so you can restore a verified local copy when you need it. |
 
-## See a backup in action
+## Back up the work that matters
 
-Choose a folder, select **Backup**, then review the destination before confirming. **Activity** shows the queued work, completed jobs and individual file transfers.
+Run on demand, on a schedule or continuously. Continuous backups batch filesystem changes, so active projects can stay backed up as you work. Use exclusion patterns for build output, caches or dependency folders.
+
+**Check Source** spots symbolic links and offline files before you commit to a regular run. From the results, exclude a single entry or an enclosing folder and check again. If the links belong in your backup, create a one-off compressed snapshot that preserves them.
+
+![Managed Storage showing one source issue in Studio Site and a shortcut to exclude its node_modules folder](docs/assets/screenshots/source-check.webp)
+
+## See what ran and what changed
+
+Search, filter and sort recent operations in **Activity**. Open a job to see its progress, timing, errors and recorded file transfers. Copy its debug report when you need to share what went wrong.
+
+The background service can keep working after you close the window. Use the menu bar or **Settings** to manage the queue, and set limits for transfer speed, free space and battery use. On another Mac, preview your portable configuration, import it suspended, then choose which policies to activate.
+
+![Processing settings showing worker count, per-worker speed, free-space reserve and battery controls](docs/assets/screenshots/processing-settings.webp)
+
+## Watch a backup
+
+Pick a folder, choose **Backup**, and review the destination and rules before queuing the job.
 
 <details>
-<summary>Play the backup walkthrough</summary>
+<summary>Play the backup walkthrough from an earlier build</summary>
 
-![Recorded DropBoxMate walkthrough showing the Backup policy, the review screen and its completed job in Activity](docs/assets/demos/backup-walkthrough.gif)
+![Recorded DropBoxMate walkthrough showing policy selection, review and the completed job in Activity](docs/assets/demos/backup-walkthrough.gif)
 
 </details>
 
-![The Add Managed Item form showing Backup selected and a separate Dropbox destination field](docs/assets/screenshots/backup-policy.webp)
+## Install on your Mac
 
-## Control the work and recover on another Mac
+1. Download the Apple silicon disk image from the [latest release](https://github.com/lcherone/DropBoxMate/releases/latest). Open it and drag DropBoxMate to **Applications**.
+2. With the Dropbox desktop app set up, open DropBoxMate and select your local Dropbox folder under **Settings → Storage**.
+3. Open **Managed Storage**, add a file or folder, and review your first policy.
 
-Set transfer limits, backup defaults and startup behaviour in **Settings**. DropBoxMate's background service can continue while the main window is closed. On a new Mac, review the portable configuration from Dropbox, import it suspended, and decide which paths and policies to activate.
-
-![Processing settings showing the worker count, per-worker speed, free-space reserve and battery toggle](docs/assets/screenshots/processing-settings.webp)
-
-## Get started
-
-You’ll need macOS 13 or later, the Dropbox desktop app with an available local folder, and Rust plus the macOS command-line tools to build the disk image.
-
-1. From this checkout, run `scripts/package.sh`.
-2. Open the generated `dist/DropBoxMate.dmg`, then copy DropBoxMate to Applications.
-3. In **Settings → Storage**, choose the local Dropbox folder. Add a file or folder from **Managed Storage** to try your first policy.
-
-The packaging script creates an ad hoc signed local build. See [build and distribution](docs/DEVELOPMENT.md) for test commands and signing options.
+The download is ad hoc signed and has no Apple notarisation. If macOS blocks the first launch, follow the **Open Anyway** steps in Apple's guide after verifying the download source. Intel Mac users can [build from source](docs/DEVELOPMENT.md). [Apple’s guide to opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
 
 <details>
-<summary>What does “verified archive” mean?</summary>
+<summary>How does archive verification work?</summary>
 
-DropBoxMate verifies the copy in the local Dropbox folder. Check upload status in Dropbox before choosing **Confirm Upload and Release**. Dropbox also handles making files online-only and downloading them again.
+DropBoxMate verifies the copy in the local Dropbox folder. Check the upload status in Dropbox before choosing **Confirm Upload and Release**. The Dropbox desktop app handles uploads, online-only files and downloading them again.
 
 </details>
 
-## Explore further
+## Learn more
 
-- [User guide](docs/USING-DROPBOXMATE.md) for policies, settings, restores and machine recovery
-- [Build and development](docs/DEVELOPMENT.md) for packaging, architecture, tests and troubleshooting
+- [User guide](docs/USING-DROPBOXMATE.md) for policies, file rules, restores and machine recovery
+- [Build and development](docs/DEVELOPMENT.md) for packaging, architecture and tests
+- [GitHub issues](https://github.com/lcherone/DropBoxMate/issues) for bugs and feature requests

@@ -10,12 +10,12 @@
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>DropBoxMate</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleShortVersionString</key><string>0.3.0</string>
     <key>CFBundleURLTypes</key><array><dict>
         <key>CFBundleURLName</key><string>local.dropboxmate.desktop</string>
         <key>CFBundleURLSchemes</key><array><string>dropboxmate</string></array>
     </dict></array>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleVersion</key><string>3</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSDocumentsFolderUsageDescription</key><string>DropBoxMate reads the folders you select for managed storage.</string>

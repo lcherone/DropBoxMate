@@ -22,6 +22,7 @@ use std::{
 
 /// Read and dispatch one bounded request.
 fn serve(engine: &mut Engine, mut stream: UnixStream) -> Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
     let mut line = String::new();
@@ -42,8 +43,9 @@ fn serve(engine: &mut Engine, mut stream: UnixStream) -> Result<()> {
             error: Some(format!("{error:#}")),
         },
     };
-    serde_json::to_writer(&mut stream, &response)?;
-    stream.write_all(b"\n")?;
+    let mut message = serde_json::to_vec(&response)?;
+    message.push(b'\n');
+    stream.write_all(&message)?;
     Ok(())
 }
 

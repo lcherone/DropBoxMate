@@ -241,8 +241,6 @@ struct DesktopView: View {
     @State private var search = ""
     @State private var descending = false
     @State private var filter = "all"
-    @State private var operationFiles: [Int: [Record]] = [:]
-    @State private var copiedReport: Int?
     @State private var reviewAfterCheck: (item: String, job: Int)?
     @State private var draft: Draft?
     @State private var recovery: RecoveryDraft?
@@ -679,6 +677,11 @@ struct DesktopView: View {
                 Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
             if let count, count > 0, let checkID {
+                if let dependency = dependencyFolder(in: issues) {
+                    Button("Exclude \(dependency.folder)/…") {
+                        excludeIssue(id, scan: checkID, path: dependency.path, folder: dependency.folder)
+                    }
+                }
                 ForEach(issues.indices, id: \.self) { index in
                     let issue = issues[index]
                     let path = issue["path"] as? String ?? ""
@@ -691,10 +694,14 @@ struct DesktopView: View {
                         }
                         Spacer()
                         if issue["excludable"] as? Bool == true {
-                            Button("Add to Exclusions") {
-                                confirm("Exclude this entry?", "\(path) will be skipped by future backups of this item.", "Add to Exclusions") {
-                                    model.send([["command":"exclude_path", "id":id, "scan":checkID, "path":path],
-                                                ["command":"queue", "id":id, "action":["kind":"preflight"]]])
+                            Menu("Exclude") {
+                                Button("This Entry") { excludeIssue(id, scan: checkID, path: path) }
+                                let folders = enclosingFolders(path)
+                                if !folders.isEmpty {
+                                    Divider()
+                                    ForEach(folders, id: \.self) { folder in
+                                        Button("Folder: \(folder)") { excludeIssue(id, scan: checkID, path: path, folder: folder) }
+                                    }
                                 }
                             }.fixedSize()
                         }
@@ -720,97 +727,53 @@ struct DesktopView: View {
         .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
     }
 
-    private var activity: some View {
-        Group {
-            if model.jobs.isEmpty {
-                PageMessage(title: "No activity yet", symbol: "clock",
-                            message: "Queued and completed operations will appear here.") {
-                    Button("Managed Storage") { section = .storage }.buttonStyle(BrandPrimaryButton())
-                }
-            } else {
-                List {
-                    ForEach(model.jobs.compactMap { job in
-                        (job["id"] as? Int).map { (id: $0, record: job) }
-                    }, id: \.id) { entry in
-                        let job = entry.record
-                        let id = entry.id
-                        let state = job["state"] as? String ?? ""
-                        let action = (job["action"] as? Record)?["kind"] as? String ?? ""
-                        let name = model.items.first { ($0["item"] as? Record)?["id"] as? String == job["item"] as? String }
-                            .flatMap { ($0["item"] as? Record)?["name"] as? String } ?? "Unmanaged item"
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack {
-                                Text(name).fontWeight(.semibold)
-                                Text(["preflight":"Source Check", "update_policy":"Policy Change", "exclude_path":"Add Exclusion"][action]
-                                     ?? action.replacingOccurrences(of: "_", with: " ").capitalized)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if state == "completed" {
-                                    Label("Completed", systemImage: "checkmark.circle.fill").foregroundStyle(Brand.accent)
-                                } else {
-                                    Text(state.replacingOccurrences(of: "_", with: " ").capitalized).foregroundStyle(.secondary)
-                                }
-                                if ["queued","running","paused"].contains(state) {
-                                    Button("Cancel") { model.send([["command":"cancel", "job":id]]) }
-                                } else if ["cancelled","failed","recovery_required"].contains(state) {
-                                    Button("Retry") { model.send([["command":"retry", "job":id]]) }
-                                }
-                            }
-                            if let total = job["total_files"] as? Double, let files = job["processed_files"] as? Double {
-                                if state == "running" || state == "paused" {
-                                    ProgressView(value: files, total: max(total, 1))
-                                }
-                                Text("\(Int(files)) of \(Int(total)) entries · \(ByteCountFormatter.string(fromByteCount: job["processed_bytes"] as? Int64 ?? 0, countStyle: .file)) copied")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            if let error = job["error"] as? String {
-                                Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                                Button {
-                                    copyReport(job, name: name)
-                                } label: {
-                                    Label(copiedReport == id ? "Report Copied" : "Copy Report",
-                                          systemImage: copiedReport == id ? "checkmark" : "doc.on.doc")
-                                }.buttonStyle(.borderless)
-                            }
-                            if let result = job["result"] as? Record, state == "completed" {
-                                if let archive = result["archive"] as? String {
-                                    Button("Show Archive in Finder") {
-                                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: archive)])
-                                    }.buttonStyle(.borderless)
-                                }
-                                if let count = result["count"] as? Int {
-                                    Button(count == 0 ? "Source Check Passed" : "Review Source Issues (\(count))") {
-                                        model.selected = job["item"] as? String
-                                        section = .storage
-                                    }.buttonStyle(.borderless)
-                                }
-                            }
-                            if state == "running", let path = job["current"] as? String {
-                                Text(path).font(.caption).lineLimit(1).foregroundStyle(.secondary)
-                            }
-                            DisclosureGroup("File Activity", isExpanded: Binding(
-                                get: { operationFiles[id] != nil },
-                                set: { open in
-                                    if open {
-                                        operationFiles[id] = []
-                                        model.send([["command":"job_details", "job":id]]) { operationFiles[id] = $0 as? [Record] ?? [] }
-                                    } else { operationFiles[id] = nil }
-                                })) {
-                                    if let files = operationFiles[id], files.isEmpty { Text("No completed file transfers recorded.").font(.caption) }
-                                    ForEach((operationFiles[id] ?? []).indices, id: \.self) { index in
-                                        Text(operationFiles[id]?[index]["path"] as? String ?? "").lineLimit(1).font(.caption)
-                                    }
-                                }.font(.caption).foregroundStyle(.secondary)
-                        }.padding(.vertical, 5)
-                    }
-                }.listStyle(.inset)
+    /// Return relative enclosing folders, from broadest to most specific.
+    private func enclosingFolders(_ path: String) -> [String] {
+        let parts = path.split(separator: "/")
+        return parts.indices.dropFirst().map { parts.prefix($0).joined(separator: "/") }
+    }
+
+    /// Offer a shortcut when an issue belongs to a JavaScript dependency folder.
+    private func dependencyFolder(in issues: [Record]) -> (folder: String, path: String)? {
+        for issue in issues where issue["excludable"] as? Bool == true {
+            if let path = issue["path"] as? String,
+               let folder = enclosingFolders(path).first(where: { $0.split(separator: "/").last == "node_modules" }) {
+                return (folder, path)
             }
+        }
+        return nil
+    }
+
+    /// Confirm the exclusion scope before saving it and checking the source again.
+    private func excludeIssue(_ id: String, scan: Int, path: String, folder: String? = nil) {
+        let message = folder.map { "All files and folders inside \($0)/ will be skipped by future backups of this item." }
+            ?? "\(path) will be skipped by future backups of this item."
+        confirm(folder == nil ? "Exclude this entry?" : "Exclude this folder?", message, "Add to Exclusions") {
+            var request: Record = ["command":"exclude_path", "id":id, "scan":scan, "path":path]
+            if let folder { request["folder"] = folder }
+            model.send([request, ["command":"queue", "id":id, "action":["kind":"preflight"]]])
         }
     }
 
+    private var activity: some View {
+        let names = Dictionary(uniqueKeysWithValues: model.items.compactMap { row -> (String, String)? in
+            guard let item = row["item"] as? Record, let id = item["id"] as? String,
+                  let name = item["name"] as? String else { return nil }
+            return (id, name)
+        })
+        let entries = model.jobs.compactMap { job -> ActivityEntry? in
+            guard let id = job["id"] as? Int else { return nil }
+            return ActivityEntry(id: id, name: names[job["item"] as? String ?? ""] ?? "Unmanaged item", record: job)
+        }
+        return ActivityWorkspace(entries: entries, manage: { section = .storage }, copy: copyReport, reviewSource: {
+            model.selected = $0
+            section = .storage
+        }, model: model)
+    }
 
-    /// Copy the failed job's diagnostic metadata as plain text for support.
-    private func copyReport(_ job: Record, name: String) {
+    /// Copy the selected job's diagnostic metadata as plain text for support.
+    private func copyReport(_ entry: ActivityEntry) -> Bool {
+        let job = entry.record
         let item = model.items.first { ($0["item"] as? Record)?["id"] as? String == job["item"] as? String }
         let policy = item?["item"] as? Record ?? [:]
         let action = job["action"] as? Record ?? [:]
@@ -819,25 +782,39 @@ struct DesktopView: View {
         var lines = [
             "DropBoxMate operation report",
             "App: \(version) | Service: \(service) | \(ProcessInfo.processInfo.operatingSystemVersionString)",
-            "Item: \(name)",
+            "Item: \(entry.name)",
             "Job: \(job["id"] as? Int ?? 0) | Operation: \(action["kind"] as? String ?? "unknown") | Status: \(job["state"] as? String ?? "unknown")",
             "Attempts: \(job["attempts"] as? Int ?? 0)"
         ]
-        if let mode = policy["mode"] as? String { lines.append("Policy: " + (names[mode] ?? mode)) }
+        if let mode = policy["mode"] as? String { lines.append("Current policy: " + (names[mode] ?? mode)) }
         if let path = (item?["source_override"] as? String) ?? (policy["source"] as? String) { lines.append("Source: " + path) }
         if let destination = policy["destination"] as? String { lines.append("Dropbox destination: " + destination) }
         if let exclusions = policy["exclusions"] as? [String], !exclusions.isEmpty {
             lines.append("Exclusions: " + exclusions.joined(separator: ", "))
         }
-        if let finished = job["finished"] as? Double {
-            lines.append("Finished: " + ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: finished)))
+        for (key, label) in [("queued","Queued"), ("started","Started"), ("finished","Finished")] {
+            if let time = job[key] as? Double {
+                lines.append(label + ": " + ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: time)))
+            }
+        }
+        if let count = job["processed_files"] as? Int, let total = job["total_files"] as? Int {
+            lines.append("Entries checked: \(count) of \(total)")
+        }
+        if job["processed_bytes"] is NSNumber { lines.append("Bytes copied: \(entry.bytes)") }
+        if let target = action["target"] as? String { lines.append("Target: " + target) }
+        if let result = job["result"] as? Record {
+            if let archive = result["archive"] as? String { lines.append("Archive: " + archive) }
+            if let count = result["count"] as? Int { lines.append("Source issues: \(count)") }
+            for issue in result["issues"] as? [Record] ?? [] {
+                lines.append("  " + (issue["path"] as? String ?? "") + " | " + (issue["reason"] as? String ?? ""))
+            }
         }
         if let current = job["current"] as? String { lines.append("Last path: " + current) }
         if let error = job["error"] as? String { lines.append("Error: " + error) }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let report = lines.joined(separator: "\n").replacingOccurrences(of: home + "/", with: "$HOME/")
         NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(report, forType: .string) { copiedReport = job["id"] as? Int }
+        return NSPasteboard.general.setString(report, forType: .string)
     }
 
     private var settings: some View {
@@ -1058,6 +1035,319 @@ struct DesktopView: View {
         pathEntry = PathEntry(title: title, label: label, kind: kind, complete: action)
     }
 
+}
+
+/// A table row backed by the service's latest operation snapshot.
+private struct ActivityEntry: Identifiable {
+    let id: Int
+    let name: String
+    let record: Record
+
+    var kind: String { (record["action"] as? Record)?["kind"] as? String ?? "" }
+    var operation: String {
+        ["preflight":"Source Check", "update_policy":"Policy Change", "exclude_path":"Add Exclusion"][kind]
+            ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+    var state: String { record["state"] as? String ?? "" }
+    var status: String { state.replacingOccurrences(of: "_", with: " ").capitalized }
+    var queued: Double { record["queued"] as? Double ?? 0 }
+    var bytes: Int64 { record["processed_bytes"] as? Int64 ?? 0 }
+    var canCancel: Bool { ["queued", "running", "paused"].contains(state) }
+    var canRetry: Bool { ["failed", "cancelled", "recovery_required"].contains(state) }
+    var statusSymbol: String {
+        switch state {
+        case "completed": return "checkmark.circle.fill"
+        case "failed", "recovery_required": return "exclamationmark.circle.fill"
+        case "paused": return "pause.circle"
+        case "running": return "arrow.triangle.2.circlepath"
+        case "cancelled", "cancelling": return "xmark.circle"
+        default: return "clock"
+        }
+    }
+    var statusColor: Color {
+        switch state {
+        case "completed", "running": return Brand.accent
+        case "failed": return .red
+        case "recovery_required", "paused": return .orange
+        default: return .secondary
+        }
+    }
+}
+
+/// Browse the most recent operations with sortable columns and text and status filters.
+private struct ActivityWorkspace: View {
+    let entries: [ActivityEntry]
+    let manage: () -> Void
+    let copy: (ActivityEntry) -> Bool
+    let reviewSource: (String) -> Void
+    @ObservedObject var model: StorageModel
+    @Environment(\.colorScheme) private var scheme
+    @State private var search = ""
+    @State private var status = "All statuses"
+    @State private var selection: Int?
+    @State private var opened: ActivityEntry?
+    @State private var sortOrder = [KeyPathComparator(\ActivityEntry.queued, order: .reverse)]
+
+    private var filtered: [ActivityEntry] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return entries.filter { entry in
+            guard status == "All statuses" || entry.status == status else { return false }
+            return query.isEmpty || [entry.name, entry.operation, entry.status, String(entry.id),
+                entry.record["error"] as? String ?? "", entry.record["current"] as? String ?? ""]
+                .contains { $0.localizedStandardContains(query) }
+        }.sorted(using: sortOrder + [KeyPathComparator(\ActivityEntry.id, order: .reverse)])
+    }
+
+    var body: some View {
+        let rows = filtered
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField("Search activity", text: $search).textFieldStyle(.plain)
+                    if !search.isEmpty {
+                        Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                            .buttonStyle(.plain).accessibilityLabel("Clear activity search")
+                    }
+                }
+                .padding(.horizontal, 9).padding(.vertical, 6)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+                Picker("Status", selection: $status) {
+                    Text("All statuses").tag("All statuses")
+                    ForEach(["Queued", "Running", "Paused", "Completed", "Failed", "Recovery Required", "Cancelling", "Cancelled"], id: \.self) {
+                        Text($0).tag($0)
+                    }
+                }.labelsHidden().fixedSize()
+                Button("Open Details") { opened = rows.first { $0.id == selection } }
+                    .disabled(!rows.contains { $0.id == selection })
+            }.padding(16).background(Brand.canvas(scheme))
+            Divider()
+            if entries.isEmpty {
+                PageMessage(title: "No activity yet", symbol: "clock", message: "Queued and completed operations will appear here.") {
+                    Button("Managed Storage", action: manage).buttonStyle(BrandPrimaryButton())
+                }
+            } else if rows.isEmpty {
+                PageMessage(title: "No matching operations", symbol: "magnifyingglass", message: "Try another search or clear the status filter.") {
+                    Button("Clear Filters") { search = ""; status = "All statuses" }.buttonStyle(BrandPrimaryButton())
+                }
+            } else {
+                Table(rows, selection: $selection, sortOrder: $sortOrder) {
+                    TableColumn("Item", value: \.name) { entry in
+                        Text(entry.name).fontWeight(.semibold).lineLimit(1).help(entry.name)
+                    }.width(min: 80, ideal: 150)
+                    TableColumn("Operation", value: \.operation).width(min: 85, ideal: 130)
+                    TableColumn("Status", value: \.status) { entry in
+                        Label(entry.status, systemImage: entry.statusSymbol)
+                            .foregroundStyle(entry.statusColor).lineLimit(1).help(entry.status)
+                    }.width(min: 95, ideal: 125)
+                    TableColumn("Queued", value: \.queued) { entry in
+                        Text(Date(timeIntervalSince1970: entry.queued), format: .dateTime.month(.abbreviated).day().hour().minute())
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    }.width(min: 95, ideal: 125)
+                    TableColumn("Copied", value: \.bytes) { entry in
+                        Text(entry.record["processed_bytes"] == nil || entry.record["processed_bytes"] is NSNull
+                             ? "—" : ByteCountFormatter.string(fromByteCount: entry.bytes, countStyle: .file))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }.width(min: 65, ideal: 85)
+                }
+                .contextMenu(forSelectionType: Int.self) { ids in
+                    if let entry = rows.first(where: { ids.contains($0.id) }) {
+                        Button("Open Details") { opened = entry }
+                        Button("Copy Debug Report") { _ = copy(entry) }
+                    }
+                } primaryAction: { ids in
+                    opened = rows.first { ids.contains($0.id) }
+                }
+            }
+            Divider()
+            HStack {
+                Text("\(rows.count) of \(entries.count) recent operations")
+                Spacer()
+            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 8)
+        }
+        .sheet(item: $opened) { entry in
+            ActivityDetail(entry: entry, model: model, copy: copy, reviewSource: reviewSource) { opened = nil }
+                .preferredColorScheme(scheme)
+        }
+    }
+}
+
+/// Inspect one operation, including its current progress, recorded transfers and diagnostics.
+private struct ActivityDetail: View {
+    let entry: ActivityEntry
+    @ObservedObject var model: StorageModel
+    let copy: (ActivityEntry) -> Bool
+    let reviewSource: (String) -> Void
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var files: [Record]?
+    @State private var fileError: String?
+    @State private var fileSearch = ""
+    @State private var copied = false
+
+    private var current: ActivityEntry {
+        ActivityEntry(id: entry.id, name: entry.name, record: model.jobs.first { $0["id"] as? Int == entry.id } ?? entry.record)
+    }
+
+    var body: some View {
+        let job = current
+        let record = job.record
+        let result = record["result"] as? Record ?? [:]
+        let action = record["action"] as? Record ?? [:]
+        let item = model.items.first { ($0["item"] as? Record)?["id"] as? String == record["item"] as? String }
+        let policy = item?["item"] as? Record ?? [:]
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    FormHeading(title: job.name, symbol: job.statusSymbol, subtitle: "\(job.operation) · Job #\(job.id)")
+                    Label(job.status, systemImage: job.statusSymbol).font(.callout.weight(.semibold))
+                        .foregroundStyle(job.statusColor)
+                    if let error = record["error"] as? String {
+                        GroupBox("Error") {
+                            Text(error).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }.foregroundStyle(.red)
+                    }
+                    GroupBox("Operation Details") {
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
+                            detailRow("Queued", timestamp(record["queued"]))
+                            detailRow("Started", timestamp(record["started"]))
+                            detailRow("Finished", timestamp(record["finished"]))
+                            if let started = record["started"] as? Double, let finished = record["finished"] as? Double {
+                                detailRow("Duration", Duration.seconds(max(0, finished - started)).formatted(.units(allowed: [.hours, .minutes, .seconds])))
+                            }
+                            detailRow("Attempts", String(record["attempts"] as? Int ?? 0))
+                            if let total = record["total_files"] as? Int, let count = record["processed_files"] as? Int {
+                                detailRow("Entries checked", "\(count.formatted()) of \(total.formatted())")
+                                if job.canCancel && total > 0 {
+                                    ProgressView(value: Double(count), total: Double(total)).gridCellColumns(2)
+                                }
+                            }
+                            if record["processed_bytes"] is NSNumber { detailRow("Copied", ByteCountFormatter.string(fromByteCount: job.bytes, countStyle: .file)) }
+                            if let path = record["current"] as? String { detailRow(job.canCancel ? "Current path" : "Last path", path) }
+                            if let target = action["target"] as? String { detailRow("Target", target) }
+                            if let path = (action["folder"] as? String) ?? (action["path"] as? String) { detailRow("Selected path", path) }
+                            if let path = result["archive"] as? String { detailRow("Archive", path) }
+                        }.padding(.vertical, 6)
+                    }
+                    if let archive = result["archive"] as? String {
+                        Button("Show Archive in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: archive)])
+                        }
+                    }
+                    if let count = result["count"] as? Int {
+                        GroupBox(count == 0 ? "Source Check Passed" : "Source Issues (\(count))") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(Array((result["issues"] as? [Record] ?? []).enumerated()), id: \.offset) { _, issue in
+                                    detailIssue(issue)
+                                }
+                                if count > (result["issues"] as? [Record] ?? []).count {
+                                    Text("Showing the entries recorded by this scan.").font(.caption).foregroundStyle(.secondary)
+                                }
+                                if count > 0, let item = record["item"] as? String {
+                                    Button("Open Managed Item") { close(); reviewSource(item) }
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+                        }
+                    }
+                    if let item {
+                        GroupBox("Current Storage Policy") {
+                            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
+                                if let source = (item["source_override"] as? String) ?? (policy["source"] as? String) {
+                                    detailRow("Local source", source)
+                                }
+                                if let destination = policy["destination"] as? String {
+                                    detailRow("Dropbox destination", destination)
+                                }
+                                if let exclusions = policy["exclusions"] as? [String], !exclusions.isEmpty {
+                                    detailRow("Exclusions", exclusions.joined(separator: ", "))
+                                }
+                            }.padding(.vertical, 6)
+                        }
+                    }
+                    fileActivity
+                }.padding(24)
+            }
+            FormFooter {
+                Button(copied ? "Debug Report Copied" : "Copy Debug Report") { copied = copy(job) }
+                Spacer()
+                if job.canCancel {
+                    Button("Cancel Job") { model.send([["command":"cancel", "job":job.id]]) }
+                } else if job.canRetry {
+                    Button("Retry Job") { model.send([["command":"retry", "job":job.id]]) }
+                }
+                Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
+            }
+        }
+        .frame(width: 640, height: 540)
+        .background(Brand.canvas(scheme))
+        .onAppear(perform: loadFiles)
+        .onChange(of: job.state) { _ in loadFiles() }
+    }
+
+    /// Render a labelled value that remains selectable for troubleshooting.
+    private func detailRow(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).font(.subheadline.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
+            Text(value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Render a source-check finding from the recorded scan.
+    private func detailIssue(_ issue: Record) -> some View {
+        let path = issue["path"] as? String ?? ""
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(path.isEmpty ? "Source itself" : path).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            Text(issue["reason"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    /// Format service timestamps in the user's locale.
+    private func timestamp(_ value: Any?) -> String {
+        (value as? Double).map { Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .standard) } ?? "—"
+    }
+
+    private var fileActivity: some View {
+        GroupBox("Recorded Transfers") {
+            VStack(alignment: .leading, spacing: 8) {
+                if let fileError {
+                    Text(fileError).foregroundStyle(.red).textSelection(.enabled)
+                    Button("Try Again", action: loadFiles)
+                } else if let files, files.isEmpty {
+                    Text("No file transfers recorded.").foregroundStyle(.secondary)
+                    if current.canCancel { Button("Refresh Transfers", action: loadFiles) }
+                } else if let files {
+                    let matching = files.filter { fileSearch.isEmpty || ($0["path"] as? String ?? "").localizedStandardContains(fileSearch) }
+                    HStack {
+                        TextField("Search recorded paths", text: $fileSearch)
+                        if current.canCancel { Button("Refresh", action: loadFiles) }
+                    }
+                    Text("\(matching.count) of \(files.count) recorded · Large jobs show a sample")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(Array(matching.enumerated()), id: \.offset) { _, file in
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(file["path"] as? String ?? "").font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Text(ByteCountFormatter.string(fromByteCount: file["bytes"] as? Int64 ?? 0, countStyle: .file))
+                                .font(.caption).foregroundStyle(.secondary).fixedSize()
+                        }
+                    }
+                } else {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading recorded transfers")
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+        }
+    }
+
+    /// Refresh the sampled transfer log without changing the selection.
+    private func loadFiles() {
+        fileError = nil
+        model.send([["command":"job_details", "job":entry.id]], onFailure: { fileError = $0 }) {
+            files = $0 as? [Record] ?? []
+        }
+    }
 }
 
 /// The sections shown in the settings workspace.
@@ -1380,6 +1670,9 @@ struct SetupView: View {
     private let summaries = ["backup":"Keep a copy of local changes.", "sync":"Keep both locations in sync.",
                              "linked":"Work from one managed location.", "archive":"Store a verified archive.",
                              "reference":"Use an existing Dropbox item."]
+    private let deletionRules = ["preserve":"Preserve Dropbox copies", "recover":"Move to Recovery",
+                                 "retain":"Retain, then move to Recovery", "mirror":"Mirror deletions"]
+    private let timedSchedules = ["hourly", "daily", "weekly", "interval"]
     private let schedules = ["manual":"Manually", "continuous":"When files change", "startup":"At service startup",
                              "hourly":"Hourly", "daily":"Daily", "weekly":"Weekly", "interval":"Custom interval"]
     private var effect: String {
@@ -1451,7 +1744,7 @@ struct SetupView: View {
                 }.buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
                     .disabled(!valid || saving)
             }
-        }.frame(width: 590, height: value.preview ? 416 : (value.advanced ? 580 : 476))
+        }.frame(width: 590, height: value.preview ? 500 : (value.advanced ? 580 : 492))
             .background(Brand.canvas(scheme)).interactiveDismissDisabled(saving)
     }
 
@@ -1474,37 +1767,82 @@ struct SetupView: View {
                               symbol: "folder", issue: destinationIssue)
                     .disabled(value.editing)
             }
-            DisclosureGroup("Scheduling and file rules", isExpanded: $value.advanced) {
+            schedulingRules
+        }
+        .onAppear {
+            if intervalIssue != nil || retentionIssue != nil { value.advanced = true }
+        }
+    }
+
+    /// Keep the entire scheduling header clickable and group its controls by purpose.
+    private var schedulingRules: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                value.advanced.toggle()
+            } label: {
+                HStack(spacing: 11) {
+                    Image(systemName: "calendar.badge.clock").foregroundStyle(Brand.accent)
+                        .frame(width: 28).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Scheduling and file rules").font(.subheadline.weight(.semibold))
+                        Text(scheduleSummary).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: value.advanced ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Scheduling and file rules")
+            .accessibilityValue(value.advanced ? "Expanded" : "Collapsed")
+            .accessibilityHint(value.advanced ? "Hide scheduling and file rules" : "Show scheduling and file rules")
+            if value.advanced {
+                Divider()
                 VStack(alignment: .leading, spacing: 12) {
-                    Picker("Run backup", selection: $value.schedule) {
+                    Picker("Run schedule", selection: $value.schedule) {
                         ForEach(["manual","continuous","startup","hourly","daily","weekly","interval"], id: \.self) {
                             Text(schedules[$0] ?? $0).tag($0)
                         }
                     }
                     if value.schedule == "interval" {
-                        LabelledField(title: "Interval", placeholder: "3600", text: $value.seconds, issue: intervalIssue, unit: "seconds")
+                        LabelledField(title: "Interval", placeholder: "3600", text: $value.seconds,
+                                      issue: intervalIssue, unit: "seconds")
                     }
-                    if ["hourly","daily","weekly","interval"].contains(value.schedule) { Toggle("Catch up after downtime", isOn: $value.catchUp) }
+                    if timedSchedules.contains(value.schedule) {
+                        Toggle("Catch up after downtime", isOn: $value.catchUp)
+                    }
+                    Divider()
                     if value.mode == "backup" {
                         Picker("Deleted files", selection: $value.deletion) {
-                            Text("Preserve").tag("preserve")
-                            Text("Move to Recovery").tag("recover")
-                            Text("Retain, then move to Recovery").tag("retain")
-                            Text("Mirror deletions").tag("mirror")
+                            ForEach(["preserve", "recover", "retain", "mirror"], id: \.self) {
+                                Text(deletionRules[$0] ?? $0).tag($0)
+                            }
                         }
                         if value.deletion == "retain" {
-                            LabelledField(title: "Retention period", placeholder: "30", text: $value.retentionDays, issue: retentionIssue, unit: "days")
+                            LabelledField(title: "Retention period", placeholder: "30", text: $value.retentionDays,
+                                          issue: retentionIssue, unit: "days")
                         }
                     }
+                    VStack(alignment: .leading, spacing: 5) {
+                        LabelledField(title: "Exclusion patterns", placeholder: "**/node_modules, *.tmp", text: $value.exclusions)
+                        Text("Use glob patterns separated by commas. For example, **/node_modules skips dependency folders at any depth.").font(.caption).foregroundStyle(.secondary)
+                    }
                     Toggle("Send notifications for this item", isOn: $value.notifications)
-                    LabelledField(title: "Exclusion patterns", placeholder: "*.tmp, cache/**", text: $value.exclusions)
-                    Text("Separate multiple patterns with commas.").font(.caption).foregroundStyle(.secondary)
-                }.padding(.top, 12)
+                }.padding(14)
             }
         }
-        .onAppear {
-            if intervalIssue != nil || retentionIssue != nil { value.advanced = true }
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+    }
+
+    private var scheduleSummary: String {
+        if value.schedule == "interval", let seconds = Int(value.seconds), seconds > 0 {
+            return "Every \(Duration.seconds(seconds).formatted(.units(allowed: [.days, .hours, .minutes, .seconds])))"
         }
+        return schedules[value.schedule] ?? value.schedule
     }
 
     private func policyOption(_ policy: String) -> some View {
@@ -1530,13 +1868,21 @@ struct SetupView: View {
     }
 
     private var review: some View {
-        let fields = [
+        var fields = [
             ("Name", value.name),
             ("Policy", names[value.mode] ?? value.mode),
             ("Dropbox destination", value.destination),
-            ("Schedule", value.schedule == "interval" ? "Every \(value.seconds) seconds" :
-                (schedules[value.schedule] ?? value.schedule))
-        ] + (value.exclusions.isEmpty ? [] : [("Exclusions", value.exclusions)])
+            ("Schedule", scheduleSummary)
+        ]
+        if timedSchedules.contains(value.schedule) {
+            fields.append(("Catch up", value.catchUp ? "On" : "Off"))
+        }
+        if value.mode == "backup" {
+            fields.append(("Deleted files", deletionRules[value.deletion] ?? value.deletion))
+            if value.deletion == "retain" { fields.append(("Retention", "\(value.retentionDays) days")) }
+        }
+        if !value.exclusions.isEmpty { fields.append(("Exclusions", value.exclusions)) }
+        fields.append(("Notifications", value.notifications ? "On" : "Off"))
 
         return VStack(alignment: .leading, spacing: 0) {
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {

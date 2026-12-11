@@ -193,6 +193,34 @@ def main():
             assert (project / "external").is_symlink()
             print("PASS source checks, exact exclusions, compressed backups and preserved symbolic links", flush=True)
 
+            workspace = directory("workspace")
+            for folder in (workspace / "node_modules", workspace / "packages/demo/node_modules"):
+                dependency_bins = folder / ".bin"
+                dependency_bins.mkdir(parents=True)
+                put(folder / "payload", "dependency")
+                (dependency_bins / "first").symlink_to("../payload")
+                (dependency_bins / "second").symlink_to("../payload")
+            put(workspace / "node_modules-notes", "include similarly named source")
+            workspace_id = add("workspace", "backup", workspace)
+            workspace_check = job(workspace_id, "preflight")
+            assert workspace_check["result"]["count"] == 4
+            scan = workspace_check["id"]
+            call(state_a, "exclude_path", ok=False, id=workspace_id, scan=scan,
+                 path="node_modules/.bin/first", folder="node_modules-notes")
+            updated = call(state_a, "exclude_path", id=workspace_id, scan=scan,
+                           path="node_modules/.bin/first", folder="node_modules")["item"]
+            assert updated["exclusions"] == ["node_modules"]
+            assert job(workspace_id, "preflight")["result"]["count"] == 2
+            updated["exclusions"] = ["**/node_modules"]
+            call(state_a, "update_item", item=updated)
+            assert job(workspace_id, "preflight")["result"]["count"] == 0
+            job(workspace_id)
+            workspace_remote = root / "Managed/workspace"
+            assert (workspace_remote / "node_modules-notes").read_text() == "include similarly named source"
+            assert not (workspace_remote / "node_modules").exists()
+            assert not (workspace_remote / "packages/demo/node_modules").exists()
+            print("PASS folder exclusions and dependency globs at multiple depths", flush=True)
+
             sync = directory("sync")
             put(sync / "shared", "initial")
             id_sync = add("sync", "sync", sync)

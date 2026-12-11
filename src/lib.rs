@@ -108,6 +108,8 @@ pub enum Action {
     ExcludePath {
         scan: i64,
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     CompressedBackup,
     Incremental {

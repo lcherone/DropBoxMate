@@ -1830,8 +1830,8 @@ impl Engine {
             Action::UpdatePolicy { item } => {
                 self.apply_policy(managed, *item)?;
             }
-            Action::ExcludePath { scan, path } => {
-                let item = self.policy_with_exclusion(managed, scan, &path)?;
+            Action::ExcludePath { scan, path, folder } => {
+                let item = self.policy_with_exclusion(managed, scan, &path, folder.as_deref())?;
                 self.apply_policy(managed, item)?;
             }
             Action::Preflight => self.preflight(managed, local()?)?,
@@ -2334,9 +2334,24 @@ impl Engine {
         Ok(json!(after))
     }
 
-    /// Add the exact path from a completed scan to the current exclusions.
-    fn policy_with_exclusion(&self, managed: &Managed, scan: i64, path: &str) -> Result<Item> {
-        files::relative(Path::new(path))?;
+    /// Exclude a reviewed entry or one of its enclosing folders.
+    fn policy_with_exclusion(
+        &self,
+        managed: &Managed,
+        scan: i64,
+        path: &str,
+        folder: Option<&str>,
+    ) -> Result<Item> {
+        let entry = Path::new(path);
+        files::relative(entry)?;
+        if let Some(folder) = folder {
+            let parent = Path::new(folder);
+            files::relative(parent)?;
+            ensure!(
+                entry != parent && entry.starts_with(parent),
+                "Choose an enclosing folder of the reviewed entry"
+            );
+        }
         let raw: String = self.db.query_row(
             "SELECT data FROM job_results JOIN jobs ON jobs.id=job_results.job
              WHERE jobs.id=?1 AND jobs.item=?2 AND jobs.state='completed'
@@ -2353,7 +2368,7 @@ impl Engine {
             "Run a new source check before excluding this entry"
         );
         let mut item = managed.item.clone();
-        let rule = globset::escape(&path.replace('\\', "\\\\"));
+        let rule = globset::escape(&folder.unwrap_or(path).replace('\\', "\\\\"));
         if !item.exclusions.contains(&rule) {
             item.exclusions.push(rule);
         }
@@ -2494,10 +2509,15 @@ impl Engine {
                 };
                 self.submit_policy(&before, item, action)
             }
-            Request::ExcludePath { id, scan, path } => {
+            Request::ExcludePath {
+                id,
+                scan,
+                path,
+                folder,
+            } => {
                 let before = self.item(&id)?;
-                let item = self.policy_with_exclusion(&before, scan, &path)?;
-                self.submit_policy(&before, item, Action::ExcludePath { scan, path })
+                let item = self.policy_with_exclusion(&before, scan, &path, folder.as_deref())?;
+                self.submit_policy(&before, item, Action::ExcludePath { scan, path, folder })
             }
             Request::Conflicts { id } => {
                 let mut statement = self

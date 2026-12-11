@@ -12,7 +12,7 @@ scripts/package.sh
 
 Open `dist/DropBoxMate.dmg` and drag the app to Applications. For a local app bundle without the disk image, use `scripts/package.sh --app-only`. The default signature is ad hoc.
 
-For external distribution, set `DROPBOXMATE_SIGNING_IDENTITY` to a Developer ID identity. Set `DROPBOXMATE_NOTARY_PROFILE` when you intend to submit the release to Apple. The checkout has no configured public release destination or license file.
+For external distribution, set `DROPBOXMATE_SIGNING_IDENTITY` to a Developer ID identity. Set `DROPBOXMATE_NOTARY_PROFILE` when you intend to submit the release to Apple. GitHub Releases hosts the macOS disk image. This repository has no license file.
 
 ## Architecture
 
@@ -46,6 +46,6 @@ When documenting an issue or preparing a change, include the operation, expected
 
 ## Product artwork
 
-The [brand assets](assets/branding/) include an editable hero, a storage mark, and wordmarks for light and dark backgrounds. The [social preview](assets/branding/social-preview.png) is sized at 1280 × 640 for repository sharing. Upload it in the repository’s GitHub social preview settings when a repository is configured.
+The [brand assets](assets/branding/) include an editable hero, a storage mark, and wordmarks for light and dark backgrounds. The [social preview](assets/branding/social-preview.png) is sized at 1280 × 640 for repository sharing. Upload it in the repository’s GitHub social preview settings to update the image shown when someone shares the repository.
 
 The screenshots and walkthrough were captured from the running app with synthetic projects, using the same interface code as the local build.
