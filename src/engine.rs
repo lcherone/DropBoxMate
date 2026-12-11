@@ -1205,9 +1205,11 @@ impl Engine {
                 match managed.item.deletion {
                     Deletion::Preserve => {}
                     Deletion::Retain => {
+                        // An interrupted job can record a deletion before saving the new baseline.
                         self.db.execute(
                             "INSERT INTO retained_deletions VALUES (?1,?2,?3,?4)
-                             ON CONFLICT(item,path) DO UPDATE SET hash=excluded.hash, observed=excluded.observed",
+                             ON CONFLICT(item,path) DO UPDATE SET hash=excluded.hash, observed=excluded.observed
+                             WHERE retained_deletions.hash<>excluded.hash",
                             params![
                                 managed.item.id,
                                 key.to_str().context("Unsupported retained filename")?,
@@ -1279,9 +1281,20 @@ impl Engine {
             }
         }
         self.transfer(source, destination, &entries, &current)?;
-        let mut baseline = self.inventory(&managed.item.id)?;
+        let id = &managed.item.id;
+        let mut baseline = self.inventory(id)?;
+        let transaction = self.db.unchecked_transaction()?;
+        {
+            let mut clear = transaction
+                .prepare("DELETE FROM retained_deletions WHERE item=?1 AND path=?2")?;
+            for path in entries.keys() {
+                clear.execute(params![id, path.to_str()])?;
+            }
+        }
         baseline.extend(entries);
-        self.baseline(&managed.item.id, &baseline)
+        self.baseline(id, &baseline)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     fn expire_retention(
@@ -2750,6 +2763,63 @@ mod tests {
                 engine.watch_roots()?,
                 BTreeSet::from([fixture.join("healthy"), managed.join("healthy")])
             );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// A retained deletion keeps its original deadline when a retry sees the old baseline.
+    #[test]
+    fn backup_retry_preserves_retention_deadline() -> Result<()> {
+        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let dropbox = fixture.join("dropbox");
+        let source = fixture.join("source");
+        let destination = dropbox.join("namespace/Managed/backup");
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            fs::create_dir(&source)?;
+            fs::create_dir_all(&destination)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"backup", "name":"Backup", "destination":"backup", "mode":"backup",
+                    "deletion":"retain", "retention_seconds":60
+                }))?,
+                enabled: true,
+                source_override: None,
+                last_run: 0,
+            };
+            let retained = destination.join("deleted");
+            fs::write(&retained, b"retained")?;
+            let digest = files::hash(&retained)?;
+            engine.baseline(
+                "backup",
+                &Inventory::from([("deleted".into(), digest.clone())]),
+            )?;
+            engine.db.execute(
+                "INSERT INTO retained_deletions VALUES ('backup','deleted',?1,?2)",
+                params![digest, now() - 61],
+            )?;
+
+            engine.backup(&managed, &source, &destination)?;
+
+            ensure!(
+                !retained.exists(),
+                "Retry restarted an elapsed retention deadline"
+            );
+            let version = fs::read_dir(engine.root()?.join("Recovery/backup"))?
+                .next()
+                .context("Expected one Recovery version")??;
+            assert_eq!(fs::read(version.path().join("deleted"))?, b"retained");
             Ok(())
         })();
         drop(engine);
