@@ -38,6 +38,14 @@ In **Managed Storage**, select a backup, sync or archive item and choose **Check
 
 **Exclude** lets you skip the reviewed entry or an enclosing folder and then checks the source again. In **Edit Policy → Scheduling and file rules**, use comma-separated glob patterns. Enter `node_modules` to skip that root folder and its contents, or `**/node_modules` to skip dependency folders at any depth. Use **Create Compressed Backup** if you want to keep symbolic links in a one-off `.tar.gz` snapshot. The snapshot keeps link paths and targets as link metadata, honors existing exclusions and goes into a separate Dropbox folder. Use **Show Archive in Finder** in Activity to locate it. Extract the archive with a tar-compatible tool to restore it. An offline file or unsupported special file must be made available or excluded before the snapshot can complete.
 
+## Review and clean up storage
+
+Open **Settings → Cleanup** and choose **Scan Cleanup**. Include copies without a recorded source path to review older Recovery entries and entries created by another Mac. Include copies matching an exclusion to find obsolete files and folders still in Dropbox backups, such as `target` or `dist`, and Recovery versions whose original path was recorded and now matches an exclusion. Older copies may show only their saved names.
+
+Use **Reveal in Finder** to inspect a candidate and **Move to Trash** to remove the selected entry. Confirm that you can spare the copy. Dropbox can sync its removal to other Macs, and local disk space may remain in use until the Trash is emptied. Copies referenced by an unresolved conflict on this Mac are protected. Online-only folders can make the inventory incomplete.
+
+Expand **Local database** and choose **Compact Database** to reclaim unused pages on this Mac and keeps job history and backup state. Run it when operations are idle.
+
 ## Inspect a problem
 
 In **Activity**, search recent operations, filter by status, or select a column heading to sort. Select an operation and choose **Open Details** to see timings, progress, errors and recorded transfers. **Copy Debug Report** copies the selected operation’s diagnostics as plain text. Review the report before sharing it. Use **Activity** for a specific operation and **Settings → Diagnostics** for the service version, local state and device identifier. If an archive or restore cannot read an online-only file, make the relevant file available locally in Dropbox and retry from Activity.

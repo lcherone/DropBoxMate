@@ -16,6 +16,9 @@ use std::{
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
     Status,
+    ScanCleanup { include_excluded: bool },
+    CompactDatabase,
+    ReviewCleanupVersion { path: PathBuf, identity: String },
     Preferences {
         value: Preferences,
     },

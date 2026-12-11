@@ -1,5 +1,6 @@
 //! Durable storage engine, independent of the desktop process.
 
+mod cleanup;
 mod files;
 
 use crate::{
@@ -110,6 +111,7 @@ impl Engine {
             CREATE TABLE IF NOT EXISTS conflicts (item TEXT, path TEXT, data TEXT, PRIMARY KEY(item,path));
             CREATE TABLE IF NOT EXISTS job_files (job INTEGER, entry INTEGER, path TEXT, bytes INTEGER,
                 PRIMARY KEY(job,entry));
+            CREATE TABLE IF NOT EXISTS recovery_sources (version TEXT PRIMARY KEY, source TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS job_results (job INTEGER PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS transfer_estimates (job INTEGER PRIMARY KEY, bytes INTEGER);
             CREATE TABLE IF NOT EXISTS progress (job INTEGER PRIMARY KEY, total INTEGER NOT NULL,
@@ -1174,7 +1176,7 @@ impl Engine {
         let remote = Self::scan_optional(destination, &exclude)?;
         for (key, hash) in &remote {
             if hash != "directory" && local.get(key).is_some_and(|local| local != hash) {
-                self.recover_entry(&managed.item.id, &Self::entry(destination, key), hash)?;
+                self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
             }
         }
         self.transfer(source, destination, &local, &remote)?;
@@ -1209,7 +1211,7 @@ impl Engine {
                         )?;
                     }
                     Deletion::Recover => {
-                        self.recover_entry(&managed.item.id, &target, hash)?;
+                        self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
                         ensure!(
                             files::hash(&target)? == *hash,
                             "Destination changed during recovery"
@@ -1265,7 +1267,7 @@ impl Engine {
             if target.exists() {
                 let previous = files::hash(&target)?;
                 if &previous != hash {
-                    self.recover_entry(&managed.item.id, &target, &previous)?;
+                    self.recover_backup_entry(&managed.item.id, destination, relative, &previous)?;
                 }
                 current.insert(relative.clone(), previous);
             }
@@ -1306,7 +1308,7 @@ impl Engine {
                     continue;
                 }
                 let target = Self::entry(destination, path);
-                self.recover_entry(id, &target, &hash)?;
+                self.recover_backup_entry(id, destination, path, &hash)?;
                 ensure!(
                     files::hash(&target)? == hash,
                     "Retained backup changed during recovery"
@@ -2438,6 +2440,9 @@ impl Engine {
     pub fn request(&mut self, request: Request) -> Result<Value> {
         self.check_configuration_edit(&request)?;
         match request {
+            Request::ScanCleanup { include_excluded } => self.scan_cleanup(include_excluded),
+            Request::CompactDatabase => self.compact_database(),
+            Request::ReviewCleanupVersion { path, identity } => self.review_cleanup_version(&path, &identity),
             Request::Status => {
                 let env = self.get::<Environment>("environment")?;
                 let manifest = env

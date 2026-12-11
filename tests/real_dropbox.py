@@ -155,6 +155,38 @@ def main():
             assert next((root / "Recovery" / id_retained).glob("*/deleted")).read_text() == "retained"
             print("PASS backup, exclusions, versions, timed retention, deletion policies, restore and unavailable source", flush=True)
 
+            clean_source = directory("cleanup")
+            (clean_source / "target").mkdir()
+            put(clean_source / "target" / "build-output", "old")
+            clean_id = add("cleanup", "backup", clean_source)
+            job(clean_id)
+            put(clean_source / "target" / "build-output", "new")
+            job(clean_id)
+            clean_dest = root / "Managed/cleanup/target"
+            legacy = root / "Recovery" / clean_id / str(uuid.uuid4())
+            legacy.mkdir()
+            put(legacy / "untracked", "preserve until reviewed")
+            item = next(row["item"] for row in call(state_a, "list") if row["item"]["id"] == clean_id)
+            item["exclusions"] = ["target"]
+            call(state_a, "update_item", item=item)
+            report = call(state_a, "scan_cleanup", include_excluded=True)
+            candidates = {Path(row["path"]): row for row in report["versions"] if row["item"] == "cleanup"}
+            assert candidates[legacy]["source"] is None
+            assert candidates[clean_dest]["managed_backup"]
+            assert any(row["source"] == "target/build-output" and row["excluded"] for row in candidates.values())
+            assert not any(row.get("managed_backup") for row in call(state_a, "scan_cleanup", include_excluded=False)["versions"])
+            row = candidates[clean_dest]
+            assert call(state_a, "review_cleanup_version", path=row["path"], identity=row["identity"]) == row["path"]
+            call(state_a, "review_cleanup_version", ok=False, path=row["path"], identity="stale")
+            call(state_a, "review_cleanup_version", ok=False, path=str(clean_dest.parent), identity=row["identity"])
+            item["exclusions"] = []
+            call(state_a, "update_item", item=item)
+            assert "exclusion" in call(state_a, "review_cleanup_version", ok=False, path=row["path"], identity=row["identity"])
+            assert legacy.is_dir() and clean_dest.is_dir()
+            assert call(state_a, "compact_database")["unused_bytes"] == 0
+            assert call(state_a, "job_details", job=first_job["id"])
+            print("PASS cleanup inventory, legacy copies, excluded backup validation and database compaction", flush=True)
+
             project = directory("project")
             put(project / ".ignore.tmp", "excluded")
             (project / ".build").mkdir()
