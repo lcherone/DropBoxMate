@@ -291,6 +291,17 @@ struct Draft: Identifiable {
     var editing = false
     var advanced = false
     var preview = false
+
+    var checksSourceBeforeFirstRun: Bool {
+        !editing && ["backup", "sync", "archive"].contains(mode)
+    }
+
+    var exclusionPatterns: [String] {
+        if exclusions == originalExclusions.joined(separator: ",") { return originalExclusions }
+        return exclusions.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
 }
 
 /// A portable revision awaiting explicit review.
@@ -838,6 +849,9 @@ struct DesktopView: View {
         let state = model.jobs.first {
             $0["item"] as? String == id && ( $0["action"] as? Record)?["kind"] as? String != "preflight"
         }?["state"] as? String ?? "Ready"
+        if row["awaiting_review"] as? Bool == true, !["queued", "running", "paused", "cancelling"].contains(state) {
+            return "First run awaiting review"
+        }
         return state.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
@@ -1312,15 +1326,12 @@ struct DesktopView: View {
             let interval = ["hourly":3600,"daily":86400,"weekly":604800][draft.schedule] ?? Int(draft.seconds) ?? 0
             let schedule: Record = ["hourly","daily","weekly","interval"].contains(draft.schedule)
                 ? ["kind":"interval", "seconds":interval, "catch_up":draft.catchUp] : ["kind":draft.schedule]
-            let exclusions = draft.exclusions == draft.originalExclusions.joined(separator: ",")
-                ? draft.originalExclusions
-                : draft.exclusions.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             let item: Record = ["id":draft.id, "name":draft.name, "source":draft.mode == "reference" ? NSNull() as Any : draft.path,
                                  "destination":draft.destination, "mode":draft.mode, "schedule":schedule, "deletion":draft.deletion,
                                  "notifications":draft.notifications,
                                  "retention_seconds":min(max(Int(draft.retentionDays) ?? 30, 1), 36500) * 86400,
-                                 "exclusions":exclusions]
-            let check = !draft.editing && ["backup", "sync", "archive"].contains(draft.mode)
+                                 "exclusions":draft.exclusionPatterns]
+            let check = draft.checksSourceBeforeFirstRun
             if check && draft.schedule != "manual" && model.status["first_run_review"] as? Bool != true {
                 onFailure("Restart the DropBoxMate background service from this installation, then try again.")
                 return
@@ -2211,7 +2222,10 @@ struct SetupView: View {
         case "backup": return "Keep the original and copy changes into Dropbox."
         case "sync": return "Maintain both copies and preserve independently changed versions for review."
         case "linked": return "Replace the original path with a symbolic link after verifying the copy. Keep a retained original for recovery."
-        case "archive": return "Keep the original until you confirm Dropbox has uploaded the verified archive."
+        case "archive":
+            return value.exclusionPatterns.isEmpty
+                ? "Keep the original until you confirm Dropbox has uploaded the verified archive."
+                : "Keep the original because this policy excludes some entries from the archive."
         default: return "Register this Dropbox location so you can restore copies when needed."
         }
     }
@@ -2228,10 +2242,20 @@ struct SetupView: View {
         value.mode == "backup" && value.deletion == "retain" && !(1...36500).contains(Int(value.retentionDays) ?? 0)
             ? "Enter between 1 and 36,500 days." : nil
     }
+    private var exclusionIssue: String? {
+        value.mode == "linked" && !value.exclusionPatterns.isEmpty
+            ? "Linked Storage requires every file. Clear the exclusion patterns under Scheduling and file rules."
+            : nil
+    }
     private var valid: Bool {
-        [nameIssue, destinationIssue, intervalIssue, retentionIssue].allSatisfy { $0 == nil }
+        [nameIssue, destinationIssue, intervalIssue, retentionIssue, exclusionIssue].allSatisfy { $0 == nil }
     }
     private var policySymbol: String { symbols[value.mode] ?? "folder" }
+    private var primaryActionTitle: String {
+        if !value.preview { return "Review Policy" }
+        if value.editing { return "Save Changes" }
+        return value.checksSourceBeforeFirstRun ? "Add and Check Source" : "Confirm and Queue"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2261,7 +2285,7 @@ struct SetupView: View {
                 }.keyboardShortcut(.cancelAction).disabled(saving)
                 Spacer()
                 if saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
-                Button(value.preview ? (value.editing ? "Save Changes" : "Confirm and Queue") : "Review Policy") {
+                Button(primaryActionTitle) {
                     if value.preview {
                         saving = true
                         failure = nil
@@ -2291,6 +2315,10 @@ struct SetupView: View {
             } else {
                 Label(names[value.mode] ?? value.mode, systemImage: policySymbol)
                     .font(.headline).foregroundStyle(Brand.accent)
+            }
+            if let exclusionIssue {
+                Label(exclusionIssue, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(alignment: .top, spacing: 12) {
                 LabelledField(title: "Name", placeholder: "Design files", text: $value.name, issue: nameIssue)
