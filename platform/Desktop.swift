@@ -37,6 +37,12 @@ enum ServiceConnection {
 
 /// Talks to the separately running Rust storage service.
 final class StorageModel: ObservableObject {
+    /// A complete poll or a connection state to show while keeping the last data available.
+    private enum RefreshResult {
+        case failure(ServiceConnection)
+        case snapshot(status: Record, items: [Record], jobs: [Record], conflicts: [Record]?)
+    }
+
     @Published private(set) var connection = ServiceConnection.starting
     @Published var status: Record = [:]
     @Published var items: [Record] = []
@@ -77,33 +83,53 @@ final class StorageModel: ObservableObject {
         refreshing = true
         let selection = selected
         let shouldLaunch = launchOnNextRefresh
+        let supportsSnapshot = connection == .connected && status["dashboard_snapshot"] as? Bool == true
         launchOnNextRefresh = false
         queue.async {
-            guard let status = (try? self.call(["command":"status"])) as? Record else {
-                if shouldLaunch { self.launchService() }
-                DispatchQueue.main.async { self.finishUnavailable() }
-                return
-            }
-            guard status["protocol_version"] as? Int == 1 else {
-                DispatchQueue.main.async { self.finishUnavailable(.incompatible) }
-                return
-            }
-            guard let items = (try? self.call(["command":"list"])) as? [Record],
-                  let jobs = (try? self.call(["command":"jobs"])) as? [Record] else {
-                DispatchQueue.main.async { self.finishUnavailable() }
-                return
-            }
-            let conflicts = self.readConflicts(selection, in: items)
-            DispatchQueue.main.async {
-                self.refreshing = false
-                self.startingUntil = nil
-                self.nextRefresh = .now()
-                if self.connection != .connected { self.connection = .connected }
-                self.items = items
-                self.status = status
-                self.jobs = jobs
-                if selection == self.selected, let conflicts { self.conflicts = conflicts }
-            }
+            let result = supportsSnapshot ? self.readDashboard(selection) : self.probeDashboard(selection, shouldLaunch: shouldLaunch)
+            DispatchQueue.main.async { self.applyRefresh(result, selection: selection) }
+        }
+    }
+
+    /// Probe startup or reconnection and use individual commands for older services.
+    private func probeDashboard(_ selection: String?, shouldLaunch: Bool) -> RefreshResult {
+        guard let status = (try? call(["command":"status"])) as? Record else {
+            if shouldLaunch { launchService() }
+            return .failure(.disconnected)
+        }
+        guard status["protocol_version"] as? Int == 1 else { return .failure(.incompatible) }
+        if status["dashboard_snapshot"] as? Bool == true { return readDashboard(selection) }
+        guard let items = (try? call(["command":"list"])) as? [Record],
+              let jobs = (try? call(["command":"jobs"])) as? [Record] else { return .failure(.disconnected) }
+        return .snapshot(status: status, items: items, jobs: jobs, conflicts: readConflicts(selection, in: items))
+    }
+
+    /// Collect status, managed items, activity and the current selection in one subprocess.
+    private func readDashboard(_ selection: String?) -> RefreshResult {
+        var request: Record = ["command":"dashboard"]
+        if let selection { request["selected"] = selection }
+        guard let response = (try? call(request)) as? Record,
+              let status = response["status"] as? Record else { return .failure(.disconnected) }
+        guard status["protocol_version"] as? Int == 1 else { return .failure(.incompatible) }
+        guard let items = response["items"] as? [Record],
+              let jobs = response["jobs"] as? [Record] else { return .failure(.disconnected) }
+        return .snapshot(status: status, items: items, jobs: jobs, conflicts: response["conflicts"] as? [Record])
+    }
+
+    /// Publish only successful data for the selection still shown in the window.
+    private func applyRefresh(_ result: RefreshResult, selection: String?) {
+        switch result {
+        case .failure(let state):
+            finishUnavailable(state)
+        case .snapshot(let status, let items, let jobs, let conflicts):
+            refreshing = false
+            startingUntil = nil
+            nextRefresh = .now()
+            if connection != .connected { connection = .connected }
+            self.items = items
+            self.status = status
+            self.jobs = jobs
+            if selection == selected, let conflicts { self.conflicts = conflicts }
         }
     }
 
@@ -117,7 +143,7 @@ final class StorageModel: ObservableObject {
     }
 
     /// Slow retry polling when the service has finished starting or is incompatible.
-    private func finishUnavailable(_ state: ServiceConnection = .disconnected) {
+    private func finishUnavailable(_ state: ServiceConnection) {
         refreshing = false
         let now = DispatchTime.now()
         if state == .disconnected, let startingUntil, now < startingUntil { return }

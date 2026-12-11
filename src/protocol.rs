@@ -27,6 +27,8 @@ pub enum Request {
     List,
     RecoveryFolder { id: String },
     Jobs,
+    /// Combine the desktop's read-only dashboard requests.
+    Dashboard { selected: Option<String> },
     JobDetails {
         job: i64,
     },

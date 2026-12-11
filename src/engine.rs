@@ -2564,7 +2564,8 @@ impl Engine {
                     "preferences":self.preferences()?, "battery_paused":self.battery_pause()?,
                     "configuration_changed":!divergent.is_empty() || manifest.as_ref().map(|value| &value.revision) != portable.as_ref(),
                     "divergent_revisions":divergent,
-                    "portable_revision":portable}),
+                    "portable_revision":portable,
+                    "dashboard_snapshot":true}),
                 )
             }
             Request::Preferences { value } => {
@@ -2598,6 +2599,16 @@ impl Engine {
                         "result":row.get::<_,Option<String>>(14)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())}))
                 })?.collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(json!(rows))
+            }
+            Request::Dashboard { selected } => {
+                let status = self.request(Request::Status)?;
+                let items = self.listing()?;
+                let jobs = self.request(Request::Jobs)?;
+                let conflicts = selected.map_or_else(
+                    || Some(json!([])),
+                    |id| self.request(Request::Conflicts { id }).ok(),
+                );
+                Ok(json!({"status":status, "items":items, "jobs":jobs, "conflicts":conflicts}))
             }
             Request::JobDetails { job } => {
                 let mut statement = self

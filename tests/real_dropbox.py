@@ -317,6 +317,14 @@ def main():
                 job(id_sync)
                 conflict, = call(state_a, "conflicts", id=id_sync)
                 assert Path(conflict["versions"]["preserved"]).read_text() == f"dropbox-{choice}"
+                if choice == "local":
+                    snapshot = call(state_a, "dashboard", selected=id_sync)
+                    assert snapshot["status"]["dashboard_snapshot"]
+                    assert snapshot["status"]["environment"] == call(state_a, "status")["environment"]
+                    assert snapshot["items"] == call(state_a, "list")
+                    assert snapshot["jobs"] == call(state_a, "jobs")
+                    assert snapshot["conflicts"] == [conflict]
+                    assert call(state_a, "dashboard")["conflicts"] == []
                 if choice == "manual":
                     job(id_sync, "resolve", "failed", path="shared", choice=choice)
                     put(sync / "shared", "manually reconciled")
