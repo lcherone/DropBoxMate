@@ -586,6 +586,7 @@ struct DesktopView: View {
     @EnvironmentObject private var desktop: DesktopDelegate
     @StateObject var model = StorageModel()
     @State private var section: Section? = .storage
+    @State private var activityLinkJob: Int?
     @State private var search = ""
     @State private var descending = false
     @State private var filter = "all"
@@ -642,7 +643,14 @@ struct DesktopView: View {
         .onReceive(NotificationCenter.default.publisher(for: .openDropBoxMateSettings)) { _ in
             section = .settings
         }
-        .onOpenURL { url in if url.scheme == "dropboxmate", url.host == "activity" { section = .activity } }
+        .onOpenURL { url in
+            guard url.scheme == "dropboxmate", url.host == "activity" else { return }
+            let job = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "job" })?.value.flatMap(Int.init)
+            activityLinkJob = job.flatMap { $0 > 0 ? $0 : nil }
+            section = .activity
+            model.refresh(immediately: true)
+        }
         .onReceive(timer) { _ in model.refresh() }
         .onReceive(desktop.$finderSelection) { selection in
             if let selection { acceptFinderSelection(selection, status: model.status) }
@@ -1137,7 +1145,7 @@ struct DesktopView: View {
             return ActivityEntry(id: id, name: names[job["item"] as? String ?? ""] ?? "Unmanaged item", record: job)
         }
         return ActivityWorkspace(entries: entries, manage: { section = .storage }, copy: copyReport,
-                                 reviewSource: revealManagedItem, model: model)
+                                 reviewSource: revealManagedItem, model: model, linkedJob: $activityLinkJob)
     }
 
     /// Reveal an item opened from Activity, clearing storage filters if they hide it.
@@ -1594,6 +1602,7 @@ private struct ActivityWorkspace: View {
     let copy: (ActivityEntry) -> Bool
     let reviewSource: (String) -> Void
     @ObservedObject var model: StorageModel
+    @Binding var linkedJob: Int?
     @Environment(\.colorScheme) private var scheme
     @State private var search = ""
     @State private var status = "All statuses"
@@ -1682,7 +1691,31 @@ private struct ActivityWorkspace: View {
         .sheet(item: $opened) { entry in
             ActivityDetail(entry: entry, model: model, copy: copy, reviewSource: reviewSource) { opened = nil }
                 .preferredColorScheme(scheme)
+                .id(entry.id)
         }
+        .onAppear(perform: openLinkedJob)
+        .onChange(of: linkedJob.flatMap { id in entries.first { $0.id == id }?.id }) { _ in
+            openLinkedJob()
+        }
+        .task(id: linkedJob) {
+            guard let linkedJob else { return }
+            do {
+                try await Task.sleep(for: .seconds(5))
+                if self.linkedJob == linkedJob { self.linkedJob = nil }
+            } catch { return }
+        }
+    }
+
+    /// Open the notification's operation as soon as its Activity row is available.
+    private func openLinkedJob() {
+        guard let linkedJob, let entry = entries.first(where: { $0.id == linkedJob }) else { return }
+        if !filtered.contains(where: { $0.id == linkedJob }) {
+            search = ""
+            status = "All statuses"
+        }
+        selection = linkedJob
+        opened = entry
+        self.linkedJob = nil
     }
 }
 
@@ -2730,8 +2763,10 @@ struct DropBoxMateApp: App {
         Window("DropBoxMate", id: "main") {
             DesktopView()
                 .environmentObject(delegate)
+                .handlesExternalEvents(preferring: ["dropboxmate://activity"], allowing: ["dropboxmate://activity"])
                 .onAppear { delegate.openMainWindow = { openWindow(id: "main") } }
         }
+            .handlesExternalEvents(matching: ["dropboxmate://activity"])
             .defaultSize(width: 920, height: 650)
             .windowStyle(.titleBar)
             .commands {

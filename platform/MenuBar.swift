@@ -243,31 +243,42 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             guard state != "completed" || major else { continue }
             post("job-\(id)", title: state == "completed" ? "DropBoxMate operation completed" : "DropBoxMate needs attention",
                 body: job["error"] as? String ?? kind.replacingOccurrences(of: "_", with: " ").capitalized,
-                retry: state == "completed" ? nil : id)
+                job: id, canRetry: state != "completed")
         }
     }
 
-    private func post(_ identifier: String, title: String, body: String, retry: Int? = nil) {
+    /// Store the operation identifier for opening or retrying the related job.
+    private func post(_ identifier: String, title: String, body: String, job: Int? = nil, canRetry: Bool = false) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.categoryIdentifier = retry == nil ? "operation" : "failure"
-        if let retry { content.userInfo = ["job":retry] }
+        content.categoryIdentifier = canRetry ? "failure" : "operation"
+        if let job { content.userInfo = ["job":job] }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completion: @escaping () -> Void) {
-        if response.actionIdentifier == "retry", let job = response.notification.request.content.userInfo["job"] as? Int {
+        let job = response.notification.request.content.userInfo["job"] as? Int
+        if response.actionIdentifier == "retry", let job {
             worker.async { [weak self] in _ = self?.call(["command":"retry", "job":job]); completion() }
         } else {
-            openActivity()
+            showActivity(job: job)
             completion()
         }
     }
 
     @objc private func openActivity() {
-        guard let url = URL(string: "dropboxmate://activity") else { return }
+        showActivity(job: nil)
+    }
+
+    /// Open Activity directly on the job linked to a notification when available.
+    private func showActivity(job: Int?) {
+        var location = URLComponents()
+        location.scheme = "dropboxmate"
+        location.host = "activity"
+        if let job { location.queryItems = [URLQueryItem(name: "job", value: String(job))] }
+        guard let url = location.url else { return }
         NSWorkspace.shared.open([url], withApplicationAt: mainBundle, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
     }
 
