@@ -262,7 +262,7 @@ impl Engine {
                         continue;
                     }
                     let rules = Self::exclusions(&managed.item)?;
-                    visit_cleanup_tree(&destination, 0, &mut |path, info| {
+                    files::visit_metadata_tree(&destination, files::DirectoryOrder::Native, |path, info| {
                         let relative = path.strip_prefix(&destination)?;
                         if !relative.as_os_str().is_empty() && rules.is_match(relative) {
                             if !info.is_symlink() {
@@ -496,7 +496,7 @@ fn cleanup_inventory(path: &Path) -> Result<CleanupInventory> {
     let mut bytes = 0_u64;
     let mut incomplete = false;
     let mut identity = [0; blake3::OUT_LEN];
-    visit_cleanup_tree(path, 0, &mut |entry, metadata| {
+    files::visit_metadata_tree(path, files::DirectoryOrder::Native, |entry, metadata| {
         let is_offline = offline(metadata);
         let skip = metadata.is_dir() && is_offline;
         incomplete |= skip;
@@ -520,34 +520,6 @@ fn cleanup_inventory(path: &Path) -> Result<CleanupInventory> {
         bytes,
         incomplete,
     })
-}
-
-/// Visit each entry before opening it as a directory. A false result prunes its descendants.
-fn visit_cleanup_tree(
-    path: &Path,
-    depth: usize,
-    visit: &mut impl FnMut(&Path, &fs::Metadata) -> Result<bool>,
-) -> Result<()> {
-    const MAX_OPEN_DIRECTORIES: usize = 10;
-    let metadata = fs::symlink_metadata(path)?;
-    if !visit(path, &metadata)? || !metadata.is_dir() {
-        return Ok(());
-    }
-    let children = fs::read_dir(path).with_context(|| format!("Could not read {}", path.display()))?;
-    if depth + 1 < MAX_OPEN_DIRECTORIES {
-        for child in children {
-            visit_cleanup_tree(&child?.path(), depth + 1, visit)?;
-        }
-    } else {
-        // Close deep directory streams before descending to cap open handles.
-        let children = children
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<io::Result<Vec<_>>>()?;
-        for child in children {
-            visit_cleanup_tree(&child, depth + 1, visit)?;
-        }
-    }
-    Ok(())
 }
 
 /// Check whether File Provider has evicted the entry.
@@ -585,7 +557,7 @@ mod tests {
             symlink(temp.join("moved"), root.join("alias"))?;
             let mut found_deep = false;
             let mut found_alias = false;
-            visit_cleanup_tree(&root, 0, &mut |path, metadata| {
+            files::visit_metadata_tree(&root, files::DirectoryOrder::Native, |path, metadata| {
                 if path == pruned {
                     assert!(metadata.is_dir());
                     fs::rename(path, temp.join("moved"))?;

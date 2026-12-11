@@ -281,6 +281,54 @@ pub struct SourceIssue {
     pub excludable: bool,
 }
 
+/// Choose streaming filesystem order or sorted sibling names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectoryOrder {
+    Native,
+    ByName,
+}
+
+/// Visit an entry's metadata before opening it as a directory.
+pub(super) fn visit_metadata_tree(
+    path: &Path,
+    order: DirectoryOrder,
+    mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<bool>,
+) -> Result<()> {
+    visit_metadata_entry(path, 0, order, &mut visit)
+}
+
+/// Descend after the visitor agrees to enumerate the directory.
+fn visit_metadata_entry(
+    path: &Path,
+    depth: usize,
+    order: DirectoryOrder,
+    visit: &mut impl FnMut(&Path, &fs::Metadata) -> Result<bool>,
+) -> Result<()> {
+    const MAX_OPEN_DIRECTORIES: usize = 10;
+    let metadata = fs::symlink_metadata(path)?;
+    if !visit(path, &metadata)? || !metadata.is_dir() {
+        return Ok(());
+    }
+    let children = fs::read_dir(path).with_context(|| format!("Could not read {}", path.display()))?;
+    if order == DirectoryOrder::Native && depth + 1 < MAX_OPEN_DIRECTORIES {
+        for child in children {
+            visit_metadata_entry(&child?.path(), depth + 1, order, visit)?;
+        }
+    } else {
+        // Close deep directory streams before descending to cap open handles.
+        let mut children = children
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        if order == DirectoryOrder::ByName {
+            children.sort_unstable();
+        }
+        for child in children {
+            visit_metadata_entry(&child, depth + 1, order, visit)?;
+        }
+    }
+    Ok(())
+}
+
 /// Inspect source metadata without following links or opening file contents.
 pub fn review_source(
     root: &Path,
@@ -288,21 +336,12 @@ pub fn review_source(
     mut visit: impl FnMut(&Path, &fs::Metadata, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     checked(root)?;
-    let mut entries = WalkDir::new(root)
-        .follow_root_links(false)
-        .sort_by_file_name()
-        .into_iter();
-    while let Some(entry) = entries.next() {
-        let entry = entry?;
-        let path = entry.path().strip_prefix(root)?;
+    visit_metadata_tree(root, DirectoryOrder::ByName, |entry, metadata| {
+        let path = entry.strip_prefix(root)?;
         if !path.as_os_str().is_empty() && excludes.is_match(path) {
-            if entry.file_type().is_dir() {
-                entries.skip_current_dir();
-            }
-            continue;
+            return Ok(false);
         }
-        let metadata = entry.metadata()?;
-        let issue = if available(&metadata, entry.path()).is_err() {
+        let issue = if available(metadata, entry).is_err() {
             Some("Offline file or folder")
         } else if path.to_str().is_none() {
             Some("File name is not valid UTF-8")
@@ -313,12 +352,9 @@ pub fn review_source(
         } else {
             None
         };
-        visit(path, &metadata, issue)?;
-        if issue.is_some() && entry.file_type().is_dir() {
-            entries.skip_current_dir();
-        }
-    }
-    Ok(())
+        visit(path, metadata, issue)?;
+        Ok(issue.is_none())
+    })
 }
 
 /// Create a gzip-compressed tar from the reviewed entries, preserving links as links.
@@ -697,6 +733,43 @@ mod tests {
             assert_eq!(fs::read_dir(&root)?.count(), 2);
             Ok(())
         })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    /// Keep source diagnostics ordered while skipping an inaccessible excluded directory.
+    #[test]
+    fn reviews_source_in_name_order_without_opening_exclusions() -> Result<()> {
+        use globset::{Glob, GlobSetBuilder};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let blocked = root.join("blocked");
+        fs::create_dir_all(&blocked)?;
+        fs::write(blocked.join("private"), "excluded content")?;
+        fs::write(root.join("zeta"), "last")?;
+        fs::create_dir(root.join("alpha"))?;
+        fs::write(root.join("alpha/include"), "first")?;
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))?;
+
+        let result = (|| {
+            let excludes = GlobSetBuilder::new().add(Glob::new("blocked")?).build()?;
+            let mut visited = Vec::new();
+            review_source(&root, &excludes, |name, _, issue| {
+                assert!(issue.is_none());
+                visited.push(name.to_owned());
+                Ok(())
+            })?;
+            assert_eq!(
+                visited,
+                ["", "alpha", "alpha/include", "zeta"].map(PathBuf::from)
+            );
+            if fs::read_dir(&blocked).is_err() {
+                assert!(review_source(&root, &GlobSet::empty(), |_, _, _| Ok(())).is_err());
+            }
+            Ok(())
+        })();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
         fs::remove_dir_all(root)?;
         result
     }
