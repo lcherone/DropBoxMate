@@ -1316,18 +1316,18 @@ impl Engine {
                     }
                     Deletion::Recover => {
                         self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
-                        ensure!(
-                            files::hash(&target)? == *hash,
-                            "Destination changed during recovery"
-                        );
-                        fs::remove_file(target)?;
+                        self.remove_verified_file(
+                            &target,
+                            hash,
+                            "Destination changed during recovery",
+                        )?;
                     }
                     Deletion::Mirror => {
-                        ensure!(
-                            files::hash(&target)? == *hash,
-                            "Destination changed before deletion"
-                        );
-                        fs::remove_file(target)?;
+                        self.remove_verified_file(
+                            &target,
+                            hash,
+                            "Destination changed before deletion",
+                        )?;
                     }
                 }
             }
@@ -1428,17 +1428,28 @@ impl Engine {
                 }
                 let target = Self::entry(destination, path);
                 self.recover_backup_entry(id, destination, path, &hash)?;
-                ensure!(
-                    files::hash(&target)? == hash,
-                    "Retained backup changed during recovery"
-                );
-                fs::remove_file(target)?;
+                self.remove_verified_file(
+                    &target,
+                    &hash,
+                    "Retained backup changed during recovery",
+                )?;
             }
             self.db.execute(
                 "DELETE FROM retained_deletions WHERE item=?1 AND path=?2",
                 params![id, key],
             )?;
         }
+        Ok(())
+    }
+
+    /// Verify a file with job control and check once more before deleting it.
+    fn remove_verified_file(&self, path: &Path, digest: &str, mismatch: &str) -> Result<()> {
+        ensure!(
+            files::hash_with_checkpoint(path, &mut self.periodic_checkpoint())? == digest,
+            "{mismatch}"
+        );
+        self.checkpoint()?;
+        fs::remove_file(path)?;
         Ok(())
     }
 
@@ -1615,8 +1626,7 @@ impl Engine {
             self.copy(from, to, value, old.map(String::as_str))?;
         } else if let Some(old) = old.filter(|value| *value != "directory") {
             self.recover_entry(id, to, old)?;
-            ensure!(files::hash(to)? == *old, "File changed before deletion");
-            fs::remove_file(to)?;
+            self.remove_verified_file(to, old, "File changed before deletion")?;
         }
         Ok(())
     }
@@ -3078,6 +3088,40 @@ mod tests {
             engine.execute(engine.claim()?.context("Expected restore retry")?)?;
             assert_eq!(engine.request(Request::Jobs)?[0]["state"], "completed");
             assert_eq!(fs::read(target.join(relative))?, b"managed content");
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Refuse a verified deletion when the job is cancelled or the copy changed.
+    #[test]
+    fn verified_deletion_preserves_cancelled_or_changed_files() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let target = fixture.join("managed");
+            fs::write(&target, b"only copy")?;
+            let digest = files::hash(&target)?;
+            let job = engine.enqueue("mirror", &Action::Reconcile)?;
+            engine
+                .db
+                .execute("UPDATE jobs SET state='cancelling' WHERE id=?1", [job])?;
+            engine.active.set(Some(job));
+            let cancelled = engine.remove_verified_file(&target, &digest, "Copy changed");
+            assert!(cancelled.unwrap_err().to_string().contains("Cancelled"));
+            assert_eq!(fs::read(&target)?, b"only copy");
+
+            engine.active.set(None);
+            fs::write(&target, b"changed copy")?;
+            let changed = engine.remove_verified_file(&target, &digest, "Copy changed");
+            assert_eq!(changed.unwrap_err().to_string(), "Copy changed");
+            assert_eq!(fs::read(&target)?, b"changed copy");
+            let verified = files::hash(&target)?;
+            engine.remove_verified_file(&target, &verified, "Copy changed")?;
+            assert!(!target.exists());
             Ok(())
         })();
         drop(engine);

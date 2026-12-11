@@ -280,7 +280,10 @@ pub(super) fn matches_fingerprint(path: &Path, expected: &Fingerprint) -> bool {
 }
 
 /// Check job control between bounded reads while verifying a file digest.
-fn hash_with_checkpoint(path: &Path, checkpoint: &mut impl FnMut() -> Result<()>) -> Result<String> {
+pub(super) fn hash_with_checkpoint(
+    path: &Path,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
     const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
     let mut previous = None;
