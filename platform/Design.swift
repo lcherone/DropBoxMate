@@ -237,7 +237,7 @@ struct WorkspaceNavigationButton: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: symbol).frame(width: 17).accessibilityHidden(true)
-                Text(title).lineLimit(1)
+                Text(title).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
             .font(.subheadline.weight(selected ? .semibold : .regular))
