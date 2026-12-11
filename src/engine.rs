@@ -2818,8 +2818,24 @@ impl Engine {
                 Ok(Value::Null)
             }
             Request::Retry { job } => {
-                ensure!(self.db.execute("UPDATE jobs SET state='queued',error=NULL WHERE id=?1 AND state IN ('failed','recovery_required','cancelled')", [job])? == 1,
-                    "This job cannot be retried");
+                let transaction = self.db.transaction()?;
+                ensure!(
+                    transaction.execute(
+                        "UPDATE jobs SET state='queued',queued=?2,started=NULL,finished=NULL,error=NULL
+                         WHERE id=?1 AND state IN ('failed','recovery_required','cancelled')",
+                        params![job, now()],
+                    )? == 1,
+                    "This job cannot be retried"
+                );
+                for query in [
+                    "DELETE FROM progress WHERE job=?1",
+                    "DELETE FROM job_files WHERE job=?1",
+                    "DELETE FROM job_results WHERE job=?1",
+                    "DELETE FROM transfer_estimates WHERE job=?1",
+                ] {
+                    transaction.execute(query, [job])?;
+                }
+                transaction.commit()?;
                 Ok(Value::Null)
             }
             Request::Export => self.export(),
@@ -2999,6 +3015,63 @@ mod tests {
             );
             let ids = rows.iter().map(|row| row["id"].as_i64().unwrap());
             assert!(ids.eq((7..=newest).rev().chain((1..=5).rev())));
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Keep recorded transfers for completed jobs and reset the attempt being retried.
+    #[test]
+    fn retry_clears_only_the_retried_attempt() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture)?;
+        let result = (|| {
+            engine.db.execute_batch(
+                r#"INSERT INTO jobs(id,item,action,state,queued,started,finished,error,attempts)
+                    VALUES (1,'backup','{"kind":"reconcile"}','failed',1,2,3,'read failed',1),
+                           (2,'backup','{"kind":"reconcile"}','completed',4,5,6,NULL,1);
+                INSERT INTO progress VALUES (1,2,1,42,'failed.txt'), (2,2,2,63,'completed.txt');
+                INSERT INTO job_files VALUES (1,0,'failed.txt',42), (2,0,'completed.txt',63);
+                INSERT INTO job_results VALUES (1,'{"count":1}'), (2,'{"count":0}');
+                INSERT INTO transfer_estimates VALUES (1,63), (2,63);"#,
+            )?;
+            let queued = now();
+            engine.request(Request::Retry { job: 1 })?;
+            assert!(engine.request(Request::Retry { job: 2 }).is_err());
+            let jobs = engine.request(Request::Jobs)?;
+            let retry = &jobs[1];
+            assert_eq!(retry["id"], 1);
+            assert_eq!(retry["state"], "queued");
+            assert!(retry["queued"].as_u64().is_some_and(|time| time >= queued));
+            assert_eq!(retry["attempts"], 1);
+            for key in [
+                "started",
+                "finished",
+                "error",
+                "total_files",
+                "processed_files",
+                "processed_bytes",
+                "total_bytes",
+                "current",
+                "result",
+            ] {
+                assert!(retry[key].is_null(), "Retry should clear {key}");
+            }
+            assert_eq!(engine.request(Request::JobDetails { job: 1 })?, json!([]));
+            assert_eq!(jobs[0]["processed_bytes"], 63);
+            assert_eq!(jobs[0]["result"], json!({"count": 0}));
+            assert_eq!(
+                engine.request(Request::JobDetails { job: 2 })?,
+                json!([{"path": "completed.txt", "bytes": 63}])
+            );
+            let claimed = engine.claim()?.context("The retry should be claimable")?;
+            assert_eq!(claimed.id, 1);
+            let jobs = engine.request(Request::Jobs)?;
+            assert_eq!(jobs[1]["attempts"], 2);
+            assert!(jobs[1]["finished"].is_null());
             Ok(())
         })();
         drop(engine);
