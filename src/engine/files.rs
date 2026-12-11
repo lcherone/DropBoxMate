@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ffi::CString,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
@@ -98,7 +98,8 @@ fn available(metadata: &fs::Metadata, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inventory_hash(path: &Path) -> Result<String> {
+/// Reuse stable inventory digests without holding the cache across file reads.
+fn inventory_hash(path: &Path, checkpoint: &mut impl FnMut() -> Result<()>) -> Result<String> {
     let metadata = fs::symlink_metadata(path)?;
     available(&metadata, path)?;
     ensure!(
@@ -107,17 +108,22 @@ fn inventory_hash(path: &Path) -> Result<String> {
         path.display()
     );
     let current = fingerprint(&metadata);
+    let cached = HASH_CACHE.with_borrow(|cache| {
+        cache.get(path)
+            .filter(|(previous, _)| *previous == current)
+            .map(|(_, digest)| digest.clone())
+    });
+    if let Some(digest) = cached {
+        return Ok(digest);
+    }
+    let digest = hash_with_checkpoint(path, checkpoint)?;
     HASH_CACHE.with_borrow_mut(|cache| {
-        if let Some((_, digest)) = cache.get(path).filter(|(previous, _)| *previous == current) {
-            return Ok(digest.clone());
-        }
-        let digest = hash(path)?;
         if cache.len() >= 100_000 {
             cache.clear();
         }
         cache.insert(path.to_owned(), (current, digest.clone()));
-        Ok(digest)
-    })
+    });
+    Ok(digest)
 }
 
 /// Estimate logical size and file count without opening file contents.
@@ -155,7 +161,13 @@ pub fn free_bytes(path: &Path) -> Result<u64> {
 
 /// Read a stable content digest while allowing metadata-only File Provider updates.
 pub fn hash(path: &Path) -> Result<String> {
+    hash_with_checkpoint(path, &mut || Ok(()))
+}
+
+/// Check job control between bounded reads while verifying a file digest.
+fn hash_with_checkpoint(path: &Path, checkpoint: &mut impl FnMut() -> Result<()>) -> Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
+    const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
     let mut previous = None;
     for _ in 0..3 {
         let observed = fs::symlink_metadata(path)?;
@@ -176,7 +188,13 @@ pub fn hash(path: &Path) -> Result<String> {
             path.display()
         );
         let mut digest = blake3::Hasher::new();
-        io::copy(&mut file, &mut digest)?;
+        loop {
+            let read = io::copy(&mut (&mut file).take(READ_CHUNK_BYTES), &mut digest)?;
+            checkpoint()?;
+            if read < READ_CHUNK_BYTES {
+                break;
+            }
+        }
         let after = fingerprint(&fs::symlink_metadata(path)?);
         ensure!(
             (before.volume, before.inode, before.size, before.modified)
@@ -204,19 +222,29 @@ pub fn hash(path: &Path) -> Result<String> {
 
 /// Inventory supported files and directories by relative path.
 pub fn scan(root: &Path, excludes: &GlobSet) -> Result<BTreeMap<PathBuf, String>> {
+    scan_with_checkpoint(root, excludes, || Ok(()))
+}
+
+/// Inventory a tree while checking job control during traversal and hashing.
+pub fn scan_with_checkpoint(
+    root: &Path,
+    excludes: &GlobSet,
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<BTreeMap<PathBuf, String>> {
     checked(root)?;
     let mut entries = BTreeMap::new();
     for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
         entry.depth() == 0
             || !excludes.is_match(entry.path().strip_prefix(root).unwrap_or(entry.path()))
     }) {
+        checkpoint()?;
         let entry = entry?;
         let relative = entry.path().strip_prefix(root)?.to_owned();
         let value = if entry.file_type().is_dir() {
             available(&entry.metadata()?, entry.path())?;
             "directory".to_string()
         } else {
-            inventory_hash(entry.path())?
+            inventory_hash(entry.path(), &mut checkpoint)?
         };
         entries.insert(relative, value);
     }
@@ -585,9 +613,9 @@ mod tests {
             let target = root.join("target");
             let link = root.join("alias");
             fs::write(&source, "before")?;
-            let original = inventory_hash(&source)?;
+            let original = inventory_hash(&source, &mut || Ok(()))?;
             fs::write(&source, "change")?;
-            assert_ne!(original, inventory_hash(&source)?);
+            assert_ne!(original, inventory_hash(&source, &mut || Ok(()))?);
             assert!(copy(&source, &target, &original, None, |_| Ok(())).is_err());
             assert!(!target.exists());
             copy(&source, &target, &hash(&source)?, None, |_| Ok(()))?;
@@ -598,6 +626,27 @@ mod tests {
             Ok(())
         })();
         fs::remove_dir_all(root)?;
+        result
+    }
+
+    /// Stop while hashing one file and allow a subsequent complete scan.
+    #[test]
+    fn inventory_checks_job_control_mid_file() -> Result<()> {
+        let source = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        File::create(&source)?.set_len(10 * 1024 * 1024)?;
+        let result = (|| {
+            let mut checkpoints = 0;
+            let interrupted = scan_with_checkpoint(&source, &GlobSet::empty(), || {
+                checkpoints += 1;
+                ensure!(checkpoints < 2, "Stop inventory");
+                Ok(())
+            });
+            assert_eq!(interrupted.unwrap_err().to_string(), "Stop inventory");
+            let files = scan(&source, &GlobSet::empty())?;
+            assert_eq!(files.get(Path::new("")), Some(&hash(&source)?));
+            Ok(())
+        })();
+        fs::remove_file(source)?;
         result
     }
 }

@@ -16,7 +16,7 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -1018,10 +1018,23 @@ impl Engine {
         Ok(())
     }
 
-    fn scan_optional(path: &Path, exclude: &GlobSet) -> Result<Inventory> {
+    /// Poll job control through a long scan without querying the database for each entry.
+    fn scan(&self, path: &Path, exclude: &GlobSet) -> Result<Inventory> {
+        let mut next_check = Instant::now();
+        files::scan_with_checkpoint(path, exclude, || {
+            if Instant::now() >= next_check {
+                self.checkpoint()?;
+                next_check = Instant::now() + Duration::from_millis(150);
+            }
+            Ok(())
+        })
+    }
+
+    /// Scan a destination when it exists, or start with an empty inventory.
+    fn scan_optional(&self, path: &Path, exclude: &GlobSet) -> Result<Inventory> {
         files::checked(path)?;
         match fs::symlink_metadata(path) {
-            Ok(_) => files::scan(path, exclude),
+            Ok(_) => self.scan(path, exclude),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Inventory::new()),
             Err(error) => Err(error.into()),
         }
@@ -1184,8 +1197,8 @@ impl Engine {
 
     fn backup(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let exclude = Self::exclusions(&managed.item)?;
-        let local = files::scan(source, &exclude)?;
-        let remote = Self::scan_optional(destination, &exclude)?;
+        let local = self.scan(source, &exclude)?;
+        let remote = self.scan_optional(destination, &exclude)?;
         for (key, hash) in &remote {
             if hash != "directory" && local.get(key).is_some_and(|local| local != hash) {
                 self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
@@ -1365,8 +1378,8 @@ impl Engine {
 
     fn sync(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let exclude = Self::exclusions(&managed.item)?;
-        let local = files::scan(source, &exclude)?;
-        let remote = Self::scan_optional(destination, &exclude)?;
+        let local = self.scan(source, &exclude)?;
+        let remote = self.scan_optional(destination, &exclude)?;
         let id = &managed.item.id;
         let baseline = self.inventory(id)?;
         ensure!(
@@ -1549,7 +1562,7 @@ impl Engine {
             return Ok(());
         }
         let local = files::scan(source, &GlobSet::empty())?;
-        let remote = Self::scan_optional(destination, &GlobSet::empty())?;
+        let remote = self.scan_optional(destination, &GlobSet::empty())?;
         ensure!(
             remote
                 .iter()
@@ -1874,13 +1887,13 @@ impl Engine {
             }
             Action::Verify => {
                 let exclude = Self::exclusions(&managed.item)?;
-                let remote = files::scan(&destination, &exclude)?;
+                let remote = self.scan(&destination, &exclude)?;
                 if let Some(source) = source
                     .as_ref()
                     .filter(|source| source.exists() && managed.item.mode != Mode::Linked)
                 {
                     ensure!(
-                        files::scan(source, &exclude)?
+                        self.scan(source, &exclude)?
                             .iter()
                             .all(|(key, value)| remote.get(key) == Some(value)),
                         "Verification found differences"
@@ -2055,7 +2068,7 @@ impl Engine {
                 let first = Self::entry(local()?, &path);
                 let second = Self::entry(&destination, &path);
                 let digest = |path: &Path| -> Result<Option<String>> {
-                    Ok(Self::scan_optional(path, &GlobSet::empty())?.remove(Path::new("")))
+                    Ok(self.scan_optional(path, &GlobSet::empty())?.remove(Path::new("")))
                 };
                 let (left, right) = (digest(&first)?, digest(&second)?);
                 if matches!(choice, Resolution::Manual) {
