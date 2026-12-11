@@ -1686,28 +1686,10 @@ private struct ActivityWorkspace: View {
         let rows = filtered
         VStack(spacing: 0) {
             queuePauseNotice
-            HStack(spacing: 10) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                    TextField("Search activity", text: $search).textFieldStyle(.plain)
-                    if !search.isEmpty {
-                        Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                            .buttonStyle(.plain).accessibilityLabel("Clear activity search")
-                    }
-                }
-                .padding(.horizontal, 9).padding(.vertical, 6)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
-                Picker("Status", selection: $status) {
-                    Text("All statuses").tag("All statuses")
-                    ForEach(["Queued", "Running", "Paused", "Completed", "Failed", "Recovery Required", "Cancelling", "Cancelled"], id: \.self) {
-                        Text($0).tag($0)
-                    }
-                }.labelsHidden().fixedSize()
-                Button("Open Details") { opened = rows.first { $0.id == selection } }
-                    .disabled(!rows.contains { $0.id == selection })
-            }.padding(16).background(Brand.canvas(scheme))
-            Divider()
+            if !entries.isEmpty {
+                toolbar(rows)
+                Divider()
+            }
             if entries.isEmpty {
                 PageMessage(title: "No activity yet", symbol: "clock", message: "Queued and completed operations will appear here.") {
                     Button("Managed Storage", action: manage).buttonStyle(BrandPrimaryButton())
@@ -1747,11 +1729,13 @@ private struct ActivityWorkspace: View {
                     opened = rows.first { ids.contains($0.id) }
                 }
             }
-            Divider()
-            HStack {
-                Text("\(rows.count) of \(entries.count) operations")
-                Spacer()
-            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 8)
+            if !entries.isEmpty {
+                Divider()
+                HStack {
+                    Text("\(rows.count) of \(entries.count) operations")
+                    Spacer()
+                }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 8)
+            }
         }
         .sheet(item: $opened) { entry in
             ActivityDetail(entry: entry, model: model, copy: copy, reviewSource: reviewSource) { opened = nil }
@@ -1769,6 +1753,31 @@ private struct ActivityWorkspace: View {
                 if self.linkedJob == linkedJob { self.linkedJob = nil }
             } catch { return }
         }
+    }
+
+    /// Keep selection and filter controls available when active filters hide all operations.
+    private func toolbar(_ rows: [ActivityEntry]) -> some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("Search activity", text: $search).textFieldStyle(.plain)
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                        .buttonStyle(.plain).accessibilityLabel("Clear activity search")
+                }
+            }
+            .padding(.horizontal, 9).padding(.vertical, 6)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+            Picker("Status", selection: $status) {
+                Text("All statuses").tag("All statuses")
+                ForEach(["Queued", "Running", "Paused", "Completed", "Failed", "Recovery Required", "Cancelling", "Cancelled"], id: \.self) {
+                    Text($0).tag($0)
+                }
+            }.labelsHidden().fixedSize()
+            Button("Open Details") { opened = rows.first { $0.id == selection } }
+                .disabled(!rows.contains { $0.id == selection })
+        }.padding(16).background(Brand.canvas(scheme))
     }
 
     /// Explain why pending operations are waiting and offer manual queue recovery.
