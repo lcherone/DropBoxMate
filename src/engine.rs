@@ -1549,7 +1549,7 @@ impl Engine {
                 } else {
                     (&b, &a, source, right)
                 };
-                if old.is_none() && digest.is_some_and(|value| value != "directory") {
+                if old.is_none() && digest.is_some() {
                     files::require_destination_spelling(root, key)?;
                 }
                 if digest.is_none() && old.is_some_and(|value| value == "directory") {
