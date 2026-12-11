@@ -121,6 +121,8 @@ impl Engine {
             -- Match the claim predicates so SQLite can use the index without indexing terminal jobs.
             CREATE INDEX IF NOT EXISTS jobs_claim_state ON jobs(state,id)
                 WHERE state='queued' OR state IN ('running','paused','cancelling');
+            CREATE INDEX IF NOT EXISTS jobs_activity_pending ON jobs(id)
+                WHERE state IN ('queued','running','paused','cancelling','recovery_required');
             CREATE INDEX IF NOT EXISTS jobs_item_verification ON jobs(item,id)
                 WHERE json_valid(action) AND json_extract(action,'$.kind')='verify';
             CREATE TABLE IF NOT EXISTS item_stats (item TEXT PRIMARY KEY, logical_bytes INTEGER, files INTEGER);
@@ -2594,10 +2596,23 @@ impl Engine {
             }
             Request::List => self.listing(),
             Request::Jobs => {
-                let mut statement = self.db.prepare("SELECT jobs.id,item,action,state,queued,started,finished,error,attempts, total,files,progress.bytes,current
-                    ,transfer_estimates.bytes,job_results.data FROM jobs LEFT JOIN progress ON progress.job=jobs.id
+                // Include earlier pending jobs even when the recent history window is full.
+                let mut statement = self.db.prepare("WITH recent_jobs AS (
+                        SELECT id FROM jobs ORDER BY id DESC LIMIT 250
+                    )
+                    SELECT jobs.id,item,action,state,queued,started,finished,error,attempts,total,files,progress.bytes,current,
+                           transfer_estimates.bytes,job_results.data
+                    FROM jobs LEFT JOIN progress ON progress.job=jobs.id
                     LEFT JOIN job_results ON job_results.job=jobs.id
-                    LEFT JOIN transfer_estimates ON transfer_estimates.job=jobs.id ORDER BY jobs.id DESC LIMIT 250")?;
+                    LEFT JOIN transfer_estimates ON transfer_estimates.job=jobs.id
+                    WHERE jobs.id IN (
+                        SELECT id FROM recent_jobs
+                        UNION ALL
+                        SELECT id FROM jobs
+                        WHERE state IN ('queued','running','paused','cancelling','recovery_required')
+                          AND id < (SELECT MIN(id) FROM recent_jobs)
+                    )
+                    ORDER BY jobs.id DESC")?;
                 let rows = statement.query_map([], |row| {
                     let action: String = row.get(2)?;
                     Ok(json!({"id":row.get::<_,i64>(0)?,"item":row.get::<_,String>(1)?,
@@ -2846,6 +2861,44 @@ mod tests {
                 engine.watch_roots()?,
                 BTreeSet::from([fixture.join("healthy"), managed.join("healthy")])
             );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Keep older pending jobs visible alongside exactly 250 recent jobs.
+    #[test]
+    fn job_listing_keeps_older_pending_work() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture)?;
+        let result = (|| -> Result<()> {
+            engine.db.execute_batch(
+                r#"INSERT INTO jobs(item, action, state, queued)
+                    VALUES ('backup', '{"kind":"reconcile"}', 'queued', 0),
+                           ('backup', '{"kind":"reconcile"}', 'running', 0),
+                           ('backup', '{"kind":"reconcile"}', 'paused', 0),
+                           ('backup', '{"kind":"reconcile"}', 'cancelling', 0),
+                           ('backup', '{"kind":"reconcile"}', 'recovery_required', 0),
+                           ('backup', '{"kind":"reconcile"}', 'completed', 0);
+                WITH RECURSIVE history(entry) AS (
+                    SELECT 1 UNION ALL SELECT entry + 1 FROM history WHERE entry < 249
+                )
+                INSERT INTO jobs(item, action, state, queued)
+                    SELECT 'backup', '{"kind":"reconcile"}', 'cancelled', 0 FROM history;"#,
+            )?;
+            let newest = engine.enqueue("backup", &Action::Reconcile)?;
+            let rows = engine.request(Request::Jobs)?;
+            let rows = rows.as_array().context("Expected an Activity job list")?;
+            assert_eq!(
+                rows.len(),
+                255,
+                "Expected 250 recent jobs and five pending jobs"
+            );
+            let ids = rows.iter().map(|row| row["id"].as_i64().unwrap());
+            assert!(ids.eq((7..=newest).rev().chain((1..=5).rev())));
             Ok(())
         })();
         drop(engine);

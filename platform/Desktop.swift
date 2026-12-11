@@ -1471,7 +1471,7 @@ private struct ActivityEntry: Identifiable {
     }
 }
 
-/// Browse the most recent operations with sortable columns and text and status filters.
+/// Browse pending and recent operations with sortable columns and text and status filters.
 private struct ActivityWorkspace: View {
     let entries: [ActivityEntry]
     let manage: () -> Void
@@ -1559,7 +1559,7 @@ private struct ActivityWorkspace: View {
             }
             Divider()
             HStack {
-                Text("\(rows.count) of \(entries.count) recent operations")
+                Text("\(rows.count) of \(entries.count) operations")
                 Spacer()
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 8)
         }
