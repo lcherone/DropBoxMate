@@ -853,7 +853,7 @@ struct DesktopView: View {
             Text(item["name"] as? String ?? "").font(.headline)
             Text("Destination: \(item["destination"] as? String ?? "")").font(.caption).foregroundStyle(.secondary)
             if let bytes = status["logical_bytes"] as? Int64, let count = status["files"] as? Int {
-                Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) logical · \(count) files")
+                Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) logical · \(count.formatted()) \(count == 1 ? "file" : "files")")
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
@@ -1003,7 +1003,8 @@ struct DesktopView: View {
                             archiveBlockers: result?["archive_blockers"] as? Int ?? 0, enabled: enabled)
                     }
                 }
-                Button(check == nil ? "Check Source" : "Check Again") { checkSource(id, runIfClear: false) }.disabled(checking)
+                Button(check == nil ? "Check Source" : "Check Again") { checkSource(id, runIfClear: false) }
+                    .disabled(checking || model.connection != .connected)
             }.font(.callout.weight(.semibold))
             if let error = check?["error"] as? String, !checking {
                 Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
