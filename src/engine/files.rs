@@ -41,6 +41,27 @@ pub fn system_alias(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
+/// Resolve the existing prefix for comparisons without following a symlink at its end.
+/// Validate the original path before using it for file operations.
+pub fn path_with_disk_spelling(path: &Path) -> Option<(PathBuf, bool)> {
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.is_symlink() => return None,
+            Ok(_) => {
+                let suffix = path.strip_prefix(ancestor).ok()?;
+                let canonical = ancestor.canonicalize().ok()?;
+                if suffix.as_os_str().is_empty() {
+                    return Some((canonical, true));
+                }
+                return Some((canonical.join(suffix), false));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Resolve a path lexically and reject aliases along every existing component.
 pub fn checked(path: &Path) -> Result<PathBuf> {
     ensure!(

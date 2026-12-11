@@ -98,10 +98,30 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Compare paths by exact components.
+fn paths_overlap_exact(first: &Path, second: &Path) -> bool {
+    first.starts_with(second) || second.starts_with(first)
+}
+
 fn overlaps(first: &Path, second: &Path) -> bool {
     let first = PathBuf::from(first.to_string_lossy().to_lowercase());
     let second = PathBuf::from(second.to_string_lossy().to_lowercase());
-    first.starts_with(&second) || second.starts_with(&first)
+    paths_overlap_exact(&first, &second)
+}
+
+/// Compare storage paths with their volume's spelling where it is known.
+fn storage_paths_overlap(first: &Path, second: &Path) -> bool {
+    if paths_overlap_exact(first, second) {
+        return true;
+    }
+    match (
+        files::path_with_disk_spelling(first),
+        files::path_with_disk_spelling(second),
+    ) {
+        (Some((first, true)), Some((second, true))) => paths_overlap_exact(&first, &second),
+        (Some((first, _)), Some((second, _))) => overlaps(&first, &second),
+        _ => overlaps(first, second),
+    }
 }
 
 impl Engine {
@@ -378,11 +398,22 @@ impl Engine {
             .or(managed.item.source.as_ref())
             .map(|source| files::system_alias(&expand_path(source, &env.dropbox)));
         if let Some(source) = &source {
+            // The configured Dropbox and local state roots are stored with resolved spelling.
+            let (actual, complete) = files::path_with_disk_spelling(source)
+                .unwrap_or_else(|| (source.clone(), false));
+            let overlaps_root = |root: &Path| {
+                paths_overlap_exact(source, root)
+                    || if complete {
+                        paths_overlap_exact(&actual, root)
+                    } else {
+                        overlaps(&actual, root)
+                    }
+            };
             ensure!(
                 source.is_absolute()
                     && source.parent().is_some()
-                    && !overlaps(source, &env.dropbox)
-                    && !overlaps(source, &self.state),
+                    && !overlaps_root(&env.dropbox)
+                    && !overlaps_root(&self.state),
                 "Local source overlaps Dropbox or operational state"
             );
         }
@@ -411,7 +442,7 @@ impl Engine {
         }
         if candidate.item.mode == Mode::Reference {
             ensure!(
-                !overlaps(&dest, &self.root()?.join(".dropboxmate")),
+                !storage_paths_overlap(&dest, &self.root()?.join(".dropboxmate")),
                 "Configuration is reserved"
             );
         }
@@ -430,11 +461,11 @@ impl Engine {
         {
             let (other_source, other_dest) = self.paths(&other)?;
             ensure!(
-                !overlaps(&dest, &other_dest)
+                !storage_paths_overlap(&dest, &other_dest)
                     && !source
                         .as_ref()
                         .zip(other_source.as_ref())
-                        .is_some_and(|(left, right)| overlaps(left, right)),
+                        .is_some_and(|(left, right)| storage_paths_overlap(left, right)),
                 "Overlaps managed item {}",
                 other.item.name
             );
@@ -846,15 +877,15 @@ impl Engine {
             };
             let (source, destination) = self.paths(&row)?;
             if (item.mode == Mode::Reference
-                && overlaps(&destination, &self.root()?.join(".dropboxmate")))
+                && storage_paths_overlap(&destination, &self.root()?.join(".dropboxmate")))
                 || paths
                     .iter()
                     .any(|(other_source, other_dest): &(Option<PathBuf>, PathBuf)| {
-                        overlaps(&destination, other_dest)
+                        storage_paths_overlap(&destination, other_dest)
                             || source
                                 .as_ref()
                                 .zip(other_source.as_ref())
-                                .is_some_and(|(a, b)| overlaps(a, b))
+                                .is_some_and(|(a, b)| storage_paths_overlap(a, b))
                     })
             {
                 return Ok(());
@@ -1534,7 +1565,8 @@ impl Engine {
     fn restore(&self, destination: &Path, target: &Path) -> Result<()> {
         let target = files::checked(target)?;
         ensure!(
-            !overlaps(&target, &self.environment()?.dropbox) && !overlaps(&target, &self.state),
+            !storage_paths_overlap(&target, &self.environment()?.dropbox)
+                && !storage_paths_overlap(&target, &self.state),
             "Restore target overlaps Dropbox or operational state"
         );
         ensure!(!target.exists(), "Restore target already exists");
@@ -2687,7 +2719,7 @@ impl Engine {
                 ensure!(
                     dropbox.is_dir()
                         && dropbox.parent().is_some()
-                        && !overlaps(&dropbox, &self.state),
+                        && !storage_paths_overlap(&dropbox, &self.state),
                     "Choose an existing Dropbox directory outside local operational state"
                 );
                 files::checked(&dropbox.join(&namespace))?;
@@ -2804,8 +2836,8 @@ impl Engine {
                 let file = files::checked(&file)?;
                 ensure!(
                     !file.exists()
-                        && !overlaps(&file, &self.state)
-                        && !overlaps(&file, &self.root()?),
+                        && !storage_paths_overlap(&file, &self.state)
+                        && !storage_paths_overlap(&file, &self.root()?),
                     "Choose a new configuration file outside the operational and managed directories"
                 );
                 let snapshot = self.snapshot(self.read_manifest()?.as_ref())?;
@@ -2824,6 +2856,31 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Respect aliases of existing directories and retain safe fallbacks for other paths.
+    #[test]
+    fn storage_overlap_uses_disk_spelling() -> Result<()> {
+        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let original = fixture.join("Café");
+        fs::create_dir_all(original.join("Nested"))?;
+        let result = (|| {
+            let alternate = fixture.join("Cafe\u{301}");
+            if alternate.is_dir() {
+                assert!(storage_paths_overlap(&original, &alternate.join("Nested")));
+                assert!(storage_paths_overlap(&original, &alternate.join("Future")));
+            }
+            assert!(storage_paths_overlap(
+                &fixture.join("Missing"),
+                &fixture.join("missing/future")
+            ));
+            let link = fixture.join("ProjectLink");
+            symlink(&original, &link)?;
+            assert!(!storage_paths_overlap(&link, &original));
+            Ok(())
+        })();
+        fs::remove_dir_all(fixture)?;
+        result
+    }
 
     /// Keep watching healthy sync roots when another item's destination is invalid.
     #[test]
