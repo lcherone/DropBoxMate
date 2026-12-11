@@ -40,7 +40,7 @@ SwiftUI provides the desktop interface, with a separate native menu bar companio
 
 ## Test and diagnose
 
-Run the unit tests and the same packaged-service fixture used by GitHub Actions. The fixture uses a temporary directory in place of Dropbox and separate local databases.
+Run the unit tests and the same packaged-service fixture used by GitHub Actions. The fixture requires Python 3.9 or later and uses a temporary directory in place of Dropbox and separate local databases.
 
 ```sh
 cargo test --locked
@@ -82,7 +82,7 @@ scripts/login-agent.sh status
 scripts/login-agent.sh disable
 ```
 
-The bundled command-line client accepts `status`, `list`, `jobs` or one JavaScript Object Notation (JSON) request. Set `DROPBOXMATE_STATE_DIR` on both the client and service to isolate a development instance.
+The bundled command-line client accepts `status`, `list`, `jobs` or a JavaScript Object Notation (JSON) request as its first argument. You can also pipe a JSON request to standard input. Set `DROPBOXMATE_STATE_DIR` on both the client and service to isolate a development instance.
 
 When documenting an issue or preparing a change, include the operation, expected result and macOS version. Use temporary sources and remove private paths or filenames from examples. For an issue with a file transfer, check **Activity** before retrying.
 

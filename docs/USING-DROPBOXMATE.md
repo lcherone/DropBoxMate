@@ -10,12 +10,14 @@ Open **Settings** from the sidebar or press **Command–Comma**. Under **Storage
 
 Open **Managed Storage** and use **Choose File or Folder…** or **Enter Path…**. Both options move under **Add Item** after you add your first item. You can also drop a file or folder onto the page.
 
-Select a policy, then choose **Review Policy** to check the destination and what DropBoxMate will do. **Confirm and Queue** registers the item. For **Backup**, **Two-way Sync** and **Cloud Archive**, DropBoxMate checks the source before offering to queue the first run. Open **Activity** to check progress or inspect file transfers.
+Choose a source outside Dropbox to see the **Backup**, **Two-way Sync**, **Linked Storage** and **Cloud Archive** cards. Choose a file or folder already inside Dropbox to set up a **Dropbox Reference**.
+
+Use **Review Policy** to check the destination and what DropBoxMate will do. **Confirm and Queue** registers the item. For **Backup**, **Two-way Sync** and **Cloud Archive**, a source check runs first. When it passes, select **Queue Operation** in **Review Storage Operation** to start the first run. For **Linked Storage** and **Dropbox Reference**, registration queues the first operation directly. Open **Activity** to check progress or inspect file transfers.
 
 - **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. Continuous backups check expired retention even when the source has no new changes. Other schedules check retention when a backup runs.
 - **Two-way Sync** reconciles changes from either location. When both versions change independently, review the conflict and choose a version, preserve both, or resolve it manually.
 - **Linked Storage** verifies a managed copy, then links the original path to it. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
-- **Cloud Archive** verifies the mounted copy and keeps the original until you confirm the upload in Dropbox. After upload, use Dropbox in Finder to make an archive online-only if desired.
+- **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Use the Dropbox controls in Finder to make the archive online-only if desired.
 - **Dropbox Reference** registers an existing Dropbox location. Use **Restore To** to write a verified local copy at a new path.
 
 Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
@@ -47,9 +49,14 @@ DropBoxMate verifies the restored files against Dropbox before placing them at t
 
 ## Recover on another Mac
 
-Select the Dropbox directory containing your manifest. Review the definitions in the recovery wizard, import suspended, review local mappings and choose which items to restore or activate. **Settings → Machine Recovery** also accepts standalone configuration files and can export a copy.
+1. Under **Settings → Storage**, connect the local folder for the same Dropbox account. If you used a custom managed directory on the previous Mac, choose **Change Managed Directory…** and enter that same Dropbox-relative path before importing.
+2. Open **Review Dropbox Configuration…** under **Settings → Machine Recovery** if needed. Check the listed definitions and choose **Import Suspended**.
+3. In **Map Items on This Mac**, select an item and enter its full local path. **Save Mapping** records the path while keeping the item suspended.
+4. If you need a local copy, enter an unused destination and choose **Review Restore…**, then **Queue Verified Restore**. Choose **Done** and wait for **Completed** in **Activity**. Check the local path and files before choosing **More → Activate** on an item in **Managed Storage**.
 
-Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed on this Mac through recovery stay suspended until you review them.
+Use **Export Configuration File…** to save a standalone copy of the policy definitions. To reuse those definitions, connect Dropbox in a fresh DropBoxMate environment and choose **Import File…** before registering items or publishing a portable configuration. To restore files, use the Dropbox folder that holds the corresponding copies.
+
+Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed by recovery remain suspended until you activate them.
 
 ## Check a source and create a compressed backup
 
