@@ -1620,6 +1620,11 @@ private struct ActivityWorkspace: View {
 
 /// Inspect one operation, including its current progress, recorded transfers and diagnostics.
 private struct ActivityDetail: View {
+    /// Keep an operation button disabled until the service response reaches Activity.
+    private enum JobUpdate {
+        case sending, awaitingSnapshot
+    }
+
     let entry: ActivityEntry
     @ObservedObject var model: StorageModel
     let copy: (ActivityEntry) -> Bool
@@ -1630,6 +1635,8 @@ private struct ActivityDetail: View {
     @State private var fileError: String?
     @State private var fileSearch = ""
     @State private var copied = false
+    @State private var jobUpdate: JobUpdate?
+    @State private var jobUpdateError: String?
 
     private var current: ActivityEntry {
         ActivityEntry(id: entry.id, name: entry.name, record: model.jobs.first { $0["id"] as? Int == entry.id } ?? entry.record)
@@ -1713,14 +1720,27 @@ private struct ActivityDetail: View {
                     fileActivity
                 }.padding(24)
             }
+            if let jobUpdateError {
+                Label(jobUpdateError, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24).padding(.bottom, 12)
+            }
             FormFooter {
                 Button(copied ? "Debug Report Copied" : "Copy Debug Report") { copied = copy(job) }
                 Spacer()
-                if job.canCancel {
-                    Button("Cancel Job") { model.send([["command":"cancel", "job":job.id]]) }
-                } else if job.canRetry {
-                    Button("Retry Job") { model.send([["command":"retry", "job":job.id]]) }
+                if jobUpdate != nil {
+                    ProgressView().controlSize(.small).accessibilityLabel("Updating job")
                 }
+                Group {
+                    if job.canCancel {
+                        Button("Cancel Job") { updateJob("cancel") }
+                    } else if job.canRetry {
+                        Button("Retry Job") { updateJob("retry") }
+                    }
+                }
+                .disabled(jobUpdate != nil || model.connection != .connected)
                 Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
             }
         }
@@ -1728,6 +1748,15 @@ private struct ActivityDetail: View {
         .background(Brand.canvas(scheme))
         .onAppear(perform: loadFiles)
         .onChange(of: job.state) { _ in loadFiles() }
+        .onReceive(model.$jobs.dropFirst()) { _ in
+            if jobUpdate == .awaitingSnapshot { jobUpdate = nil }
+        }
+        .onChange(of: model.connection) { connection in
+            if connection != .connected && jobUpdate == .awaitingSnapshot {
+                jobUpdate = nil
+                jobUpdateError = connection.message
+            }
+        }
     }
 
     /// Render a labelled value that remains selectable for troubleshooting.
@@ -1783,6 +1812,19 @@ private struct ActivityDetail: View {
                     ProgressView().controlSize(.small).accessibilityLabel("Loading recorded transfers")
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+        }
+    }
+
+    /// Submit one job action and show a rejection where the action was requested.
+    private func updateJob(_ command: String) {
+        guard jobUpdate == nil else { return }
+        jobUpdate = .sending
+        jobUpdateError = nil
+        model.send([["command": command, "job": entry.id]], onFailure: { error in
+            jobUpdate = nil
+            jobUpdateError = error
+        }) { _ in
+            jobUpdate = .awaitingSnapshot
         }
     }
 
