@@ -3,11 +3,28 @@ import UserNotifications
 
 /// Presents service health and common actions in the native menu bar.
 final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    /// Holds the inputs for one menu and notification refresh.
+    private struct Snapshot {
+        let status: [String: Any]
+        let jobs: [[String: Any]]
+        let items: [[String: Any]]
+    }
+
+    /// Separates a compatible snapshot from service availability and version errors.
+    private enum SnapshotResult {
+        case available(Snapshot)
+        case unavailable
+        case incompatible
+    }
+
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let worker = DispatchQueue(label: "local.dropboxmate.menu")
     private var timer: Timer?
     private var previous: Set<String>?
     private var previousAlerts = Set<String>()
+    private var notificationsEnabled = true
+    private var unavailableReported = false
+    private var supportsDashboard = false
     private var polling = false
     private var mainBundle: URL {
         Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -26,7 +43,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             UNNotificationCategory(identifier: "operation", actions: [open], intentIdentifiers: []),
             UNNotificationCategory(identifier: "failure", actions: [retry, open], intentIdentifiers: [])
         ])
-        render(status: [:], jobs: [])
+        render(nil)
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refresh() }
         refresh()
     }
@@ -56,49 +73,105 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
         polling = true
         worker.async { [weak self] in
             guard let self else { return }
-            let status = self.call(["command": "status"]) as? [String: Any] ?? [:]
-            let jobs = self.call(["command": "jobs"]) as? [[String: Any]] ?? []
-            let items = self.call(["command": "list"]) as? [[String: Any]] ?? []
+            let result = self.readSnapshot()
             DispatchQueue.main.async {
                 self.polling = false
-                self.render(status: status, jobs: jobs)
-                self.notify(jobs, items: items, status: status)
+                switch result {
+                case .available(let snapshot):
+                    self.render(snapshot)
+                    self.unavailableReported = false
+                    self.notify(snapshot)
+                case .incompatible:
+                    self.render(nil, connectionTitle: "Service update needed")
+                case .unavailable:
+                    self.render(nil)
+                    if self.previous != nil && self.notificationsEnabled && !self.unavailableReported {
+                        self.unavailableReported = true
+                        self.post("service", title: "DropBoxMate needs attention", body: "The background service is unavailable.")
+                    }
+                }
             }
         }
     }
 
+    /// Read one dashboard on current services and require every response on older services.
+    private func readSnapshot() -> SnapshotResult {
+        if !supportsDashboard {
+            guard let status = call(["command": "status"]) as? [String: Any] else { return .unavailable }
+            guard status["protocol_version"] as? Int == 1 else { return .incompatible }
+            supportsDashboard = status["dashboard_snapshot"] as? Bool == true
+            if !supportsDashboard {
+                guard let jobs = call(["command": "jobs"]) as? [[String: Any]],
+                      let items = call(["command": "list"]) as? [[String: Any]] else { return .unavailable }
+                return .available(Snapshot(status: status, jobs: jobs, items: items))
+            }
+        }
+        guard let response = call(["command": "dashboard"]) as? [String: Any],
+              let status = response["status"] as? [String: Any],
+              let jobs = response["jobs"] as? [[String: Any]],
+              let items = response["items"] as? [[String: Any]] else {
+            // Probe capabilities again next poll in case the service was replaced.
+            supportsDashboard = false
+            return .unavailable
+        }
+        guard status["protocol_version"] as? Int == 1 else {
+            supportsDashboard = false
+            return .incompatible
+        }
+        return .available(Snapshot(status: status, jobs: jobs, items: items))
+    }
+
     /// Display status and common operations.
-    private func render(status: [String: Any], jobs: [[String: Any]]) {
-        let active = jobs.filter { ["queued", "running"].contains($0["state"] as? String ?? "") }
-        let latest = jobs.first?["state"] as? String
-        let paused = status["paused"] as? Bool == true || status["battery_paused"] as? Bool == true
-        let warning = latest == "failed" || latest == "recovery_required"
-        let state = status.isEmpty ? "Service unavailable" : paused ? "Paused" : warning
-            ? "Attention required" : active.isEmpty ? "Idle" : "Working"
-        let symbol = status.isEmpty || warning ? "exclamationmark.icloud" : paused ? "pause.circle"
-            : active.isEmpty ? "externaldrive" : "arrow.triangle.2.circlepath"
+    private func render(_ snapshot: Snapshot?, connectionTitle: String = "Service unavailable") {
+        let status = snapshot?.status ?? [:]
+        let jobs = snapshot?.jobs ?? []
+        let environment = status["environment"] as? [String: Any]
+        let active = jobs.filter { ["running", "paused", "cancelling"].contains($0["state"] as? String ?? "") }
+        let pendingCount = active.count + jobs.filter { $0["state"] as? String == "queued" }.count
+        let recovery = jobs.contains { $0["state"] as? String == "recovery_required" }
+        let manuallyPaused = status["paused"] as? Bool == true
+        let batteryPaused = status["battery_paused"] as? Bool == true
+        let jobPaused = !active.isEmpty && active.allSatisfy { $0["state"] as? String == "paused" }
+        let state: String
+        let symbol: String
+        switch true {
+        case snapshot == nil: (state, symbol) = (connectionTitle, "exclamationmark.icloud")
+        case environment == nil: (state, symbol) = ("Dropbox setup required", "externaldrive")
+        case status["dropbox_available"] as? Bool == false:
+            (state, symbol) = ("Dropbox folder unavailable", "exclamationmark.icloud")
+        case recovery: (state, symbol) = ("Recovery required", "exclamationmark.icloud")
+        case jobs.first?["state"] as? String == "failed":
+            (state, symbol) = ("Attention required", "exclamationmark.icloud")
+        case manuallyPaused: (state, symbol) = ("Queue paused", "pause.circle")
+        case batteryPaused || jobPaused: (state, symbol) = ("Processing paused", "pause.circle")
+        case pendingCount > 0: (state, symbol) = ("Working", "arrow.triangle.2.circlepath")
+        default: (state, symbol) = ("Idle", "externaldrive")
+        }
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "DropBoxMate: \(state)")
         statusItem.button?.toolTip = "DropBoxMate: \(state)"
         let menu = NSMenu()
         menu.addItem(withTitle: state, action: nil, keyEquivalent: "")
-        if !active.isEmpty { menu.addItem(withTitle: "\(active.count) active or queued", action: nil, keyEquivalent: "") }
+        if pendingCount > 0 { menu.addItem(withTitle: "\(pendingCount) active or queued", action: nil, keyEquivalent: "") }
         if let job = active.first, let files = job["processed_files"] as? Int, let total = job["total_files"] as? Int {
-            menu.addItem(withTitle: "\(files) of \(total) entries transferred", action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "\(files) of \(total) entries checked", action: nil, keyEquivalent: "")
         }
-        if let timestamp = jobs.first(where: { $0["state"] as? String == "completed" })?["finished"] as? Double {
+        let lastCompletion = jobs.filter { $0["state"] as? String == "completed" }
+            .compactMap { $0["finished"] as? Double }.max()
+        if let timestamp = lastCompletion {
             let date = Date(timeIntervalSince1970: timestamp).formatted(date: .abbreviated, time: .shortened)
             menu.addItem(withTitle: "Last completed: \(date)", action: nil, keyEquivalent: "")
         }
         menu.addItem(.separator())
         append("Open DropBoxMate", #selector(openApp), to: menu)
         append("Review Activity", #selector(openActivity), to: menu)
-        if !status.isEmpty {
-            let manuallyPaused = status["paused"] as? Bool ?? false
+        if snapshot != nil {
             let pause = append(manuallyPaused ? "Resume Queue" : "Pause Queue", #selector(toggleQueue(_:)), to: menu)
             pause.representedObject = !manuallyPaused
-            append("Reconcile Active Items", #selector(reconcile), to: menu)
-            if let environment = status["environment"] as? [String: Any],
-               let dropbox = environment["dropbox"] as? String, let namespace = environment["namespace"] as? String {
+            if status["dropbox_available"] as? Bool != false,
+               let dropbox = environment?["dropbox"] as? String, let namespace = environment?["namespace"] as? String {
+                if snapshot?.items.contains(where: isReadyToReconcile) == true {
+                    append("Reconcile Active Items", #selector(reconcile), to: menu)
+                }
                 let item = append("Open Managed Folder", #selector(openFolder(_:)), to: menu)
                 item.representedObject = URL(fileURLWithPath: dropbox).appendingPathComponent(namespace)
             }
@@ -118,18 +191,19 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
     }
 
     /// Notify on state transitions and significant completed operations.
-    private func notify(_ jobs: [[String: Any]], items: [[String: Any]], status: [String: Any]) {
+    private func notify(_ snapshot: Snapshot) {
+        let status = snapshot.status
+        let items = snapshot.items
         let preferences = status["preferences"] as? [String: Any] ?? [:]
-        let enabled = preferences["notifications"] as? Bool ?? true
-        let terminal = jobs.filter { ["failed", "completed", "recovery_required"].contains($0["state"] as? String ?? "") }
+        notificationsEnabled = preferences["notifications"] as? Bool ?? true
+        let terminal = snapshot.jobs.filter { ["failed", "completed", "recovery_required"].contains($0["state"] as? String ?? "") }
         let token: ([String: Any]) -> String = { job in
             "\(job["id"] as? Int ?? 0)-\(job["attempts"] as? Int ?? 0)-\(job["state"] as? String ?? "")"
         }
         let captured = Set(terminal.map(token))
         let previous = self.previous
-        if !status.isEmpty { self.previous = captured }
+        self.previous = captured
         var alerts: [String: String] = [:]
-        if status.isEmpty && previous != nil { alerts["service"] = "The background service is unavailable." }
         if status["configuration_changed"] as? Bool == true, status["portable_revision"] is String {
             alerts["configuration"] = "A Dropbox configuration revision needs review."
         }
@@ -148,7 +222,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             if availability["backup_overdue"] as? Bool == true { alerts["overdue-\(id)"] = "\(name) is overdue for a backup." }
         }
         defer { previousAlerts = Set(alerts.keys) }
-        guard enabled, let previous else { return }
+        guard notificationsEnabled, let previous else { return }
         for (key, message) in alerts where !previousAlerts.contains(key) {
             post(key, title: "DropBoxMate needs attention", body: message)
         }
@@ -213,12 +287,17 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
     @objc private func reconcile() {
         worker.async { [weak self] in
             guard let self, let rows = self.call(["command": "list"]) as? [[String: Any]] else { return }
-            for row in rows where row["enabled"] as? Bool == true && row["awaiting_review"] as? Bool != true {
+            for row in rows where self.isReadyToReconcile(row) {
                 if let item = row["item"] as? [String: Any], let id = item["id"] as? String {
                     _ = self.call(["command": "queue", "id": id, "action": ["kind": "reconcile"]])
                 }
             }
         }
+    }
+
+    /// Keep the quick action aligned with the registrations it can reconcile.
+    private func isReadyToReconcile(_ row: [String: Any]) -> Bool {
+        row["enabled"] as? Bool == true && row["awaiting_review"] as? Bool != true
     }
 
     @objc private func enableNotifications() {
