@@ -2125,7 +2125,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Return the tree roots required by continuous policies.
+    /// Return the tree roots required by continuous policies with valid paths.
     pub fn watch_roots(&self) -> Result<BTreeSet<PathBuf>> {
         let mut roots = BTreeSet::new();
         for managed in self
@@ -2133,7 +2133,9 @@ impl Engine {
             .into_iter()
             .filter(|item| item.enabled && matches!(item.item.schedule, Schedule::Continuous))
         {
-            let (source, destination) = self.paths(&managed)?;
+            let Ok((source, destination)) = self.paths(&managed) else {
+                continue;
+            };
             roots.extend(source);
             if managed.item.mode == Mode::Sync {
                 roots.insert(destination);
@@ -2712,6 +2714,48 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep watching healthy sync roots when another item's destination is invalid.
+    #[test]
+    fn watch_roots_skips_invalid_items() -> Result<()> {
+        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let dropbox = fixture.join("dropbox");
+        let managed = dropbox.join("namespace/Managed");
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            fs::create_dir_all(&managed)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            for id in ["broken", "healthy"] {
+                let source = fixture.join(id);
+                fs::create_dir(&source)?;
+                engine.save(&Managed {
+                    item: serde_json::from_value(json!({
+                        "id":id, "name":id, "source":source, "destination":id,
+                        "mode":"sync", "schedule":{"kind":"continuous"}
+                    }))?,
+                    enabled: true,
+                    source_override: None,
+                    last_run: 0,
+                })?;
+            }
+            std::os::unix::fs::symlink(managed.join("replacement"), managed.join("broken"))?;
+            assert_eq!(
+                engine.watch_roots()?,
+                BTreeSet::from([fixture.join("healthy"), managed.join("healthy")])
+            );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
 
     /// A quiet continuous backup queues one reconcile when a retained deletion becomes due.
     #[test]
