@@ -980,8 +980,9 @@ struct DesktopView: View {
 
     private func itemState(_ id: String, _ row: Record) -> String {
         if pendingPolicy(id) != nil { return "Policy change pending" }
-        if row["enabled"] as? Bool == false { return "Suspended" }
         let status = row["status"] as? Record ?? [:]
+        if status["archive_released"] as? Bool == true { return "Original released" }
+        if row["enabled"] as? Bool == false { return "Suspended" }
         if (status["conflicts"] as? Int ?? 0) > 0 { return "Conflict" }
         if status["cloud_confirmed"] is NSNumber { return "Cloud confirmed by you" }
         if status["local_verified"] is NSNumber { return "Awaiting Dropbox confirmation" }
@@ -1004,7 +1005,8 @@ struct DesktopView: View {
         let mode = item["mode"] as? String ?? ""
         let enabled = row["enabled"] as? Bool ?? false
         let status = row["status"] as? Record ?? [:]
-        let canCheck = ["backup", "sync", "archive"].contains(mode)
+        let originalReleased = status["archive_released"] as? Bool == true
+        let canCheck = !originalReleased && ["backup", "sync", "archive"].contains(mode)
         let check = sourceCheck(id)
         let checking = ["queued", "running", "paused", "cancelling"].contains(check?["state"] as? String ?? "")
         return VStack(alignment: .leading, spacing: 10) {
@@ -1015,7 +1017,9 @@ struct DesktopView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button("Run Now") { reviewRun(id, checksSource: canCheck) }.disabled(!enabled || (canCheck && checking))
+                if !originalReleased {
+                    Button("Run Now") { reviewRun(id, checksSource: canCheck) }.disabled(!enabled || (canCheck && checking))
+                }
                 Button("Verify") { plan(id, ["kind":"verify"]) }
                 Button("Restore To…") { enter("Restore to a new location", label: "Restore destination", kind: .absolute) { plan(id, ["kind":"restore", "target":$0]) } }
                 Menu("More") {
@@ -1033,7 +1037,9 @@ struct DesktopView: View {
                         Button("Restore Ordinary Files…") { plan(id, ["kind":"unlink"]) }
                         Button("Release Retained Original…") { plan(id, ["kind":"release_linked_original"]) }
                     }
-                    if mode == "archive" { Button("Confirm Upload and Release…") { plan(id, ["kind":"commit_archive", "cloud_confirmed":true]) } }
+                    if mode == "archive" && !originalReleased {
+                        Button("Confirm Upload and Release…") { plan(id, ["kind":"commit_archive", "cloud_confirmed":true]) }
+                    }
                     if mode == "reference" {
                         Button("Change Dropbox Location…") {
                             enter("Change Dropbox location", label: "Dropbox-relative path", kind: .relative) { path in
@@ -1077,7 +1083,12 @@ struct DesktopView: View {
                     Button("View in Activity") { section = .activity }
                 }.font(.callout)
             }
-            if canCheck {
+            if originalReleased {
+                Label("Original released", systemImage: "checkmark.circle")
+                    .font(.callout.weight(.semibold)).foregroundStyle(Brand.accent)
+                Text("Use Restore To… to make a new local copy of the archive.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if canCheck {
                 sourceNotice(id, name: item["name"] as? String ?? "", check: check, checking: checking, enabled: enabled)
             }
             ForEach(model.conflicts.indices, id: \.self) { index in
@@ -1434,6 +1445,10 @@ struct DesktopView: View {
                 }
                 model.selected = id
                 if selection.run {
+                    if (row["status"] as? Record)?["archive_released"] as? Bool == true {
+                        model.error = "The original has been released. Use Restore To… in Managed Storage to make a local copy."
+                        return
+                    }
                     guard row["enabled"] as? Bool == true else {
                         model.error = "Activate this item in Managed Storage before running it."
                         return
