@@ -1271,6 +1271,7 @@ impl Engine {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
         let remote = self.scan_optional(destination, &exclude)?;
+        files::check_destination_spelling(destination, &local, &remote, self.periodic_checkpoint())?;
         for (key, hash) in &remote {
             if hash != "directory" && local.get(key).is_some_and(|local| local != hash) {
                 self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
@@ -1452,6 +1453,8 @@ impl Engine {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
         let remote = self.scan_optional(destination, &exclude)?;
+        files::check_destination_spelling(destination, &local, &remote, self.periodic_checkpoint())?;
+        files::check_destination_spelling(source, &remote, &local, self.periodic_checkpoint())?;
         let id = &managed.item.id;
         let baseline = self.inventory(id)?;
         ensure!(

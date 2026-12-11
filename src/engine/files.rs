@@ -86,6 +86,43 @@ pub fn checked(path: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
+/// Reject incoming names that resolve to differently spelled entries in the destination inventory.
+pub(super) fn check_destination_spelling(
+    destination: &Path,
+    incoming: &BTreeMap<PathBuf, String>,
+    existing: &BTreeMap<PathBuf, String>,
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let Some((root, true)) = path_with_disk_spelling(destination) else {
+        return Ok(());
+    };
+    for key in incoming.keys().filter(|key| !existing.contains_key(*key)) {
+        checkpoint()?;
+        let candidate = root.join(key);
+        if fs::symlink_metadata(&candidate).is_err() {
+            continue;
+        }
+        let Some((actual, true)) = path_with_disk_spelling(&candidate) else {
+            continue;
+        };
+        if let Ok(spelling) = actual.strip_prefix(&root)
+            && spelling != key
+            && existing.contains_key(spelling)
+        {
+            bail!(
+                "“{}” and “{}” refer to the same entry in {}. Give the renamed entry a distinct name before retrying.",
+                key.display(),
+                spelling.display(),
+                destination.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Identify a stable filesystem entry without opening its contents.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Fingerprint {
@@ -781,6 +818,29 @@ mod tests {
             assert_eq!(scan(&root, &excludes)?, expected);
             assert!(scan(&root, &GlobSet::empty()).is_err());
             Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    /// Compare incoming spellings using the destination volume's existing entries.
+    #[test]
+    fn inventory_spelling_detects_existing_aliases() -> Result<()> {
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("Documents"))?;
+        let result = (|| {
+            fs::write(root.join("Documents/Résumé.txt"), b"previous")?;
+            let existing = scan(&root, &GlobSet::empty())?;
+            let incoming = BTreeMap::from([(PathBuf::from("Documents/RÉSUMÉ.txt"), "new".into())]);
+            let validation = check_destination_spelling(&root, &incoming, &existing, || Ok(()));
+            if root.join("Documents/RÉSUMÉ.txt").is_file() {
+                assert!(validation.unwrap_err().to_string().contains("distinct name"));
+                assert_eq!(fs::read(root.join("Documents/Résumé.txt"))?, b"previous");
+            } else {
+                validation?;
+            }
+            let incoming = BTreeMap::from([(PathBuf::from("Documents/Another.txt"), "new".into())]);
+            check_destination_spelling(&root, &incoming, &existing, || Ok(()))
         })();
         fs::remove_dir_all(root)?;
         result
