@@ -101,6 +101,8 @@ pub struct Item {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     Reconcile,
+    Preflight,
+    CompressedBackup,
     Incremental {
         paths: Vec<PathBuf>,
     },

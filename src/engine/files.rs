@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use globset::GlobSet;
+use serde::Serialize;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
@@ -11,6 +12,8 @@ use std::{
     os::fd::AsRawFd,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
 };
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -218,6 +221,147 @@ pub fn scan(root: &Path, excludes: &GlobSet) -> Result<BTreeMap<PathBuf, String>
         entries.insert(relative, value);
     }
     Ok(entries)
+}
+
+/// An entry that needs attention before a regular backup.
+#[derive(Serialize)]
+pub struct SourceIssue {
+    pub path: String,
+    pub reason: String,
+    pub archivable: bool,
+    pub excludable: bool,
+}
+
+/// Inspect source metadata without following links or opening file contents.
+pub fn review_source(
+    root: &Path,
+    excludes: &GlobSet,
+    mut visit: impl FnMut(&Path, &fs::Metadata, Option<&str>) -> Result<()>,
+) -> Result<()> {
+    checked(root)?;
+    let mut entries = WalkDir::new(root)
+        .follow_root_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(entry) = entries.next() {
+        let entry = entry?;
+        let path = entry.path().strip_prefix(root)?;
+        if !path.as_os_str().is_empty() && excludes.is_match(path) {
+            entries.skip_current_dir();
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let issue = if available(&metadata, entry.path()).is_err() {
+            Some("Offline file or folder")
+        } else if metadata.is_symlink() {
+            Some("Symbolic link")
+        } else if !metadata.is_file() && !metadata.is_dir() {
+            Some("Unsupported file type")
+        } else if path.to_str().is_none() {
+            Some("File name is not valid UTF-8")
+        } else {
+            None
+        };
+        visit(path, &metadata, issue)?;
+        if issue.is_some() {
+            entries.skip_current_dir();
+        }
+    }
+    Ok(())
+}
+
+/// Create a gzip-compressed tar from the reviewed entries, preserving links as links.
+pub fn compress(
+    root: &Path,
+    excludes: &GlobSet,
+    stage: &Path,
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let parent = root.parent().context("Source has no parent directory")?;
+    let name = root.file_name().context("Source has no file name")?;
+    let list = stage.with_extension("entries");
+    let mut entries = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&list)?;
+    let mut before = BTreeMap::new();
+    review_source(root, excludes, |path, metadata, issue| {
+        checkpoint()?;
+        if let Some(reason) = issue {
+            ensure!(
+                reason == "Symbolic link",
+                "{reason}: {}. Make it available or exclude it before archiving.",
+                root.join(path).display()
+            );
+        }
+        let member = Path::new(".").join(name);
+        let member = if path.as_os_str().is_empty() {
+            member
+        } else {
+            member.join(path)
+        };
+        entries.write_all(member.as_os_str().as_bytes())?;
+        entries.write_all(b"\0")?;
+        before.insert(path.to_owned(), fingerprint(metadata));
+        Ok(())
+    })?;
+    drop(entries);
+
+    let output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(stage)?;
+    let diagnostics = stage.with_extension("errors");
+    let stderr = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&diagnostics)?;
+    let mut tar = Command::new("/usr/bin/tar")
+        .args(["-czf", "-", "--no-recursion", "--null", "-T", "-"])
+        .current_dir(parent)
+        .stdin(File::open(list)?)
+        .stdout(output)
+        .stderr(stderr)
+        .spawn()?;
+    let result = loop {
+        match tar.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                // Suspend compression while the shared job checkpoint waits for resume.
+                unsafe { libc::kill(tar.id() as libc::pid_t, libc::SIGSTOP) };
+                if let Err(error) = checkpoint() {
+                    break Err(error);
+                }
+                unsafe { libc::kill(tar.id() as libc::pid_t, libc::SIGCONT) };
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(error) => break Err(error.into()),
+        }
+    };
+    if result.is_err() {
+        let _ = tar.kill();
+        let _ = tar.wait();
+    }
+    ensure!(
+        result?.success(),
+        "Could not compress source: {}",
+        fs::read_to_string(diagnostics).unwrap_or_default().trim()
+    );
+
+    review_source(root, excludes, |path, metadata, _| {
+        checkpoint()?;
+        ensure!(
+            before.remove(path).as_ref() == Some(&fingerprint(metadata)),
+            "Source changed while compressing: {}",
+            root.join(path).display()
+        );
+        Ok(())
+    })?;
+    ensure!(
+        before.is_empty(),
+        "Source entries disappeared while compressing"
+    );
+    Ok(())
 }
 
 /// Publish a staged path atomically while refusing to overwrite an existing entry.

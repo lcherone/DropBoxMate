@@ -110,6 +110,7 @@ impl Engine {
             CREATE TABLE IF NOT EXISTS conflicts (item TEXT, path TEXT, data TEXT, PRIMARY KEY(item,path));
             CREATE TABLE IF NOT EXISTS job_files (job INTEGER, entry INTEGER, path TEXT, bytes INTEGER,
                 PRIMARY KEY(job,entry));
+            CREATE TABLE IF NOT EXISTS job_results (job INTEGER PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS transfer_estimates (job INTEGER PRIMARY KEY, bytes INTEGER);
             CREATE TABLE IF NOT EXISTS progress (job INTEGER PRIMARY KEY, total INTEGER NOT NULL,
                 files INTEGER NOT NULL, bytes INTEGER NOT NULL, current TEXT);
@@ -1628,6 +1629,88 @@ impl Engine {
         Ok(())
     }
 
+    /// Store a structured result for display alongside the durable job.
+    fn job_result(&self, result: Value) -> Result<()> {
+        let job = self.active.get().context("Operation requires a job")?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO job_results VALUES (?1,?2)",
+            params![job, serde_json::to_string(&result)?],
+        )?;
+        Ok(())
+    }
+
+    /// Review unsupported and offline entries without reading file contents.
+    fn preflight(&self, managed: &Managed, source: &Path) -> Result<()> {
+        ensure!(
+            matches!(managed.item.mode, Mode::Backup | Mode::Sync | Mode::Archive),
+            "Source checks require a backup, sync or archive item"
+        );
+        let exclude = Self::exclusions(&managed.item)?;
+        let mut issues = Vec::new();
+        let mut count = 0;
+        let mut archive_blockers = 0;
+        files::review_source(source, &exclude, |path, metadata, issue| {
+            self.checkpoint()?;
+            if let Some(reason) = issue {
+                count += 1;
+                let archivable = metadata.is_symlink() && reason == "Symbolic link";
+                if !archivable {
+                    archive_blockers += 1;
+                }
+                if issues.len() < 50 {
+                    issues.push(files::SourceIssue {
+                        path: path.to_string_lossy().into_owned(),
+                        reason: reason.into(),
+                        archivable,
+                        excludable: files::relative(path).is_ok() && path.to_str().is_some(),
+                    });
+                }
+            }
+            Ok(())
+        })?;
+        self.job_result(json!({"source":source,"issues":issues,"count":count,"archive_blockers":archive_blockers}))
+    }
+
+    /// Save a verified compressed snapshot separately from the ordinary Dropbox copy.
+    fn compressed_backup(&self, managed: &Managed, source: &Path) -> Result<()> {
+        ensure!(
+            managed.enabled
+                && matches!(managed.item.mode, Mode::Backup | Mode::Sync | Mode::Archive),
+            "Compressed backups require an active backup, sync or archive item"
+        );
+        let exclude = Self::exclusions(&managed.item)?;
+        let job = self
+            .active
+            .get()
+            .context("Compressed backup requires a job")?;
+        let destination = self
+            .compressed_folder(managed)?
+            .join(format!("{}-{job}.tar.gz", self.device));
+        let stage = self.state.join(format!("compressed-{}", Uuid::new_v4()));
+        fs::create_dir(&stage)?;
+        let archive = stage.join("backup.tar.gz");
+        let result = (|| -> Result<()> {
+            files::compress(source, &exclude, &archive, || self.checkpoint())?;
+            let digest = files::hash(&archive)?;
+            self.checkpoint()?;
+            self.copy(&archive, &destination, &digest, None)?;
+            self.job_result(json!({"archive":destination}))
+        })();
+        let _ = fs::remove_dir_all(stage);
+        result
+    }
+
+    /// Locate compressed backups within the reserved application namespace.
+    fn compressed_folder(&self, managed: &Managed) -> Result<PathBuf> {
+        files::checked(
+            &self
+                .root()?
+                .join(".dropboxmate")
+                .join("compressed-backups")
+                .join(&managed.item.id),
+        )
+    }
+
     fn plan(&self, managed: &Managed, action: &Action) -> Result<Value> {
         let (source, destination) = self.paths(managed)?;
         let effects = match action {
@@ -1644,6 +1727,12 @@ impl Engine {
                 }
                 Mode::Reference => "Check the registered Dropbox location.",
             },
+            Action::Preflight => {
+                "Check the local source for unsupported or offline entries without reading contents."
+            }
+            Action::CompressedBackup => {
+                "Create a separate .tar.gz snapshot in Dropbox. Preserve symbolic links as links, respect exclusions and keep the original."
+            }
             Action::Incremental { .. } => {
                 "Copy verified changes detected by the filesystem watcher."
             }
@@ -1689,6 +1778,11 @@ impl Engine {
             _ => None,
         };
         let estimate = estimate_from.and_then(|path| files::logical_size(path).ok());
+        let destination = if matches!(action, Action::CompressedBackup) {
+            self.compressed_folder(managed)?
+        } else {
+            destination
+        };
         let target_exists = match action {
             Action::Restore { target } | Action::ConvertReference { target, .. } => {
                 Some(fs::symlink_metadata(files::checked(target)?).is_ok())
@@ -1731,6 +1825,8 @@ impl Engine {
                 }
                 self.save(managed)?;
             }
+            Action::Preflight => self.preflight(managed, local()?)?,
+            Action::CompressedBackup => self.compressed_backup(managed, local()?)?,
             Action::Incremental { paths } => {
                 self.incremental(managed, local()?, &destination, paths)?;
                 managed.last_run = now();
@@ -2195,6 +2291,7 @@ impl Engine {
             Request::Configure { .. }
                 | Request::Add { .. }
                 | Request::UpdateItem { .. }
+                | Request::ExcludePath { .. }
                 | Request::Enable { .. }
                 | Request::Remove { .. }
                 | Request::Export
@@ -2245,7 +2342,8 @@ impl Engine {
             Request::List => self.listing(),
             Request::Jobs => {
                 let mut statement = self.db.prepare("SELECT jobs.id,item,action,state,queued,started,finished,error,attempts, total,files,progress.bytes,current
-                    ,transfer_estimates.bytes FROM jobs LEFT JOIN progress ON progress.job=jobs.id
+                    ,transfer_estimates.bytes,job_results.data FROM jobs LEFT JOIN progress ON progress.job=jobs.id
+                    LEFT JOIN job_results ON job_results.job=jobs.id
                     LEFT JOIN transfer_estimates ON transfer_estimates.job=jobs.id ORDER BY jobs.id DESC LIMIT 250")?;
                 let rows = statement.query_map([], |row| {
                     let action: String = row.get(2)?;
@@ -2256,7 +2354,8 @@ impl Engine {
                         "error":row.get::<_,Option<String>>(7)?,"attempts":row.get::<_,u64>(8)?,
                         "total_files":row.get::<_,Option<u64>>(9)?,"processed_files":row.get::<_,Option<u64>>(10)?,
                         "processed_bytes":row.get::<_,Option<u64>>(11)?,"current":row.get::<_,Option<String>>(12)?,
-                        "total_bytes":row.get::<_,Option<u64>>(13)?}))
+                        "total_bytes":row.get::<_,Option<u64>>(13)?,
+                        "result":row.get::<_,Option<String>>(14)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())}))
                 })?.collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(json!(rows))
             }
@@ -2292,6 +2391,31 @@ impl Engine {
                     return Err(error);
                 }
                 Ok(json!(after))
+            }
+            Request::ExcludePath { id, scan, path } => {
+                files::relative(Path::new(&path))?;
+                let managed = self.item(&id)?;
+                let raw: String = self.db.query_row(
+                    "SELECT data FROM job_results JOIN jobs ON jobs.id=job_results.job
+                     WHERE jobs.id=?1 AND jobs.item=?2 AND jobs.state='completed'
+                     AND json_extract(jobs.action,'$.kind')='preflight'",
+                    params![scan, id],
+                    |row| row.get(0),
+                )?;
+                let result: Value = serde_json::from_str(&raw)?;
+                ensure!(
+                    result["source"] == json!(self.paths(&managed)?.0)
+                        && result["issues"].as_array().is_some_and(|issues| issues
+                            .iter()
+                            .any(|issue| issue["path"] == path && issue["excludable"] == true)),
+                    "Run a new source check before excluding this entry"
+                );
+                let mut item = managed.item;
+                let rule = globset::escape(&path.replace('\\', "\\\\"));
+                if !item.exclusions.contains(&rule) {
+                    item.exclusions.push(rule);
+                }
+                self.request(Request::UpdateItem { item })
             }
             Request::Conflicts { id } => {
                 let mut statement = self
@@ -2377,7 +2501,7 @@ impl Engine {
             Request::Plan { id, action } => self.plan(&self.item(&id)?, &action),
             Request::Queue { id, action } => {
                 let item = self.item(&id)?;
-                if matches!(action, Action::Reconcile) {
+                if matches!(action, Action::Reconcile | Action::CompressedBackup) {
                     ensure!(item.enabled, "Item is suspended");
                 }
                 self.db.execute(

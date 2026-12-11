@@ -32,4 +32,4 @@ Portable revisions use immutable snapshots. Compatible branches merge when Dropb
 
 ## Inspect a problem
 
-Use **Activity** for a specific operation and **Settings → Diagnostics** for the service version, local state and device identifier. If an archive or restore cannot read an online-only file, make the relevant file available locally in Dropbox and retry from Activity.
+For a failed operation, **Activity → Copy Report** copies its status, error and policy details as plain text. Review the report before sharing it. Use **Activity** for a specific operation and **Settings → Diagnostics** for the service version, local state and device identifier. If an archive or restore cannot read an online-only file, make the relevant file available locally in Dropbox and retry from Activity.

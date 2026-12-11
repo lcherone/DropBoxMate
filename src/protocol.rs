@@ -27,6 +27,11 @@ pub enum Request {
     UpdateItem {
         item: Item,
     },
+    ExcludePath {
+        id: String,
+        scan: i64,
+        path: String,
+    },
     Conflicts {
         id: String,
     },

@@ -179,6 +179,7 @@ struct DesktopView: View {
     @State private var descending = false
     @State private var filter = "all"
     @State private var operationFiles: [Int: [Record]] = [:]
+    @State private var copiedReport: Int?
     @State private var draft: Draft?
     @State private var recovery: RecoveryDraft?
     @State private var offeredRecovery = false
@@ -513,59 +514,107 @@ struct DesktopView: View {
 
     private var activity: some View {
         Group {
-        if model.jobs.isEmpty {
-            PageMessage(title: "No activity yet", symbol: "clock",
-                        message: "Queued and completed operations will appear here.") {
-                Button("Managed Storage") { section = .storage }.buttonStyle(BrandPrimaryButton())
-            }
-        } else {
-        List {
-            ForEach(model.jobs.compactMap { $0["id"] as? Int }, id: \.self) { jobID in
-                let job = model.jobs.first { $0["id"] as? Int == jobID } ?? [:]
-                let id = job["id"] as? Int ?? 0
-                let state = job["state"] as? String ?? ""
-                let action = (job["action"] as? Record)?["kind"] as? String ?? ""
-                let name = model.items.first { ($0["item"] as? Record)?["id"] as? String == job["item"] as? String }
-                    .flatMap { ($0["item"] as? Record)?["name"] as? String } ?? "Unmanaged item"
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text(name).fontWeight(.semibold)
-                        Text(action.replacingOccurrences(of: "_", with: " ").capitalized).foregroundStyle(.secondary)
-                        Spacer()
-                        Text(state.replacingOccurrences(of: "_", with: " ").capitalized).foregroundStyle(.secondary)
-                        if ["queued","running","paused"].contains(state) {
-                            Button("Cancel") { model.send([["command":"cancel", "job":id]]) }
-                        } else if ["cancelled","failed","recovery_required"].contains(state) {
-                            Button("Retry") { model.send([["command":"retry", "job":id]]) }
-                        }
-                    }
-                    if let total = job["total_files"] as? Double, let files = job["processed_files"] as? Double {
-                        ProgressView(value: files, total: max(total, 1))
-                        Text("\(Int(files)) of \(Int(total)) entries · \(ByteCountFormatter.string(fromByteCount: job["processed_bytes"] as? Int64 ?? 0, countStyle: .file)) copied")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    if let error = job["error"] as? String { Text(error).font(.caption).foregroundStyle(.secondary) }
-                    if state == "running", let path = job["current"] as? String {
-                        Text(path).font(.caption).lineLimit(1).foregroundStyle(.secondary)
-                    }
-                    DisclosureGroup("File Activity", isExpanded: Binding(
-                        get: { operationFiles[id] != nil },
-                        set: { open in
-                            if open {
-                                operationFiles[id] = []
-                                model.send([["command":"job_details", "job":id]]) { operationFiles[id] = $0 as? [Record] ?? [] }
-                            } else { operationFiles[id] = nil }
-                        })) {
-                            if let files = operationFiles[id], files.isEmpty { Text("No completed file transfers recorded.").font(.caption) }
-                            ForEach((operationFiles[id] ?? []).indices, id: \.self) { index in
-                                Text(operationFiles[id]?[index]["path"] as? String ?? "").lineLimit(1).font(.caption)
+            if model.jobs.isEmpty {
+                PageMessage(title: "No activity yet", symbol: "clock",
+                            message: "Queued and completed operations will appear here.") {
+                    Button("Managed Storage") { section = .storage }.buttonStyle(BrandPrimaryButton())
+                }
+            } else {
+                List {
+                    ForEach(model.jobs.compactMap { job in
+                        (job["id"] as? Int).map { (id: $0, record: job) }
+                    }, id: \.id) { entry in
+                        let job = entry.record
+                        let id = entry.id
+                        let state = job["state"] as? String ?? ""
+                        let action = (job["action"] as? Record)?["kind"] as? String ?? ""
+                        let name = model.items.first { ($0["item"] as? Record)?["id"] as? String == job["item"] as? String }
+                            .flatMap { ($0["item"] as? Record)?["name"] as? String } ?? "Unmanaged item"
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                Text(name).fontWeight(.semibold)
+                                Text(action.replacingOccurrences(of: "_", with: " ").capitalized).foregroundStyle(.secondary)
+                                Spacer()
+                                if state == "completed" {
+                                    Label("Completed", systemImage: "checkmark.circle.fill").foregroundStyle(Brand.accent)
+                                } else {
+                                    Text(state.replacingOccurrences(of: "_", with: " ").capitalized).foregroundStyle(.secondary)
+                                }
+                                if ["queued","running","paused"].contains(state) {
+                                    Button("Cancel") { model.send([["command":"cancel", "job":id]]) }
+                                } else if ["cancelled","failed","recovery_required"].contains(state) {
+                                    Button("Retry") { model.send([["command":"retry", "job":id]]) }
+                                }
                             }
-                        }.font(.caption).foregroundStyle(.secondary)
-                }.padding(.vertical, 5)
+                            if let total = job["total_files"] as? Double, let files = job["processed_files"] as? Double {
+                                if state == "running" || state == "paused" {
+                                    ProgressView(value: files, total: max(total, 1))
+                                }
+                                Text("\(Int(files)) of \(Int(total)) entries · \(ByteCountFormatter.string(fromByteCount: job["processed_bytes"] as? Int64 ?? 0, countStyle: .file)) copied")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if let error = job["error"] as? String {
+                                Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                Button {
+                                    copyReport(job, name: name)
+                                } label: {
+                                    Label(copiedReport == id ? "Report Copied" : "Copy Report",
+                                          systemImage: copiedReport == id ? "checkmark" : "doc.on.doc")
+                                }.buttonStyle(.borderless)
+                            }
+                            if state == "running", let path = job["current"] as? String {
+                                Text(path).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                            }
+                            DisclosureGroup("File Activity", isExpanded: Binding(
+                                get: { operationFiles[id] != nil },
+                                set: { open in
+                                    if open {
+                                        operationFiles[id] = []
+                                        model.send([["command":"job_details", "job":id]]) { operationFiles[id] = $0 as? [Record] ?? [] }
+                                    } else { operationFiles[id] = nil }
+                                })) {
+                                    if let files = operationFiles[id], files.isEmpty { Text("No completed file transfers recorded.").font(.caption) }
+                                    ForEach((operationFiles[id] ?? []).indices, id: \.self) { index in
+                                        Text(operationFiles[id]?[index]["path"] as? String ?? "").lineLimit(1).font(.caption)
+                                    }
+                                }.font(.caption).foregroundStyle(.secondary)
+                        }.padding(.vertical, 5)
+                    }
+                }.listStyle(.inset)
             }
-        }.listStyle(.inset)
         }
+    }
+
+
+    /// Copy the failed job's diagnostic metadata as plain text for support.
+    private func copyReport(_ job: Record, name: String) {
+        let item = model.items.first { ($0["item"] as? Record)?["id"] as? String == job["item"] as? String }
+        let policy = item?["item"] as? Record ?? [:]
+        let action = job["action"] as? Record ?? [:]
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        let service = model.status["version"] as? String ?? "unknown"
+        var lines = [
+            "DropBoxMate operation report",
+            "App: \(version) | Service: \(service) | \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "Item: \(name)",
+            "Job: \(job["id"] as? Int ?? 0) | Operation: \(action["kind"] as? String ?? "unknown") | Status: \(job["state"] as? String ?? "unknown")",
+            "Attempts: \(job["attempts"] as? Int ?? 0)"
+        ]
+        if let mode = policy["mode"] as? String { lines.append("Policy: " + (names[mode] ?? mode)) }
+        if let path = (item?["source_override"] as? String) ?? (policy["source"] as? String) { lines.append("Source: " + path) }
+        if let destination = policy["destination"] as? String { lines.append("Dropbox destination: " + destination) }
+        if let exclusions = policy["exclusions"] as? [String], !exclusions.isEmpty {
+            lines.append("Exclusions: " + exclusions.joined(separator: ", "))
         }
+        if let finished = job["finished"] as? Double {
+            lines.append("Finished: " + ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: finished)))
+        }
+        if let current = job["current"] as? String { lines.append("Last path: " + current) }
+        if let error = job["error"] as? String { lines.append("Error: " + error) }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let report = lines.joined(separator: "\n").replacingOccurrences(of: home + "/", with: "$HOME/")
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(report, forType: .string) { copiedReport = job["id"] as? Int }
     }
 
     private var settings: some View {
@@ -1251,20 +1300,42 @@ struct SetupView: View {
     }
 
     private var review: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            LabeledContent("Name", value: value.name)
-            LabeledContent("Policy", value: names[value.mode] ?? value.mode)
-            LabeledContent("Dropbox destination", value: value.destination)
-            LabeledContent("Schedule", value: value.schedule == "interval" ? "Every \(value.seconds) seconds" :
-                            (schedules[value.schedule] ?? value.schedule))
-            if !value.exclusions.isEmpty { LabeledContent("Exclusions", value: value.exclusions) }
-            Divider()
-            Label(effect, systemImage: policySymbol).fixedSize(horizontal: false, vertical: true)
+        let fields = [
+            ("Name", value.name),
+            ("Policy", names[value.mode] ?? value.mode),
+            ("Dropbox destination", value.destination),
+            ("Schedule", value.schedule == "interval" ? "Every \(value.seconds) seconds" :
+                (schedules[value.schedule] ?? value.schedule))
+        ] + (value.exclusions.isEmpty ? [] : [("Exclusions", value.exclusions)])
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
+                ForEach(fields.indices, id: \.self) { index in
+                    GridRow {
+                        Text(fields[index].0)
+                            .font(.subheadline.weight(.semibold))
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(fields[index].1)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 10)
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                }
+            }
+            Label(effect, systemImage: policySymbol)
+                .font(.callout)
                 .foregroundStyle(Brand.accent)
-        }.padding(16)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
+        }.padding(.horizontal, 16).padding(.vertical, 8)
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
             .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Brand.border(scheme)) }
     }
+
 }
 
 extension Notification.Name {
