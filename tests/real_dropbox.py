@@ -149,6 +149,12 @@ def main():
             job(id_retained)
             retained_copy = root / "Managed/retained/deleted"
             assert retained_copy.exists()
+            put(retained / "deleted", "retained")
+            job(id_retained, "incremental", paths=["deleted"])
+            (retained / "deleted").unlink()
+            time.sleep(2)
+            job(id_retained)
+            assert retained_copy.exists(), "a second deletion must start a new retention period"
             time.sleep(2)
             job(id_retained)
             assert not retained_copy.exists()
@@ -156,16 +162,16 @@ def main():
             print("PASS backup, exclusions, versions, timed retention, deletion policies, restore and unavailable source", flush=True)
 
             clean_source = directory("cleanup")
-            (clean_source / "target").mkdir()
-            put(clean_source / "target" / "build-output", "old")
+            (clean_source / "target/nested").mkdir(parents=True)
+            put(clean_source / "target/nested/build-output", "old")
             clean_id = add("cleanup", "backup", clean_source)
             job(clean_id)
-            put(clean_source / "target" / "build-output", "new")
+            put(clean_source / "target/nested/build-output", "new")
             job(clean_id)
             clean_dest = root / "Managed/cleanup/target"
             legacy = root / "Recovery" / clean_id / str(uuid.uuid4())
-            legacy.mkdir()
-            put(legacy / "untracked", "preserve until reviewed")
+            (legacy / "nested").mkdir(parents=True)
+            put(legacy / "nested/untracked", "preserve until reviewed")
             item = next(row["item"] for row in call(state_a, "list") if row["item"]["id"] == clean_id)
             item["exclusions"] = ["target"]
             call(state_a, "update_item", item=item)
@@ -173,7 +179,7 @@ def main():
             candidates = {Path(row["path"]): row for row in report["versions"] if row["item"] == "cleanup"}
             assert candidates[legacy]["source"] is None
             assert candidates[clean_dest]["managed_backup"]
-            assert any(row["source"] == "target/build-output" and row["excluded"] for row in candidates.values())
+            assert any(row["source"] == "target/nested/build-output" and row["excluded"] for row in candidates.values())
             assert not any(row.get("managed_backup") for row in call(state_a, "scan_cleanup", include_excluded=False)["versions"])
             row = candidates[clean_dest]
             assert call(state_a, "review_cleanup_version", path=row["path"], identity=row["identity"]) == row["path"]
@@ -191,14 +197,26 @@ def main():
             excluded = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
             assert excluded["done"] and excluded["skipped"] == 0 and len(excluded["paths"]) == 2
             assert str(clean_dest) in excluded["paths"] and str(legacy) not in excluded["paths"]
+            put(clean_dest / "nested/build-output", "edit")
+            put(legacy / "nested/added", "added after scanning")
+            assert "changed" in call(state_a, "review_cleanup_version", ok=False,
+                                     path=row["path"], identity=row["identity"])
+            edited = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
+            assert edited["done"] and edited["skipped"] == 1 and len(edited["paths"]) == 1
+            assert str(clean_dest) not in edited["paths"]
             first_batch = call(state_a, "cleanup_batch", token=plan["token"], categories=["untracked"], after=0)
             second_batch = call(state_a, "cleanup_batch", token=plan["token"],
                                 categories=["untracked"], after=first_batch["next"])
-            assert not first_batch["done"] and len(first_batch["paths"]) == 128
-            assert second_batch["done"] and len(second_batch["paths"]) == 3
+            assert not first_batch["done"] and len(first_batch["paths"]) + first_batch["skipped"] == 128
+            assert second_batch["done"] and len(second_batch["paths"]) + second_batch["skipped"] == 3
+            assert first_batch["skipped"] + second_batch["skipped"] == 1
             assert not set(first_batch["paths"]).intersection(second_batch["paths"])
             assert str(late) not in first_batch["paths"] + second_batch["paths"]
+            assert str(legacy) not in first_batch["paths"] + second_batch["paths"]
             call(state_a, "cleanup_batch", ok=False, token="stale", categories=excluded_groups, after=0)
+            report = call(state_a, "scan_cleanup", include_excluded=True)
+            row = next(row for row in report["versions"] if row["path"] == str(clean_dest))
+            plan = call(state_a, "plan_cleanup")
             item["exclusions"] = []
             call(state_a, "update_item", item=item)
             assert "exclusion" in call(state_a, "review_cleanup_version", ok=False, path=row["path"], identity=row["identity"])
@@ -471,6 +489,19 @@ def main():
             wait(lambda: (root / "Managed/watch/change").read_text() == "incremental watcher",
                  "watcher did not reconcile the modified file")
             assert any(row["action"]["kind"] == "incremental" for row in call(state_a, "jobs"))
+            quiet_source = directory("quiet-retention")
+            put(quiet_source / "deleted", "continuous retention")
+            quiet_id = add("quiet-retention", "backup", quiet_source, deletion="retain",
+                           retention_seconds=5, schedule={"kind": "continuous"})
+            initial = job(quiet_id)["id"]
+            quiet_copy = root / "Managed/quiet-retention/deleted"
+            time.sleep(3)
+            (quiet_source / "deleted").unlink()
+            wait(lambda: any(row["id"] > initial and row["item"] == quiet_id and row["state"] == "completed"
+                             for row in call(state_a, "jobs")), "continuous backup did not observe the deletion")
+            assert quiet_copy.is_file()
+            wait(lambda: not quiet_copy.exists(), "quiet continuous backup did not expire the retained copy")
+            assert next((root / "Recovery" / quiet_id).glob("*/deleted")).read_text() == "continuous retention"
             periodic = directory("periodic")
             put(periodic / "file", "timer")
             add("periodic", "backup", periodic, schedule={"kind": "interval", "seconds": 2, "catch_up": True})
@@ -494,7 +525,7 @@ def main():
             call(state_a, "pause", paused=False)
             wait(lambda: (root / "Managed/startup/file").exists(), "startup backup did not run")
             wait(lambda: next(row for row in call(state_a, "jobs") if row["id"] == cancelled)["state"] == "completed", "retried job did not complete")
-            print("PASS real filesystem watcher, interval and startup schedules, job pause, cancellation and crash recovery", flush=True)
+            print("PASS filesystem watcher, quiet continuous retention, interval and startup schedules, pause, cancellation and crash recovery", flush=True)
 
             start(state_b)
             assert configure(state_b)["portable_configuration"]

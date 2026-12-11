@@ -2,6 +2,8 @@
 
 [Back to the overview](../README.md)
 
+See the [improvement backlog](IMPROVEMENT-BACKLOG.md) for current priorities, ownership and verification criteria.
+
 ## Package a local build
 
 Use a Mac with Rust and the macOS command-line tools installed. DropBoxMate targets macOS 13 or later. The script builds for the architecture of the build Mac, signs the app and creates a verified installer.
@@ -38,12 +40,39 @@ SwiftUI provides the desktop interface, with a separate native menu bar companio
 
 ## Test and diagnose
 
+Run the unit tests and the same packaged-service fixture used by GitHub Actions. The fixture uses a temporary directory in place of Dropbox and separate local databases.
+
 ```sh
 cargo test --locked
-python3 -B tests/real_dropbox.py dist/DropBoxMate.app "$HOME/Library/CloudStorage/Dropbox"
+scripts/package.sh --app-only
+(
+    set -eu
+    fixture=$(mktemp -d /private/tmp/dbm-test.XXXXXX)
+    trap 'rm -rf "$fixture"' EXIT
+    mkdir -p "$fixture/Dropbox/DropBoxMate"
+    python3 -B tests/real_dropbox.py --local-fixture dist/DropBoxMate.app "$fixture/Dropbox"
+)
 ```
 
-The integration test expects an existing `Dropbox/DropBoxMate` directory. It uses synthetic input, a uniquely named fixture directory, and temporary local databases. On completion it removes its fixtures.
+For desktop testing, launch the app with separate operational state and a sample project. The terminal prints the folders to use. In **Settings → Storage**, choose the temporary Dropbox folder with **Choose Folder…**. In **Managed Storage**, add the sample project. Quit DropBoxMate with **Command–Q** to stop the fixture service and remove the temporary files.
+
+```sh
+(
+    set -eu
+    fixture=$(mktemp -d /private/tmp/dbm-ui.XXXXXX)
+    mkdir -p "$fixture/Dropbox" "$fixture/Project"
+    printf 'DropBoxMate sample file\n' > "$fixture/Project/example.txt"
+    export DROPBOXMATE_STATE_DIR="$fixture/state"
+    bin="$PWD/dist/DropBoxMate.app/Contents/MacOS"
+    "$bin/dropboxmate-service" &
+    service_pid=$!
+    trap 'kill "$service_pid" 2>/dev/null || true
+          wait "$service_pid" 2>/dev/null || true
+          rm -rf "$fixture"' EXIT
+    printf 'Dropbox folder: %s\nSource folder: %s\n' "$fixture/Dropbox" "$fixture/Project"
+    "$bin/DropBoxMate"
+)
+```
 
 Enable login startup in **Settings → Background Service**, or use the scripts from this checkout after installing the app:
 

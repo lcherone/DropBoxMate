@@ -434,6 +434,15 @@ struct DesktopView: View {
                         Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
                     }
                 }
+            } else if model.items.isEmpty {
+                PageMessage(title: "Add your first item", symbol: "folder.badge.plus",
+                            message: "Choose or drop a file or folder, then pick a storage policy.") {
+                    HStack(spacing: 10) {
+                        Button("Choose File or Folder…") { choose(folder: false, then: begin) }
+                            .buttonStyle(BrandPrimaryButton())
+                        Button("Enter Path…", action: enterItemPath)
+                    }
+                }
             } else {
                 HStack(spacing: 10) {
                     HStack(spacing: 7) {
@@ -457,23 +466,13 @@ struct DesktopView: View {
                     Spacer()
                     Menu {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
-                        Button("Enter Path…") {
-                            enter("Enter a local path", label: "File or folder path", kind: .existing) {
-                                begin(URL(fileURLWithPath: $0))
-                            }
-                        }
+                        Button("Enter Path…", action: enterItemPath)
                     } label: { Label("Add Item", systemImage: "plus") }
                     .menuStyle(.borderedButton)
                 }.padding(16).background(Brand.canvas(scheme))
-                if !model.items.isEmpty { overview.padding(.horizontal, 16).padding(.vertical, 10) }
+                overview.padding(.horizontal, 16).padding(.vertical, 10)
                 Divider()
-                if model.items.isEmpty {
-                    PageMessage(title: "No managed items yet", symbol: "folder.badge.plus",
-                                message: "Choose a file or folder, or drop one here to set a storage policy.") {
-                        Button("Choose File or Folder…") { choose(folder: false, then: begin) }
-                            .buttonStyle(BrandPrimaryButton())
-                    }
-                } else if filtered.isEmpty {
+                if filtered.isEmpty {
                     PageMessage(title: "No matching items", symbol: "magnifyingglass",
                                 message: "Try another search or clear the filters.") {
                         Button("Clear Filters") { search = ""; filter = "all" }.buttonStyle(BrandPrimaryButton())
@@ -502,6 +501,13 @@ struct DesktopView: View {
                 if let url { DispatchQueue.main.async { begin(url) } }
             }
             return true
+        }
+    }
+
+    /// Start policy setup from a local path entered by the user.
+    private func enterItemPath() {
+        enter("Enter a local path", label: "File or folder path", kind: .existing) {
+            begin(URL(fileURLWithPath: $0))
         }
     }
 
