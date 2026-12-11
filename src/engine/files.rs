@@ -86,7 +86,7 @@ pub fn checked(path: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
-/// Reject incoming names that resolve to differently spelled entries in the destination inventory.
+/// Detect collisions with existing destination spellings before a full backup transfers entries.
 pub(super) fn check_destination_spelling(
     destination: &Path,
     incoming: &BTreeMap<PathBuf, String>,
@@ -96,29 +96,28 @@ pub(super) fn check_destination_spelling(
     if existing.is_empty() {
         return Ok(());
     }
-    let Some((root, true)) = path_with_disk_spelling(destination) else {
-        return Ok(());
-    };
     for key in incoming.keys().filter(|key| !existing.contains_key(*key)) {
         checkpoint()?;
-        let candidate = root.join(key);
-        if fs::symlink_metadata(&candidate).is_err() {
-            continue;
-        }
-        let Some((actual, true)) = path_with_disk_spelling(&candidate) else {
-            continue;
-        };
-        if let Ok(spelling) = actual.strip_prefix(&root)
-            && spelling != key
-            && existing.contains_key(spelling)
-        {
-            bail!(
-                "“{}” and “{}” refer to the same entry in {}. Give the renamed entry a distinct name before retrying.",
-                key.display(),
-                spelling.display(),
-                destination.display()
-            );
-        }
+        require_destination_spelling(destination, key)?;
+    }
+    Ok(())
+}
+
+/// Require an existing destination entry to use the spelling of the incoming relative path.
+pub(super) fn require_destination_spelling(destination: &Path, key: &Path) -> Result<()> {
+    let candidate = destination.join(key);
+    if fs::symlink_metadata(&candidate).is_ok()
+        && let Some((root, true)) = path_with_disk_spelling(destination)
+        && let Some((actual, true)) = path_with_disk_spelling(&candidate)
+        && let Ok(spelling) = actual.strip_prefix(&root)
+        && spelling != key
+    {
+        bail!(
+            "“{}” and “{}” refer to the same entry in {}. Use a distinct name before retrying.",
+            key.display(),
+            spelling.display(),
+            destination.display()
+        );
     }
     Ok(())
 }

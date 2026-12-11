@@ -1154,6 +1154,9 @@ impl Engine {
             };
             if current.get(key) != Some(hash) {
                 let previous = current.get(key).map(String::as_str);
+                if previous.is_none() {
+                    files::require_destination_spelling(destination, key)?;
+                }
                 let alias = metadata
                     .as_ref()
                     .and_then(|meta| linked.get(&(meta.dev(), meta.ino())))
@@ -1360,6 +1363,7 @@ impl Engine {
                 return self.backup(managed, source, destination);
             }
             files::checked(&from)?;
+            files::require_destination_spelling(destination, &relative)?;
             entries.insert(relative, files::hash(&from)?);
         }
         let mut current = Inventory::new();
@@ -1453,8 +1457,6 @@ impl Engine {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
         let remote = self.scan_optional(destination, &exclude)?;
-        files::check_destination_spelling(destination, &local, &remote, self.periodic_checkpoint())?;
-        files::check_destination_spelling(source, &remote, &local, self.periodic_checkpoint())?;
         let id = &managed.item.id;
         let baseline = self.inventory(id)?;
         ensure!(
@@ -1531,11 +1533,14 @@ impl Engine {
                     params![id, key.to_str(), serde_json::to_string(&conflict)?],
                 )?;
             } else {
-                let (from, to, digest) = if left != old {
-                    (&a, &b, left)
+                let (from, to, root, digest) = if left != old {
+                    (&a, &b, destination, left)
                 } else {
-                    (&b, &a, right)
+                    (&b, &a, source, right)
                 };
+                if old.is_none() && digest.is_some_and(|value| value != "directory") {
+                    files::require_destination_spelling(root, key)?;
+                }
                 if digest.is_none() && old.is_some_and(|value| value == "directory") {
                     if !key.as_os_str().is_empty() {
                         prune.push((key.clone(), to.to_owned()));
