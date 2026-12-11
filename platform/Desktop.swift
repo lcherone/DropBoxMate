@@ -592,6 +592,7 @@ struct DesktopView: View {
     @State private var reviewAfterCheck: (item: String, job: Int)?
     @State private var draft: Draft?
     @State private var recovery: RecoveryDraft?
+    @State private var recoveryHistory: RecoveryHistory?
     @State private var offeredRecovery = false
     @State private var operationReview: OperationReview?
     @State private var sourceIssuesReview: SourceIssuesReview?
@@ -685,6 +686,10 @@ struct DesktopView: View {
                 recovery = nil
                 section = .storage
             }.preferredColorScheme(preferredScheme)
+        }
+        .sheet(item: $recoveryHistory) { history in
+            RecoveryHistorySheet(history: history) { recoveryHistory = nil }
+                .preferredColorScheme(preferredScheme)
         }
         .onReceive(model.$status) { status in
             if !offeredRecovery, status["portable_configuration"] as? Bool == true,
@@ -966,7 +971,7 @@ struct DesktopView: View {
                     if let path = status["dropbox_path"] as? String, status["dropbox_present"] as? Bool == true {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
                     }
-                    Button("Show Recovery in Finder") { showRecovery(id) }
+                    Button("Browse Recovery…") { browseRecovery(id, name: item["name"] as? String ?? "Managed item") }
                     Button("Edit Policy…") { edit(item) }
                     if canCheck && enabled {
                         Button("Create Compressed Backup…") { plan(id, ["kind":"compressed_backup"]) }
@@ -1040,20 +1045,15 @@ struct DesktopView: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Open retained and previous copies in Finder without queuing a restore.
-    private func showRecovery(_ id: String) {
+    /// Browse retained and previous copies after the service resolves the item's history folder.
+    private func browseRecovery(_ id: String, name: String) {
         guard model.status["recovery_folders"] as? Bool == true else {
             model.error = "Restart the background service from this installation to show Recovery folders."
             return
         }
         model.send([["command":"recovery_folder", "id":id]]) { result in
-            guard let path = result as? String else {
-                model.error = "This item has no Recovery folder yet. Previous copies appear here as they are saved."
-                return
-            }
-            if !NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true)) {
-                model.error = "Could not open the Recovery folder. Check that Dropbox is available on this Mac."
-            }
+            let folder = (result as? String).map { URL(fileURLWithPath: $0, isDirectory: true) }
+            recoveryHistory = RecoveryHistory(id: id, name: name, folder: folder)
         }
     }
 
@@ -1326,7 +1326,8 @@ struct DesktopView: View {
         DispatchQueue.main.async {
             guard model.connection == .connected, desktop.finderSelection?.id == selection.id else { return }
             desktop.finderSelection = nil
-            guard draft == nil, operationReview == nil, sourceIssuesReview == nil, pathEntry == nil, recovery == nil else {
+            guard draft == nil, operationReview == nil, sourceIssuesReview == nil, pathEntry == nil, recovery == nil,
+                  recoveryHistory == nil else {
                 model.error = "Finish the current DropBoxMate review, then try the Finder action again."
                 return
             }
