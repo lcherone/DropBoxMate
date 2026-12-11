@@ -1685,6 +1685,7 @@ private struct ActivityWorkspace: View {
     var body: some View {
         let rows = filtered
         VStack(spacing: 0) {
+            queuePauseNotice
             HStack(spacing: 10) {
                 HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -1718,22 +1719,24 @@ private struct ActivityWorkspace: View {
             } else {
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
                     TableColumn("Item", value: \.name) { entry in
-                        Text(entry.name).fontWeight(.semibold).lineLimit(1).help(entry.name)
-                    }.width(min: 80, ideal: 150)
-                    TableColumn("Operation", value: \.operation).width(min: 85, ideal: 130)
+                        Text(entry.name).fontWeight(.semibold).lineLimit(2).help(entry.name)
+                    }.width(min: 80, ideal: 106)
+                    TableColumn("Operation", value: \.operation) { entry in
+                        Text(entry.operation).lineLimit(2).help(entry.operation)
+                    }.width(min: 85, ideal: 95)
                     TableColumn("Status", value: \.status) { entry in
                         Label(entry.status, systemImage: entry.statusSymbol)
                             .foregroundStyle(entry.statusColor).lineLimit(1).help(entry.status)
-                    }.width(min: 95, ideal: 125)
+                    }.width(min: 95, ideal: 123)
                     TableColumn("Queued", value: \.queued) { entry in
                         Text(Date(timeIntervalSince1970: entry.queued), format: .dateTime.month(.abbreviated).day().hour().minute())
                             .foregroundStyle(.secondary).lineLimit(1)
-                    }.width(min: 95, ideal: 125)
+                    }.width(min: 95, ideal: 105)
                     TableColumn("Copied", value: \.bytes) { entry in
                         Text(entry.record["processed_bytes"] == nil || entry.record["processed_bytes"] is NSNull
                              ? "—" : ByteCountFormatter.string(fromByteCount: entry.bytes, countStyle: .file))
                             .monospacedDigit().foregroundStyle(.secondary)
-                    }.width(min: 65, ideal: 85)
+                    }.width(min: 65, ideal: 73)
                 }
                 .contextMenu(forSelectionType: Int.self) { ids in
                     if let entry = rows.first(where: { ids.contains($0.id) }) {
@@ -1765,6 +1768,34 @@ private struct ActivityWorkspace: View {
                 try await Task.sleep(for: .seconds(5))
                 if self.linkedJob == linkedJob { self.linkedJob = nil }
             } catch { return }
+        }
+    }
+
+    /// Explain why pending operations are waiting and offer manual queue recovery.
+    @ViewBuilder private var queuePauseNotice: some View {
+        let paused = model.status["paused"] as? Bool == true
+        let batteryPaused = model.status["battery_paused"] as? Bool == true
+        if model.connection == .connected && (paused || batteryPaused) {
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Image(systemName: paused ? "pause.circle" : "battery.50")
+                        .foregroundStyle(Brand.accent).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(paused ? "Queue paused" : "Processing paused on battery")
+                            .font(.callout.weight(.semibold))
+                        Text(paused && batteryPaused ? "Connect this Mac to power and resume the queue to continue."
+                             : batteryPaused ? "Connect this Mac to power to resume processing."
+                             : "Pending operations will wait until you resume the queue.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }.fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    if paused {
+                        Button("Resume Queue") { model.send([["command":"pause", "paused":false]]) }
+                            .fixedSize()
+                    }
+                }.padding(.horizontal, 16).padding(.vertical, 10)
+                Divider()
+            }.background(Brand.canvas(scheme))
         }
     }
 

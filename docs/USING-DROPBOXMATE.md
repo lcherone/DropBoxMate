@@ -40,6 +40,8 @@ Use **Backup Defaults** for retention and exclusions, and individual item polici
 
 When an item already has work in progress or queued, **Save Changes** adds the edit to Activity as a **Policy Change**. The edit applies after the earlier work for that item and before its later jobs. You can cancel a queued edit in Activity.
 
+Activity explains when processing is paused. Use **Resume Queue** to release a manual pause. If processing is paused on battery, connect the Mac to power.
+
 ## Restore a local copy
 
 1. In **Managed Storage**, select an item with a Dropbox copy and choose **Restore To…**.
