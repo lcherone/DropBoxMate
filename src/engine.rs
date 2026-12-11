@@ -238,28 +238,35 @@ impl Engine {
                 "Insufficient disk space above the configured reserve"
             );
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut last_check = started;
-        files::copy(source, target, digest, previous, |bytes| {
-            let rate = preferences.transfer_mib_per_second;
-            if bytes == size || last_check.elapsed() >= std::time::Duration::from_millis(150) {
-                self.checkpoint()?;
-                last_check = std::time::Instant::now();
-            }
-            if rate > 0 {
-                let seconds = bytes as f64 / (rate as f64 * 1048576.0);
-                let budget = std::time::Duration::from_secs_f64(seconds);
-                while started.elapsed() < budget {
+        files::copy(
+            source,
+            target,
+            digest,
+            previous,
+            |bytes| {
+                let rate = preferences.transfer_mib_per_second;
+                if bytes == size || last_check.elapsed() >= Duration::from_millis(150) {
                     self.checkpoint()?;
-                    std::thread::sleep(
-                        budget
-                            .saturating_sub(started.elapsed())
-                            .min(std::time::Duration::from_millis(200)),
-                    );
+                    last_check = Instant::now();
                 }
-            }
-            Ok(())
-        })
+                if rate > 0 {
+                    let seconds = bytes as f64 / (rate as f64 * 1048576.0);
+                    let budget = Duration::from_secs_f64(seconds);
+                    while started.elapsed() < budget {
+                        self.checkpoint()?;
+                        std::thread::sleep(
+                            budget
+                                .saturating_sub(started.elapsed())
+                                .min(Duration::from_millis(200)),
+                        );
+                    }
+                }
+                Ok(())
+            },
+            self.periodic_checkpoint(),
+        )
     }
 
     fn environment(&self) -> Result<Environment> {
@@ -1035,16 +1042,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Poll job control through a long scan without querying the database for each entry.
-    fn scan(&self, path: &Path, exclude: &GlobSet) -> Result<Inventory> {
+    /// Poll job control during traversal or hashing without a database query for every entry.
+    fn periodic_checkpoint(&self) -> impl FnMut() -> Result<()> + '_ {
         let mut next_check = Instant::now();
-        files::scan_with_checkpoint(path, exclude, || {
+        move || {
             if Instant::now() >= next_check {
                 self.checkpoint()?;
                 next_check = Instant::now() + Duration::from_millis(150);
             }
             Ok(())
-        })
+        }
+    }
+
+    /// Scan a directory or file while responding to queue controls.
+    fn scan(&self, path: &Path, exclude: &GlobSet) -> Result<Inventory> {
+        files::scan_with_checkpoint(path, exclude, self.periodic_checkpoint())
     }
 
     /// Scan a destination when it exists, or start with an empty inventory.

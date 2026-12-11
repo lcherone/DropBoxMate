@@ -493,6 +493,7 @@ pub fn copy(
     expected: &str,
     previous: Option<&str>,
     mut update: impl FnMut(u64) -> Result<()>,
+    mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let source = checked(source)?;
     let target = checked(target)?;
@@ -548,23 +549,25 @@ pub fn copy(
         if let Some(error) = progress.error {
             return Err(error);
         }
-        update(input.metadata()?.len())?;
+        let copied = input.metadata()?.len();
+        update(copied)?;
         if let Some(error) = status {
             return Err(error).with_context(|| format!("Copy failed: {}", source.display()));
         }
         ensure!(
-            hash(temp)? == expected && hash(&source)? == expected,
+            hash_with_checkpoint(temp, &mut checkpoint)? == expected
+                && hash_with_checkpoint(&source, &mut checkpoint)? == expected,
             "Verification failed: {}",
             source.display()
         );
         if let Some(previous) = previous {
             ensure!(
-                hash(&target)? == previous,
+                hash_with_checkpoint(&target, &mut checkpoint)? == previous,
                 "Destination changed during transfer: {}",
                 target.display()
             );
         }
-        Ok(())
+        update(copied)
     })
 }
 
@@ -616,13 +619,13 @@ mod tests {
             let original = inventory_hash(&source, &mut || Ok(()))?;
             fs::write(&source, "change")?;
             assert_ne!(original, inventory_hash(&source, &mut || Ok(()))?);
-            assert!(copy(&source, &target, &original, None, |_| Ok(())).is_err());
+            assert!(copy(&source, &target, &original, None, |_| Ok(()), || Ok(())).is_err());
             assert!(!target.exists());
-            copy(&source, &target, &hash(&source)?, None, |_| Ok(()))?;
+            copy(&source, &target, &hash(&source)?, None, |_| Ok(()), || Ok(()))?;
             assert_eq!(fs::read(&target)?, b"change");
             std::os::unix::fs::symlink(&target, &link)?;
             assert!(checked(&link).is_err());
-            assert!(copy(&source, &link, &hash(&source)?, None, |_| Ok(())).is_err());
+            assert!(copy(&source, &link, &hash(&source)?, None, |_| Ok(()), || Ok(())).is_err());
             Ok(())
         })();
         fs::remove_dir_all(root)?;
@@ -647,6 +650,33 @@ mod tests {
             Ok(())
         })();
         fs::remove_file(source)?;
+        result
+    }
+
+    /// An interruption during content verification preserves the existing destination.
+    #[test]
+    fn interrupted_copy_verification_does_not_publish() -> Result<()> {
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let source = root.join("source");
+            let target = root.join("target");
+            fs::write(&source, "replacement")?;
+            fs::write(&target, "existing")?;
+            let copied = copy(
+                &source,
+                &target,
+                &hash(&source)?,
+                Some(&hash(&target)?),
+                |_| Ok(()),
+                || bail!("Stop verification"),
+            );
+            assert_eq!(copied.unwrap_err().to_string(), "Stop verification");
+            assert_eq!(fs::read(&target)?, b"existing");
+            assert_eq!(fs::read_dir(&root)?.count(), 2);
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
         result
     }
 }
