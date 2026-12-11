@@ -101,7 +101,7 @@ fn main() -> Result<()> {
     }
     let mut engine = Engine::open(&state)?;
     let (cleanup, cleanup_requests) = mpsc::sync_channel::<(Request, UnixStream)>(1);
-    let mut cleanup_engine = Engine::worker(&state)?;
+    let mut cleanup_engine = engine.worker()?;
     thread::spawn(move || {
         while let Ok((request, mut stream)) = cleanup_requests.recv() {
             if let Err(error) = write_response(&mut stream, cleanup_engine.request(request)) {
@@ -128,7 +128,7 @@ fn main() -> Result<()> {
     for index in 0..4 {
         let (dispatch, work) = mpsc::sync_channel::<Work>(1);
         let complete = complete.clone();
-        let worker = Engine::worker(&state)?;
+        let worker = engine.worker()?;
         thread::spawn(move || {
             while let Ok(job) = work.recv() {
                 if let Err(error) = worker.execute(job) {

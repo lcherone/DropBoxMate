@@ -16,6 +16,7 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -82,6 +83,15 @@ pub struct Work {
     action: String,
 }
 
+/// Recently verified file pairs produced by one completed sync.
+struct SyncEchoes {
+    recorded: Instant,
+    files: BTreeMap<PathBuf, (files::Fingerprint, files::Fingerprint)>,
+}
+
+const SYNC_ECHO_TTL: Duration = Duration::from_secs(10);
+const MAX_SYNC_ECHO_FILES: usize = 16;
+
 /// Owns persistent local state and serializes filesystem changes.
 pub struct Engine {
     db: Connection,
@@ -89,6 +99,7 @@ pub struct Engine {
     device: String,
     active: std::cell::Cell<Option<i64>>,
     power: std::cell::Cell<(u64, bool)>,
+    sync_echoes: Arc<Mutex<BTreeMap<String, SyncEchoes>>>,
 }
 
 fn now() -> u64 {
@@ -169,6 +180,7 @@ impl Engine {
             device: String::new(),
             active: std::cell::Cell::new(None),
             power: std::cell::Cell::new((0, false)),
+            sync_echoes: Arc::default(),
         };
         engine.device = engine
             .get::<String>("device")?
@@ -178,19 +190,17 @@ impl Engine {
     }
 
     /// Open the bounded worker's independent connection without recovering jobs.
-    pub fn worker(state: &Path) -> Result<Self> {
-        let state = state.canonicalize()?;
-        let db = Connection::open(state.join("local.sqlite3"))?;
+    pub fn worker(&self) -> Result<Self> {
+        let db = Connection::open(self.state.join("local.sqlite3"))?;
         db.busy_timeout(std::time::Duration::from_secs(3))?;
-        let mut engine = Self {
+        Ok(Self {
             db,
-            state,
-            device: String::new(),
+            state: self.state.clone(),
+            device: self.device.clone(),
             active: std::cell::Cell::new(None),
             power: std::cell::Cell::new((0, false)),
-        };
-        engine.device = engine.get("device")?.context("Local device is missing")?;
-        Ok(engine)
+            sync_echoes: Arc::clone(&self.sync_echoes),
+        })
     }
 
     fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -1456,6 +1466,7 @@ impl Engine {
         let mut next = baseline.clone();
         let mut prune = Vec::new();
         let mut blocked = BTreeSet::<PathBuf>::new();
+        let mut copied = Vec::new();
         for key in keys {
             if key
                 .ancestors()
@@ -1531,6 +1542,13 @@ impl Engine {
                 self.sync_entry(id, from, to, digest, old)?;
                 if let Some(value) = digest {
                     next.insert(key.clone(), value.clone());
+                    // Bound the extra verification for typical small-file watcher bursts.
+                    if managed.watches_changes()
+                        && value != "directory"
+                        && copied.len() < MAX_SYNC_ECHO_FILES
+                    {
+                        copied.push((key, value));
+                    }
                 } else {
                     next.remove(key);
                 }
@@ -1541,7 +1559,40 @@ impl Engine {
                 next.remove(&key);
             }
         }
-        self.baseline(id, &next)
+        self.baseline(id, &next)?;
+        self.record_sync_echoes(id, source, destination, copied);
+        Ok(())
+    }
+
+    /// Remember verified file pairs from a sync without reading content in the watcher.
+    fn record_sync_echoes(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        copied: Vec<(&PathBuf, &String)>,
+    ) {
+        let files = copied
+            .into_iter()
+            .filter_map(|(key, digest)| {
+                let local = files::verify_small_file(&Self::entry(source, key), digest).ok()??;
+                let remote =
+                    files::verify_small_file(&Self::entry(destination, key), digest).ok()??;
+                Some((key.clone(), (local, remote)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if !files.is_empty()
+            && let Ok(mut echoes) = self.sync_echoes.lock()
+        {
+            echoes.retain(|_, entry| entry.recorded.elapsed() < SYNC_ECHO_TTL);
+            echoes.insert(
+                id.to_owned(),
+                SyncEchoes {
+                    recorded: Instant::now(),
+                    files,
+                },
+            );
+        }
     }
 
     fn sync_entry(
@@ -2201,6 +2252,19 @@ impl Engine {
             if relevant.is_empty() {
                 continue;
             }
+            if managed.item.mode == Mode::Sync
+                && let Some(source) = &source
+                && self
+                    .sync_events_already_reconciled(
+                        &managed.item.id,
+                        source,
+                        &destination,
+                        &relevant,
+                    )
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             let delta = source
                 .as_ref()
                 .filter(|source| source.is_dir())
@@ -2230,6 +2294,50 @@ impl Engine {
             self.queue_watch(&managed.item.id, action)?;
         }
         Ok(())
+    }
+
+    /// Skip events only while both copies still match a recently verified sync.
+    fn sync_events_already_reconciled(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        paths: &[&PathBuf],
+    ) -> Result<bool> {
+        if paths.len() > MAX_SYNC_ECHO_FILES * 2 {
+            return Ok(false);
+        }
+        let observed = self.sync_echoes.lock().ok().and_then(|echoes| {
+            echoes
+                .get(id)
+                .filter(|entry| entry.recorded.elapsed() < SYNC_ECHO_TTL)
+                .map(|entry| entry.files.clone())
+        });
+        let Some(observed) = observed else {
+            return Ok(false);
+        };
+        let pending: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state IN
+             ('queued','running','paused','cancelling','recovery_required'))",
+            [id],
+            |row| row.get(0),
+        )?;
+        if pending {
+            return Ok(false);
+        }
+        let relative = paths
+            .iter()
+            .map(|path| {
+                path.strip_prefix(source)
+                    .or_else(|_| path.strip_prefix(destination))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(relative.into_iter().all(|key| {
+            observed.get(key).is_some_and(|(local, remote)| {
+                files::matches_fingerprint(&Self::entry(source, key), local)
+                    && files::matches_fingerprint(&Self::entry(destination, key), remote)
+            })
+        }))
     }
 
     /// Return the tree roots required by continuous policies with valid paths.
@@ -2403,6 +2511,9 @@ impl Engine {
 
     /// Execute a claimed job and persist the result.
     pub fn execute(&self, job: Work) -> Result<()> {
+        if let Ok(mut echoes) = self.sync_echoes.lock() {
+            echoes.remove(&job.item);
+        }
         self.active.set(Some(job.id));
         let result = self
             .checkpoint()
@@ -2976,6 +3087,101 @@ mod tests {
             assert_eq!(
                 engine.watch_roots()?,
                 BTreeSet::from([fixture.join("healthy"), managed.join("healthy")])
+            );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Coalesce a sync echo while retaining real edits, root rescans and in-flight events.
+    #[test]
+    fn sync_watch_keeps_changes_around_a_completed_copy() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = fixture.join("source");
+            let destination = dropbox.join("namespace/Managed/sync");
+            let folder = source.join("folder");
+            fs::create_dir_all(&folder)?;
+            fs::create_dir_all(destination.join("folder"))?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"sync", "name":"Sync", "source":source, "destination":"sync",
+                    "mode":"sync", "schedule":{"kind":"continuous"}
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            engine.save(&managed)?;
+            let local = folder.join("file.txt");
+            let remote = destination.join("folder/file.txt");
+            fs::write(&local, b"older!")?;
+            fs::write(&remote, b"older!")?;
+            engine.baseline("sync", &files::scan(&source, &GlobSet::empty())?)?;
+            fs::write(&local, b"before")?;
+            engine.worker()?.sync(&managed, &source, &destination)?;
+            assert_eq!(fs::read(&remote)?, b"before");
+
+            engine.changed(std::slice::from_ref(&local))?;
+            assert!(engine.claim()?.is_none());
+
+            let renamed = source.join("FOLDER");
+            fs::rename(&folder, &renamed)?;
+            assert!(!engine.sync_events_already_reconciled(
+                "sync",
+                &source,
+                &destination,
+                &[&local],
+            )?);
+            fs::rename(&renamed, &folder)?;
+
+            let modified = fs::metadata(&local)?.modified()?;
+            fs::write(&local, b"edited")?;
+            fs::File::options()
+                .write(true)
+                .open(&local)?
+                .set_modified(modified)?;
+            engine.changed(std::slice::from_ref(&local))?;
+            let job = engine
+                .claim()?
+                .context("A same-size edit should queue a sync")?;
+            fs::write(&local, b"before")?;
+            engine.changed(std::slice::from_ref(&local))?;
+            let queued: bool = engine.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='queued')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(queued, "An event during a sync must remain queued");
+            engine.execute(job)?;
+            engine.execute(engine.claim()?.context("Expected queued sync")?)?;
+
+            fs::write(&local, b"same on both sides")?;
+            fs::write(&remote, b"same on both sides")?;
+            engine.changed(std::slice::from_ref(&local))?;
+            engine.execute(
+                engine
+                    .claim()?
+                    .context("Both sides changed from their baseline")?,
+            )?;
+            engine.changed(&[source])?;
+            assert!(
+                engine.claim()?.is_some(),
+                "Root coverage requires a full scan"
             );
             Ok(())
         })();

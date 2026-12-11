@@ -86,8 +86,9 @@ pub fn checked(path: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
-#[derive(PartialEq, Eq)]
-struct Fingerprint {
+/// Identify a stable filesystem entry without opening its contents.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Fingerprint {
     volume: u64,
     inode: u64,
     size: u64,
@@ -186,6 +187,60 @@ pub fn free_bytes(path: &Path) -> Result<u64> {
 /// Read a stable content digest while allowing metadata-only File Provider updates.
 pub fn hash(path: &Path) -> Result<String> {
     hash_with_checkpoint(path, &mut || Ok(()))
+}
+
+/// Capture a small online file's fingerprint when its content matches the given digest.
+pub(super) fn verify_small_file(path: &Path, expected: &str) -> Result<Option<Fingerprint>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const LIMIT: u64 = 64 * 1024;
+    let path = checked(path)?;
+    let observed = fs::symlink_metadata(&path)?;
+    if !observed.is_file() || observed.len() > LIMIT {
+        return Ok(None);
+    }
+    available(&observed, &path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // The descriptor is live and Darwin fills the structure on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), volume.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let volume = unsafe { volume.assume_init() };
+    // A coarse filesystem clock could hide a quick same-size edit with a restored mtime.
+    if !volume
+        .f_fstypename
+        .iter()
+        .take(5)
+        .map(|&byte| byte as u8)
+        .eq(b"apfs\0".iter().copied())
+    {
+        return Ok(None);
+    }
+    let before = fingerprint(&observed);
+    if fingerprint(&file.metadata()?) != before {
+        return Ok(None);
+    }
+    let mut digest = blake3::Hasher::new();
+    let read = io::copy(&mut (&mut file).take(LIMIT + 1), &mut digest)?;
+    let after = fingerprint(&fs::symlink_metadata(&path)?);
+    Ok(
+        (read == before.size && before == after && digest.finalize().to_hex().as_str() == expected)
+            .then_some(before),
+    )
+}
+
+/// Confirm the exact spelling and fingerprint without reading file contents.
+pub(super) fn matches_fingerprint(path: &Path, expected: &Fingerprint) -> bool {
+    path_with_disk_spelling(path).is_some_and(|(actual, exact)| exact && actual == path)
+        && fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_file()
+                && available(&metadata, path).is_ok()
+                && fingerprint(&metadata) == *expected
+        })
 }
 
 /// Check job control between bounded reads while verifying a file digest.
