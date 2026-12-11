@@ -2305,7 +2305,7 @@ impl Engine {
                     let floor = if catch_up { 0 } else { started };
                     let last: u64 = self.db.query_row(
                         "SELECT COALESCE(MAX(queued),0) FROM jobs WHERE item=?1
-                         AND json_extract(action,'$.kind') NOT IN ('update_policy','exclude_path')",
+                         AND json_extract(action,'$.kind') IN ('reconcile','incremental')",
                         [&managed.item.id],
                         |row| row.get(0),
                     )?;
@@ -2908,6 +2908,69 @@ mod tests {
         })();
         drop(engine);
         fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Base interval scheduling on transfer attempts and keep one pending reconciliation.
+    #[test]
+    fn schedules_intervals_independently_of_diagnostics() -> Result<()> {
+        let state = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&state)?;
+        let result = (|| {
+            engine.save(&Managed {
+                item: serde_json::from_value(json!({
+                    "id":"interval", "name":"Interval", "destination":"Interval", "mode":"backup",
+                    "schedule":{"kind":"interval","seconds":300,"catch_up":true}
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            })?;
+            let check = engine.enqueue("interval", &Action::Preflight)?;
+            engine
+                .db
+                .execute("UPDATE jobs SET state='completed' WHERE id=?1", [check])?;
+            let timestamp = now();
+            engine.schedule(timestamp, false)?;
+            let due = engine.claim()?.context("A source check postponed a due backup")?;
+            assert!(matches!(
+                serde_json::from_str(&due.action)?,
+                Action::Reconcile
+            ));
+
+            engine
+                .db
+                .execute("UPDATE jobs SET state='failed' WHERE id=?1", [due.id])?;
+            engine.schedule(timestamp, false)?;
+            assert!(
+                engine.claim()?.is_none(),
+                "A failed backup needs an interval before retry"
+            );
+
+            let queued = engine.enqueue("interval", &Action::Reconcile)?;
+            engine.db.execute(
+                "UPDATE jobs SET queued=?1 WHERE id IN (?2,?3)",
+                params![timestamp - 301, due.id, queued],
+            )?;
+            engine.schedule(timestamp, false)?;
+            let pending: u64 = engine.db.query_row(
+                "SELECT COUNT(*) FROM jobs WHERE state='queued'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                pending, 1,
+                "Do not duplicate a pending manual reconciliation"
+            );
+            assert_eq!(
+                engine.claim()?.context("Manual backup was removed")?.id,
+                queued
+            );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(state)?;
         result
     }
 
