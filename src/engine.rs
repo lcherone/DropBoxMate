@@ -58,6 +58,9 @@ struct Conflict {
 
 type Inventory = BTreeMap<PathBuf, String>;
 
+const DEFAULT_RETENTION_SECONDS: u64 = 30 * 86_400;
+const RETENTION_RETRY_SECONDS: u64 = 3_600;
+
 /// A durable job reserved for execution by the worker.
 pub struct Work {
     id: i64,
@@ -107,6 +110,7 @@ impl Engine {
             CREATE TABLE IF NOT EXISTS retained_deletions (
                 item TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL, observed INTEGER NOT NULL,
                 PRIMARY KEY (item,path));
+            CREATE INDEX IF NOT EXISTS retained_deletions_due ON retained_deletions (item,observed);
             CREATE TABLE IF NOT EXISTS baseline (item TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS conflicts (item TEXT, path TEXT, data TEXT, PRIMARY KEY(item,path));
             CREATE TABLE IF NOT EXISTS job_files (job INTEGER, entry INTEGER, path TEXT, bytes INTEGER,
@@ -1202,7 +1206,8 @@ impl Engine {
                     Deletion::Preserve => {}
                     Deletion::Retain => {
                         self.db.execute(
-                            "INSERT OR IGNORE INTO retained_deletions VALUES (?1,?2,?3,?4)",
+                            "INSERT INTO retained_deletions VALUES (?1,?2,?3,?4)
+                             ON CONFLICT(item,path) DO UPDATE SET hash=excluded.hash, observed=excluded.observed",
                             params![
                                 managed.item.id,
                                 key.to_str().context("Unsupported retained filename")?,
@@ -1287,7 +1292,10 @@ impl Engine {
         remote: &Inventory,
     ) -> Result<()> {
         let id = &managed.item.id;
-        let retention = managed.item.retention_seconds.unwrap_or(30 * 86400);
+        let retention = managed
+            .item
+            .retention_seconds
+            .unwrap_or(DEFAULT_RETENTION_SECONDS);
         let mut statement = self
             .db
             .prepare("SELECT path,hash,observed FROM retained_deletions WHERE item=?1")?;
@@ -2186,12 +2194,44 @@ impl Engine {
         Ok(())
     }
 
-    /// Queue startup and interval jobs at their appropriate times.
+    /// Decide whether a quiet continuous backup needs a reconciliation to expire retained files.
+    fn retention_due(&self, item: &Item) -> Result<bool> {
+        let observed: Option<u64> = self.db.query_row(
+            "SELECT MIN(observed) FROM retained_deletions WHERE item=?1",
+            [&item.id],
+            |row| row.get(0),
+        )?;
+        let Some(observed) = observed else {
+            return Ok(false);
+        };
+        let due = observed.saturating_add(item.retention_seconds.unwrap_or(DEFAULT_RETENTION_SECONDS));
+        let current = now();
+        if current < due {
+            return Ok(false);
+        }
+        // Avoid a full tree scan every scheduler tick when a source stays unavailable.
+        let recent_failure: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state IN ('failed','cancelled')
+             AND json_extract(action,'$.kind')='reconcile' AND COALESCE(finished,queued)>=?2)",
+            params![item.id, due.max(current.saturating_sub(RETENTION_RETRY_SECONDS))],
+            |row| row.get(0),
+        )?;
+        Ok(!recent_failure)
+    }
+
+    /// Queue startup, interval and continuous retention jobs at their appropriate times.
     pub fn schedule(&self, started: u64, startup: bool) -> Result<()> {
         for managed in self.items()?.into_iter().filter(|item| item.enabled) {
             match managed.item.schedule {
                 Schedule::Startup if startup => self.auto_queue(&managed.item.id)?,
                 Schedule::Continuous if startup => self.auto_queue(&managed.item.id)?,
+                Schedule::Continuous
+                    if managed.item.mode == Mode::Backup
+                        && matches!(managed.item.deletion, Deletion::Retain)
+                        && self.retention_due(&managed.item)? =>
+                {
+                    self.auto_queue(&managed.item.id)?;
+                }
                 Schedule::Interval { seconds, catch_up } => {
                     let floor = if catch_up { 0 } else { started };
                     let last: u64 = self.db.query_row(
@@ -2621,7 +2661,9 @@ impl Engine {
                 Ok(json!(paused))
             }
             Request::Cancel { job } => {
-                ensure!(self.db.execute("UPDATE jobs SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END WHERE id=?1 AND state IN ('queued','running','paused')", [job])? == 1,
+                ensure!(self.db.execute("UPDATE jobs SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END,
+                    finished=CASE WHEN state='queued' THEN ?2 ELSE finished END
+                    WHERE id=?1 AND state IN ('queued','running','paused')", params![job,now()])? == 1,
                     "Only queued or active jobs can be cancelled");
                 Ok(Value::Null)
             }
@@ -2664,5 +2706,70 @@ impl Engine {
                 keep_local,
             } => self.recover_configuration(file.as_deref(), &revision, keep_local),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A quiet continuous backup queues one reconcile when a retained deletion becomes due.
+    #[test]
+    fn schedules_due_continuous_retention() -> Result<()> {
+        let state = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&state)?;
+        let result = (|| {
+            let mut managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"backup", "name":"Backup", "destination":"Backup", "mode":"backup",
+                    "schedule":{"kind":"continuous"}, "deletion":"retain", "retention_seconds":60
+                }))?,
+                enabled: true,
+                source_override: None,
+                last_run: 0,
+            };
+            engine.save(&managed)?;
+            let timestamp = now();
+            engine.db.execute(
+                "INSERT INTO retained_deletions VALUES ('backup','file','hash',?1)",
+                [timestamp],
+            )?;
+            engine.schedule(timestamp, false)?;
+            ensure!(engine.claim()?.is_none(), "Retention has not elapsed");
+
+            engine.db.execute(
+                "UPDATE retained_deletions SET observed=?1",
+                [timestamp - 61],
+            )?;
+            managed.enabled = false;
+            engine.save(&managed)?;
+            engine.schedule(timestamp, false)?;
+            ensure!(engine.claim()?.is_none(), "Suspended items must stay idle");
+
+            managed.enabled = true;
+            engine.save(&managed)?;
+            engine.schedule(timestamp, false)?;
+            engine.schedule(timestamp, false)?;
+            let job = engine.claim()?.context("Expired retention should queue a reconcile")?;
+            assert!(matches!(serde_json::from_str(&job.action)?, Action::Reconcile));
+            engine.db.execute(
+                "UPDATE jobs SET state='failed',finished=?1 WHERE id=?2",
+                params![timestamp, job.id],
+            )?;
+            engine.schedule(timestamp, false)?;
+            ensure!(engine.claim()?.is_none(), "Failed jobs must not be immediately requeued");
+            engine.db.execute(
+                "UPDATE jobs SET finished=?1 WHERE id=?2",
+                params![timestamp - RETENTION_RETRY_SECONDS - 1, job.id],
+            )?;
+            engine.request(Request::Retry { job: job.id })?;
+            engine.request(Request::Cancel { job: job.id })?;
+            engine.schedule(timestamp, false)?;
+            ensure!(engine.claim()?.is_none(), "Cancelling a queued retry must restart the delay");
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(state)?;
+        result
     }
 }

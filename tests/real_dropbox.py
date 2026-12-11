@@ -149,6 +149,12 @@ def main():
             job(id_retained)
             retained_copy = root / "Managed/retained/deleted"
             assert retained_copy.exists()
+            put(retained / "deleted", "retained")
+            job(id_retained, "incremental", paths=["deleted"])
+            (retained / "deleted").unlink()
+            time.sleep(2)
+            job(id_retained)
+            assert retained_copy.exists(), "a second deletion must start a new retention period"
             time.sleep(2)
             job(id_retained)
             assert not retained_copy.exists()
@@ -483,6 +489,19 @@ def main():
             wait(lambda: (root / "Managed/watch/change").read_text() == "incremental watcher",
                  "watcher did not reconcile the modified file")
             assert any(row["action"]["kind"] == "incremental" for row in call(state_a, "jobs"))
+            quiet_source = directory("quiet-retention")
+            put(quiet_source / "deleted", "continuous retention")
+            quiet_id = add("quiet-retention", "backup", quiet_source, deletion="retain",
+                           retention_seconds=5, schedule={"kind": "continuous"})
+            initial = job(quiet_id)["id"]
+            quiet_copy = root / "Managed/quiet-retention/deleted"
+            time.sleep(3)
+            (quiet_source / "deleted").unlink()
+            wait(lambda: any(row["id"] > initial and row["item"] == quiet_id and row["state"] == "completed"
+                             for row in call(state_a, "jobs")), "continuous backup did not observe the deletion")
+            assert quiet_copy.is_file()
+            wait(lambda: not quiet_copy.exists(), "quiet continuous backup did not expire the retained copy")
+            assert next((root / "Recovery" / quiet_id).glob("*/deleted")).read_text() == "continuous retention"
             periodic = directory("periodic")
             put(periodic / "file", "timer")
             add("periodic", "backup", periodic, schedule={"kind": "interval", "seconds": 2, "catch_up": True})
@@ -506,7 +525,7 @@ def main():
             call(state_a, "pause", paused=False)
             wait(lambda: (root / "Managed/startup/file").exists(), "startup backup did not run")
             wait(lambda: next(row for row in call(state_a, "jobs") if row["id"] == cancelled)["state"] == "completed", "retried job did not complete")
-            print("PASS real filesystem watcher, interval and startup schedules, job pause, cancellation and crash recovery", flush=True)
+            print("PASS filesystem watcher, quiet continuous retention, interval and startup schedules, pause, cancellation and crash recovery", flush=True)
 
             start(state_b)
             assert configure(state_b)["portable_configuration"]
