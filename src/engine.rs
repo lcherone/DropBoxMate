@@ -6,7 +6,7 @@ mod files;
 use crate::{
     Action, Deletion, Item, Mode, Preferences, Resolution, Schedule, expand_path, protocol::Request,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -45,8 +45,22 @@ struct Manifest {
 struct Managed {
     item: Item,
     enabled: bool,
+    #[serde(default)]
+    awaiting_review: bool,
     source_override: Option<PathBuf>,
     last_run: u64,
+}
+
+impl Managed {
+    /// Allow timer and filesystem triggers only after explicit first-run approval.
+    fn runs_automatically(&self) -> bool {
+        self.enabled && !self.awaiting_review
+    }
+
+    /// Arm the watch before dispatching any first run.
+    fn watches_changes(&self) -> bool {
+        self.enabled && matches!(self.item.schedule, Schedule::Continuous)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,10 +98,30 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Compare paths by exact components.
+fn paths_overlap_exact(first: &Path, second: &Path) -> bool {
+    first.starts_with(second) || second.starts_with(first)
+}
+
 fn overlaps(first: &Path, second: &Path) -> bool {
     let first = PathBuf::from(first.to_string_lossy().to_lowercase());
     let second = PathBuf::from(second.to_string_lossy().to_lowercase());
-    first.starts_with(&second) || second.starts_with(&first)
+    paths_overlap_exact(&first, &second)
+}
+
+/// Compare storage paths with their volume's spelling where it is known.
+fn storage_paths_overlap(first: &Path, second: &Path) -> bool {
+    if paths_overlap_exact(first, second) {
+        return true;
+    }
+    match (
+        files::path_with_disk_spelling(first),
+        files::path_with_disk_spelling(second),
+    ) {
+        (Some((first, true)), Some((second, true))) => paths_overlap_exact(&first, &second),
+        (Some((first, _)), Some((second, _))) => overlaps(&first, &second),
+        _ => overlaps(first, second),
+    }
 }
 
 impl Engine {
@@ -104,6 +138,13 @@ impl Engine {
             CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, item TEXT NOT NULL, action TEXT NOT NULL,
                 state TEXT NOT NULL, queued INTEGER NOT NULL, started INTEGER, finished INTEGER, error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0);
+            -- Match the claim predicates so SQLite can use the index without indexing terminal jobs.
+            CREATE INDEX IF NOT EXISTS jobs_claim_state ON jobs(state,id)
+                WHERE state='queued' OR state IN ('running','paused','cancelling');
+            CREATE INDEX IF NOT EXISTS jobs_activity_pending ON jobs(id)
+                WHERE state IN ('queued','running','paused','cancelling','recovery_required');
+            CREATE INDEX IF NOT EXISTS jobs_item_verification ON jobs(item,id)
+                WHERE json_valid(action) AND json_extract(action,'$.kind')='verify';
             CREATE TABLE IF NOT EXISTS item_stats (item TEXT PRIMARY KEY, logical_bytes INTEGER, files INTEGER);
             CREATE TABLE IF NOT EXISTS archive_release (item TEXT PRIMARY KEY, inventory TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS archive_state (item TEXT PRIMARY KEY, local_verified INTEGER, cloud_confirmed INTEGER);
@@ -219,28 +260,35 @@ impl Engine {
                 "Insufficient disk space above the configured reserve"
             );
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut last_check = started;
-        files::copy(source, target, digest, previous, |bytes| {
-            let rate = preferences.transfer_mib_per_second;
-            if bytes == size || last_check.elapsed() >= std::time::Duration::from_millis(150) {
-                self.checkpoint()?;
-                last_check = std::time::Instant::now();
-            }
-            if rate > 0 {
-                let seconds = bytes as f64 / (rate as f64 * 1048576.0);
-                let budget = std::time::Duration::from_secs_f64(seconds);
-                while started.elapsed() < budget {
+        files::copy(
+            source,
+            target,
+            digest,
+            previous,
+            |bytes| {
+                let rate = preferences.transfer_mib_per_second;
+                if bytes == size || last_check.elapsed() >= Duration::from_millis(150) {
                     self.checkpoint()?;
-                    std::thread::sleep(
-                        budget
-                            .saturating_sub(started.elapsed())
-                            .min(std::time::Duration::from_millis(200)),
-                    );
+                    last_check = Instant::now();
                 }
-            }
-            Ok(())
-        })
+                if rate > 0 {
+                    let seconds = bytes as f64 / (rate as f64 * 1048576.0);
+                    let budget = Duration::from_secs_f64(seconds);
+                    while started.elapsed() < budget {
+                        self.checkpoint()?;
+                        std::thread::sleep(
+                            budget
+                                .saturating_sub(started.elapsed())
+                                .min(Duration::from_millis(200)),
+                        );
+                    }
+                }
+                Ok(())
+            },
+            self.periodic_checkpoint(),
+        )
     }
 
     fn environment(&self) -> Result<Environment> {
@@ -284,7 +332,8 @@ impl Engine {
                 )
                 .optional()?;
             let verification = self.db.query_row(
-                "SELECT state FROM jobs WHERE item=?1 AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
+                "SELECT state FROM jobs WHERE item=?1 AND json_valid(action)
+                AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
                 [id], |row| row.get::<_,String>(0)).optional()?;
             let conflicts: u64 = self.db.query_row(
                 "SELECT COUNT(*) FROM conflicts WHERE item=?1",
@@ -349,11 +398,22 @@ impl Engine {
             .or(managed.item.source.as_ref())
             .map(|source| files::system_alias(&expand_path(source, &env.dropbox)));
         if let Some(source) = &source {
+            // The configured Dropbox and local state roots are stored with resolved spelling.
+            let (actual, complete) = files::path_with_disk_spelling(source)
+                .unwrap_or_else(|| (source.clone(), false));
+            let overlaps_root = |root: &Path| {
+                paths_overlap_exact(source, root)
+                    || if complete {
+                        paths_overlap_exact(&actual, root)
+                    } else {
+                        overlaps(&actual, root)
+                    }
+            };
             ensure!(
                 source.is_absolute()
                     && source.parent().is_some()
-                    && !overlaps(source, &env.dropbox)
-                    && !overlaps(source, &self.state),
+                    && !overlaps_root(&env.dropbox)
+                    && !overlaps_root(&self.state),
                 "Local source overlaps Dropbox or operational state"
             );
         }
@@ -382,7 +442,7 @@ impl Engine {
         }
         if candidate.item.mode == Mode::Reference {
             ensure!(
-                !overlaps(&dest, &self.root()?.join(".dropboxmate")),
+                !storage_paths_overlap(&dest, &self.root()?.join(".dropboxmate")),
                 "Configuration is reserved"
             );
         }
@@ -401,11 +461,11 @@ impl Engine {
         {
             let (other_source, other_dest) = self.paths(&other)?;
             ensure!(
-                !overlaps(&dest, &other_dest)
+                !storage_paths_overlap(&dest, &other_dest)
                     && !source
                         .as_ref()
                         .zip(other_source.as_ref())
-                        .is_some_and(|(left, right)| overlaps(left, right)),
+                        .is_some_and(|(left, right)| storage_paths_overlap(left, right)),
                 "Overlaps managed item {}",
                 other.item.name
             );
@@ -532,9 +592,9 @@ impl Engine {
             );
         }
         let manifest = self.snapshot(previous.as_ref())?;
+        self.write_device()?;
         self.publish_manifest(&manifest)?;
         self.set("revision", &manifest.revision)?;
-        self.write_device()?;
         Ok(json!(manifest))
     }
 
@@ -702,6 +762,7 @@ impl Engine {
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
+                awaiting_review: existing.get(&item.id).is_some_and(|row| row.awaiting_review),
                 source_override: None,
                 last_run: 0,
             };
@@ -810,20 +871,21 @@ impl Engine {
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
+                awaiting_review: false,
                 source_override,
                 last_run: 0,
             };
             let (source, destination) = self.paths(&row)?;
             if (item.mode == Mode::Reference
-                && overlaps(&destination, &self.root()?.join(".dropboxmate")))
+                && storage_paths_overlap(&destination, &self.root()?.join(".dropboxmate")))
                 || paths
                     .iter()
                     .any(|(other_source, other_dest): &(Option<PathBuf>, PathBuf)| {
-                        overlaps(&destination, other_dest)
+                        storage_paths_overlap(&destination, other_dest)
                             || source
                                 .as_ref()
                                 .zip(other_source.as_ref())
-                                .is_some_and(|(a, b)| overlaps(a, b))
+                                .is_some_and(|(a, b)| storage_paths_overlap(a, b))
                     })
             {
                 return Ok(());
@@ -973,6 +1035,7 @@ impl Engine {
             let data = serde_json::to_string(&Managed {
                 item,
                 enabled: false,
+                awaiting_review: false,
                 source_override: None,
                 last_run: 0,
             })?;
@@ -1012,10 +1075,28 @@ impl Engine {
         Ok(())
     }
 
-    fn scan_optional(path: &Path, exclude: &GlobSet) -> Result<Inventory> {
+    /// Poll job control during traversal or hashing without a database query for every entry.
+    fn periodic_checkpoint(&self) -> impl FnMut() -> Result<()> + '_ {
+        let mut next_check = Instant::now();
+        move || {
+            if Instant::now() >= next_check {
+                self.checkpoint()?;
+                next_check = Instant::now() + Duration::from_millis(150);
+            }
+            Ok(())
+        }
+    }
+
+    /// Scan a directory or file while responding to queue controls.
+    fn scan(&self, path: &Path, exclude: &GlobSet) -> Result<Inventory> {
+        files::scan_with_checkpoint(path, exclude, self.periodic_checkpoint())
+    }
+
+    /// Scan a destination when it exists, or start with an empty inventory.
+    fn scan_optional(&self, path: &Path, exclude: &GlobSet) -> Result<Inventory> {
         files::checked(path)?;
         match fs::symlink_metadata(path) {
-            Ok(_) => files::scan(path, exclude),
+            Ok(_) => self.scan(path, exclude),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Inventory::new()),
             Err(error) => Err(error.into()),
         }
@@ -1150,12 +1231,13 @@ impl Engine {
         Ok(())
     }
 
+    /// Locate the item’s history independently of its current managed destination.
+    fn recovery_directory(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.root()?.join("Recovery").join(id))
+    }
+
     fn recovery(&self, id: &str) -> Result<PathBuf> {
-        Ok(self
-            .root()?
-            .join("Recovery")
-            .join(id)
-            .join(Uuid::new_v4().to_string()))
+        Ok(self.recovery_directory(id)?.join(Uuid::new_v4().to_string()))
     }
 
     fn recover_entry(&self, id: &str, path: &Path, digest: &str) -> Result<PathBuf> {
@@ -1177,8 +1259,8 @@ impl Engine {
 
     fn backup(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let exclude = Self::exclusions(&managed.item)?;
-        let local = files::scan(source, &exclude)?;
-        let remote = Self::scan_optional(destination, &exclude)?;
+        let local = self.scan(source, &exclude)?;
+        let remote = self.scan_optional(destination, &exclude)?;
         for (key, hash) in &remote {
             if hash != "directory" && local.get(key).is_some_and(|local| local != hash) {
                 self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
@@ -1205,9 +1287,11 @@ impl Engine {
                 match managed.item.deletion {
                     Deletion::Preserve => {}
                     Deletion::Retain => {
+                        // An interrupted job can record a deletion before saving the new baseline.
                         self.db.execute(
                             "INSERT INTO retained_deletions VALUES (?1,?2,?3,?4)
-                             ON CONFLICT(item,path) DO UPDATE SET hash=excluded.hash, observed=excluded.observed",
+                             ON CONFLICT(item,path) DO UPDATE SET hash=excluded.hash, observed=excluded.observed
+                             WHERE retained_deletions.hash<>excluded.hash",
                             params![
                                 managed.item.id,
                                 key.to_str().context("Unsupported retained filename")?,
@@ -1249,7 +1333,7 @@ impl Engine {
         paths: Vec<PathBuf>,
     ) -> Result<()> {
         ensure!(
-            managed.item.mode == Mode::Backup && managed.enabled,
+            managed.item.mode == Mode::Backup && managed.runs_automatically(),
             "Incremental jobs require an active backup"
         );
         files::checked(source)?;
@@ -1279,9 +1363,20 @@ impl Engine {
             }
         }
         self.transfer(source, destination, &entries, &current)?;
-        let mut baseline = self.inventory(&managed.item.id)?;
+        let id = &managed.item.id;
+        let mut baseline = self.inventory(id)?;
+        let transaction = self.db.unchecked_transaction()?;
+        {
+            let mut clear = transaction
+                .prepare("DELETE FROM retained_deletions WHERE item=?1 AND path=?2")?;
+            for path in entries.keys() {
+                clear.execute(params![id, path.to_str()])?;
+            }
+        }
         baseline.extend(entries);
-        self.baseline(&managed.item.id, &baseline)
+        self.baseline(id, &baseline)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     fn expire_retention(
@@ -1345,8 +1440,8 @@ impl Engine {
 
     fn sync(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let exclude = Self::exclusions(&managed.item)?;
-        let local = files::scan(source, &exclude)?;
-        let remote = Self::scan_optional(destination, &exclude)?;
+        let local = self.scan(source, &exclude)?;
+        let remote = self.scan_optional(destination, &exclude)?;
         let id = &managed.item.id;
         let baseline = self.inventory(id)?;
         ensure!(
@@ -1470,7 +1565,8 @@ impl Engine {
     fn restore(&self, destination: &Path, target: &Path) -> Result<()> {
         let target = files::checked(target)?;
         ensure!(
-            !overlaps(&target, &self.environment()?.dropbox) && !overlaps(&target, &self.state),
+            !storage_paths_overlap(&target, &self.environment()?.dropbox)
+                && !storage_paths_overlap(&target, &self.state),
             "Restore target overlaps Dropbox or operational state"
         );
         ensure!(!target.exists(), "Restore target already exists");
@@ -1529,7 +1625,7 @@ impl Engine {
             return Ok(());
         }
         let local = files::scan(source, &GlobSet::empty())?;
-        let remote = Self::scan_optional(destination, &GlobSet::empty())?;
+        let remote = self.scan_optional(destination, &GlobSet::empty())?;
         ensure!(
             remote
                 .iter()
@@ -1585,7 +1681,7 @@ impl Engine {
     fn release_archive(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let retained = source.with_file_name(format!(".dropboxmate-archive-{}", managed.item.id));
         let id = &managed.item.id;
-        let remote = files::scan(destination, &GlobSet::empty())?;
+        let remote = self.scan(destination, &GlobSet::empty())?;
         let approval: Option<String> = self
             .db
             .query_row(
@@ -1599,16 +1695,21 @@ impl Engine {
                 !retained.exists(),
                 "An earlier archive is retained for recovery"
             );
-            let entries = files::scan(source, &GlobSet::empty())?;
+            let entries = self.scan(source, &GlobSet::empty())?;
             ensure!(remote == entries, "Archive differs from original");
+            self.checkpoint()?;
             self.db.execute(
                 "INSERT OR REPLACE INTO archive_release VALUES (?1,?2)",
                 params![id, serde_json::to_string(&entries)?],
             )?;
             files::publish_new(source, &retained)?;
-            if !files::scan(&retained, &GlobSet::empty()).is_ok_and(|current| current == entries) {
+            let verified = self.scan(&retained, &GlobSet::empty()).and_then(|current| {
+                ensure!(current == entries, "Original changed while preparing release");
+                self.checkpoint()
+            });
+            if let Err(error) = verified {
                 files::publish_new(&retained, source)?;
-                bail!("Original changed while preparing release");
+                return Err(error);
             }
         } else {
             let approved: Inventory = serde_json::from_str(
@@ -1621,12 +1722,13 @@ impl Engine {
             );
             if retained.exists() {
                 ensure!(
-                    files::scan(&retained, &GlobSet::empty())?
+                    self.scan(&retained, &GlobSet::empty())?
                         .iter()
                         .all(|(path, digest)| approved.get(path) == Some(digest)),
                     "Interrupted release retained files that differ from the approved archive"
                 );
             }
+            self.checkpoint()?;
         }
         if retained.is_dir() {
             fs::remove_dir_all(retained)?;
@@ -1815,6 +1917,10 @@ impl Engine {
         match action {
             Action::Reconcile => {
                 ensure!(managed.enabled, "Item is suspended");
+                if managed.awaiting_review {
+                    managed.awaiting_review = false;
+                    self.save(managed)?;
+                }
                 match managed.item.mode {
                     Mode::Backup | Mode::Archive => self.backup(managed, local()?, &destination)?,
                     Mode::Sync => self.sync(managed, local()?, &destination)?,
@@ -1854,13 +1960,13 @@ impl Engine {
             }
             Action::Verify => {
                 let exclude = Self::exclusions(&managed.item)?;
-                let remote = files::scan(&destination, &exclude)?;
+                let remote = self.scan(&destination, &exclude)?;
                 if let Some(source) = source
                     .as_ref()
                     .filter(|source| source.exists() && managed.item.mode != Mode::Linked)
                 {
                     ensure!(
-                        files::scan(source, &exclude)?
+                        self.scan(source, &exclude)?
                             .iter()
                             .all(|(key, value)| remote.get(key) == Some(value)),
                         "Verification found differences"
@@ -1944,6 +2050,7 @@ impl Engine {
                 let mut proposal = Managed {
                     item: managed.item.clone(),
                     enabled: managed.enabled,
+                    awaiting_review: managed.awaiting_review,
                     source_override: managed.source_override.clone(),
                     last_run: managed.last_run,
                 };
@@ -2035,7 +2142,7 @@ impl Engine {
                 let first = Self::entry(local()?, &path);
                 let second = Self::entry(&destination, &path);
                 let digest = |path: &Path| -> Result<Option<String>> {
-                    Ok(Self::scan_optional(path, &GlobSet::empty())?.remove(Path::new("")))
+                    Ok(self.scan_optional(path, &GlobSet::empty())?.remove(Path::new("")))
                 };
                 let (left, right) = (digest(&first)?, digest(&second)?);
                 if matches!(choice, Resolution::Manual) {
@@ -2079,7 +2186,7 @@ impl Engine {
         for managed in self
             .items()?
             .into_iter()
-            .filter(|item| item.enabled && matches!(item.item.schedule, Schedule::Continuous))
+            .filter(|item| item.watches_changes() && !item.awaiting_review)
         {
             let Ok((source, destination)) = self.paths(&managed) else {
                 continue;
@@ -2127,12 +2234,12 @@ impl Engine {
 
     /// Return the tree roots required by continuous policies with valid paths.
     pub fn watch_roots(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut monitored = self.items()?.into_iter().filter(Managed::watches_changes).peekable();
+        if monitored.peek().is_some() {
+            self.root()?;
+        }
         let mut roots = BTreeSet::new();
-        for managed in self
-            .items()?
-            .into_iter()
-            .filter(|item| item.enabled && matches!(item.item.schedule, Schedule::Continuous))
-        {
+        for managed in monitored {
             let Ok((source, destination)) = self.paths(&managed) else {
                 continue;
             };
@@ -2223,7 +2330,7 @@ impl Engine {
 
     /// Queue startup, interval and continuous retention jobs at their appropriate times.
     pub fn schedule(&self, started: u64, startup: bool) -> Result<()> {
-        for managed in self.items()?.into_iter().filter(|item| item.enabled) {
+        for managed in self.items()?.into_iter().filter(Managed::runs_automatically) {
             match managed.item.schedule {
                 Schedule::Startup if startup => self.auto_queue(&managed.item.id)?,
                 Schedule::Continuous if startup => self.auto_queue(&managed.item.id)?,
@@ -2238,7 +2345,7 @@ impl Engine {
                     let floor = if catch_up { 0 } else { started };
                     let last: u64 = self.db.query_row(
                         "SELECT COALESCE(MAX(queued),0) FROM jobs WHERE item=?1
-                         AND json_extract(action,'$.kind') NOT IN ('update_policy','exclude_path')",
+                         AND json_extract(action,'$.kind') IN ('reconcile','incremental')",
                         [&managed.item.id],
                         |row| row.get(0),
                     )?;
@@ -2361,6 +2468,7 @@ impl Engine {
         let after = Managed {
             item,
             enabled: before.enabled,
+            awaiting_review: before.awaiting_review,
             source_override: before.source_override.clone(),
             last_run: before.last_run,
         };
@@ -2488,6 +2596,7 @@ impl Engine {
             Request::CleanupBatch { token, categories, after } => self.cleanup_batch(&token, &categories, after),
             Request::CompactDatabase => self.compact_database(),
             Request::ReviewCleanupVersion { path, identity } => self.review_cleanup_version(&path, &identity),
+            Request::RecoveryFolder { id } => self.existing_recovery_folder(&id),
             Request::Status => {
                 let env = self.get::<Environment>("environment")?;
                 let manifest = env
@@ -2499,14 +2608,16 @@ impl Engine {
                     .and_then(|head| self.divergent_revisions(head).ok())
                     .unwrap_or_default();
                 Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"device":self.device,"environment":env,
+                    json!({"version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"first_run_review":true,
+                    "device":self.device,"environment":env,
                     "discovered":crate::storage::Provider::Dropbox.discover(),"free_bytes":files::free_bytes(&self.state).ok(),"paused":self.get::<bool>("paused")?.unwrap_or(false),
-                    "portable_configuration":manifest.is_some(),
+                    "portable_configuration":manifest.is_some(), "recovery_folders":true,
                     "dropbox_available":env.as_ref().map(|environment| environment.dropbox.is_dir()),
                     "preferences":self.preferences()?, "battery_paused":self.battery_pause()?,
                     "configuration_changed":!divergent.is_empty() || manifest.as_ref().map(|value| &value.revision) != portable.as_ref(),
                     "divergent_revisions":divergent,
-                    "portable_revision":portable}),
+                    "portable_revision":portable,
+                    "dashboard_snapshot":true}),
                 )
             }
             Request::Preferences { value } => {
@@ -2523,10 +2634,23 @@ impl Engine {
             }
             Request::List => self.listing(),
             Request::Jobs => {
-                let mut statement = self.db.prepare("SELECT jobs.id,item,action,state,queued,started,finished,error,attempts, total,files,progress.bytes,current
-                    ,transfer_estimates.bytes,job_results.data FROM jobs LEFT JOIN progress ON progress.job=jobs.id
+                // Include earlier pending jobs even when the recent history window is full.
+                let mut statement = self.db.prepare("WITH recent_jobs AS (
+                        SELECT id FROM jobs ORDER BY id DESC LIMIT 250
+                    )
+                    SELECT jobs.id,item,action,state,queued,started,finished,error,attempts,total,files,progress.bytes,current,
+                           transfer_estimates.bytes,job_results.data
+                    FROM jobs LEFT JOIN progress ON progress.job=jobs.id
                     LEFT JOIN job_results ON job_results.job=jobs.id
-                    LEFT JOIN transfer_estimates ON transfer_estimates.job=jobs.id ORDER BY jobs.id DESC LIMIT 250")?;
+                    LEFT JOIN transfer_estimates ON transfer_estimates.job=jobs.id
+                    WHERE jobs.id IN (
+                        SELECT id FROM recent_jobs
+                        UNION ALL
+                        SELECT id FROM jobs
+                        WHERE state IN ('queued','running','paused','cancelling','recovery_required')
+                          AND id < (SELECT MIN(id) FROM recent_jobs)
+                    )
+                    ORDER BY jobs.id DESC")?;
                 let rows = statement.query_map([], |row| {
                     let action: String = row.get(2)?;
                     Ok(json!({"id":row.get::<_,i64>(0)?,"item":row.get::<_,String>(1)?,
@@ -2540,6 +2664,16 @@ impl Engine {
                         "result":row.get::<_,Option<String>>(14)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())}))
                 })?.collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(json!(rows))
+            }
+            Request::Dashboard { selected } => {
+                let status = self.request(Request::Status)?;
+                let items = self.listing()?;
+                let jobs = self.request(Request::Jobs)?;
+                let conflicts = selected.map_or_else(
+                    || Some(json!([])),
+                    |id| self.request(Request::Conflicts { id }).ok(),
+                );
+                Ok(json!({"status":status, "items":items, "jobs":jobs, "conflicts":conflicts}))
             }
             Request::JobDetails { job } => {
                 let mut statement = self
@@ -2591,7 +2725,7 @@ impl Engine {
                 ensure!(
                     dropbox.is_dir()
                         && dropbox.parent().is_some()
-                        && !overlaps(&dropbox, &self.state),
+                        && !storage_paths_overlap(&dropbox, &self.state),
                     "Choose an existing Dropbox directory outside local operational state"
                 );
                 files::checked(&dropbox.join(&namespace))?;
@@ -2611,7 +2745,7 @@ impl Engine {
                     .execute("DELETE FROM settings WHERE key='revision'", [])?;
                 self.request(Request::Status)
             }
-            Request::Add { mut item } => {
+            Request::Add { mut item, review_first } => {
                 ensure!(self.item(&item.id).is_err(), "Item already exists");
                 if let (Some(source), Some(home)) = (item.source.as_mut(), std::env::var_os("HOME"))
                 {
@@ -2622,16 +2756,18 @@ impl Engine {
                 let managed = Managed {
                     item,
                     enabled: true,
+                    awaiting_review: review_first == Some(true),
                     source_override: None,
                     last_run: 0,
                 };
                 self.validate(&managed)?;
+                let tx = self.db.unchecked_transaction()?;
                 self.save(&managed)?;
-                if let Err(error) = self.export() {
-                    self.db
-                        .execute("DELETE FROM items WHERE id=?1", [&managed.item.id])?;
-                    return Err(error);
+                if managed.watches_changes() && review_first == Some(false) {
+                    self.queue_watch(&managed.item.id, Action::Reconcile)?;
                 }
+                self.export()?;
+                tx.commit()?;
                 Ok(json!(managed))
             }
             Request::Enable {
@@ -2640,21 +2776,33 @@ impl Engine {
                 source_override,
             } => {
                 let mut managed = self.item(&id)?;
+                let activated = enabled && !managed.enabled;
                 managed.enabled = enabled;
                 if source_override.is_some() {
                     managed.source_override = source_override;
                 }
                 self.validate(&managed)?;
+                let tx = self.db.unchecked_transaction()?;
                 self.save(&managed)?;
+                if activated && managed.watches_changes() && !managed.awaiting_review {
+                    self.queue_watch(&id, Action::Reconcile)?;
+                }
                 self.write_device()?;
+                tx.commit()?;
                 Ok(json!(managed))
             }
             Request::Remove { id } => self.unregister(&id),
             Request::Plan { id, action } => self.plan(&self.item(&id)?, &action),
-            Request::Queue { id, action } => {
+            Request::Queue { id, action, first_run_confirmed } => {
                 let item = self.item(&id)?;
                 if matches!(action, Action::Reconcile | Action::CompressedBackup) {
                     ensure!(item.enabled, "Item is suspended");
+                }
+                if matches!(action, Action::Reconcile) {
+                    ensure!(
+                        !item.awaiting_review || first_run_confirmed,
+                        "Review and confirm this item's first run in DropBoxMate using Run Now."
+                    );
                 }
                 Ok(json!(self.enqueue(&id, &action)?))
             }
@@ -2694,8 +2842,8 @@ impl Engine {
                 let file = files::checked(&file)?;
                 ensure!(
                     !file.exists()
-                        && !overlaps(&file, &self.state)
-                        && !overlaps(&file, &self.root()?),
+                        && !storage_paths_overlap(&file, &self.state)
+                        && !storage_paths_overlap(&file, &self.root()?),
                     "Choose a new configuration file outside the operational and managed directories"
                 );
                 let snapshot = self.snapshot(self.read_manifest()?.as_ref())?;
@@ -2714,6 +2862,68 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Respect aliases of existing directories and retain safe fallbacks for other paths.
+    #[test]
+    fn storage_overlap_uses_disk_spelling() -> Result<()> {
+        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let original = fixture.join("Café");
+        fs::create_dir_all(original.join("Nested"))?;
+        let result = (|| {
+            let alternate = fixture.join("Cafe\u{301}");
+            if alternate.is_dir() {
+                assert!(storage_paths_overlap(&original, &alternate.join("Nested")));
+                assert!(storage_paths_overlap(&original, &alternate.join("Future")));
+            }
+            assert!(storage_paths_overlap(
+                &fixture.join("Missing"),
+                &fixture.join("missing/future")
+            ));
+            let link = fixture.join("ProjectLink");
+            symlink(&original, &link)?;
+            assert!(!storage_paths_overlap(&link, &original));
+            Ok(())
+        })();
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Stop a cancelled archive verification without staging or removing the original.
+    #[test]
+    fn cancelled_archive_release_preserves_original() -> Result<()> {
+        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let source = fixture.join("original");
+            let archive = fixture.join("archive");
+            fs::write(&source, "same content")?;
+            fs::write(&archive, "same content")?;
+            let id = Uuid::new_v4().to_string();
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":id, "name":"Archive", "source":source, "destination":"Archive", "mode":"archive"
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: now(),
+            };
+            let job = engine.enqueue(&id, &Action::CommitArchive { cloud_confirmed: true })?;
+            engine
+                .db
+                .execute("UPDATE jobs SET state='cancelling' WHERE id=?1", [job])?;
+            engine.active.set(Some(job));
+            let error = engine.release_archive(&managed, &source, &archive).unwrap_err();
+            assert!(error.to_string().contains("Cancelled"));
+            assert_eq!(fs::read(&source)?, b"same content");
+            assert_eq!(fs::read(&archive)?, b"same content");
+            assert!(!fixture.join(format!(".dropboxmate-archive-{id}")).exists());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
 
     /// Keep watching healthy sync roots when another item's destination is invalid.
     #[test]
@@ -2741,6 +2951,7 @@ mod tests {
                         "mode":"sync", "schedule":{"kind":"continuous"}
                     }))?,
                     enabled: true,
+                    awaiting_review: false,
                     source_override: None,
                     last_run: 0,
                 })?;
@@ -2757,6 +2968,165 @@ mod tests {
         result
     }
 
+    /// Keep older pending jobs visible alongside exactly 250 recent jobs.
+    #[test]
+    fn job_listing_keeps_older_pending_work() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture)?;
+        let result = (|| -> Result<()> {
+            engine.db.execute_batch(
+                r#"INSERT INTO jobs(item, action, state, queued)
+                    VALUES ('backup', '{"kind":"reconcile"}', 'queued', 0),
+                           ('backup', '{"kind":"reconcile"}', 'running', 0),
+                           ('backup', '{"kind":"reconcile"}', 'paused', 0),
+                           ('backup', '{"kind":"reconcile"}', 'cancelling', 0),
+                           ('backup', '{"kind":"reconcile"}', 'recovery_required', 0),
+                           ('backup', '{"kind":"reconcile"}', 'completed', 0);
+                WITH RECURSIVE history(entry) AS (
+                    SELECT 1 UNION ALL SELECT entry + 1 FROM history WHERE entry < 249
+                )
+                INSERT INTO jobs(item, action, state, queued)
+                    SELECT 'backup', '{"kind":"reconcile"}', 'cancelled', 0 FROM history;"#,
+            )?;
+            let newest = engine.enqueue("backup", &Action::Reconcile)?;
+            let rows = engine.request(Request::Jobs)?;
+            let rows = rows.as_array().context("Expected an Activity job list")?;
+            assert_eq!(
+                rows.len(),
+                255,
+                "Expected 250 recent jobs and five pending jobs"
+            );
+            let ids = rows.iter().map(|row| row["id"].as_i64().unwrap());
+            assert!(ids.eq((7..=newest).rev().chain((1..=5).rev())));
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// A retained deletion keeps its original deadline when a retry sees the old baseline.
+    #[test]
+    fn backup_retry_preserves_retention_deadline() -> Result<()> {
+        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let dropbox = fixture.join("dropbox");
+        let source = fixture.join("source");
+        let destination = dropbox.join("namespace/Managed/backup");
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            fs::create_dir(&source)?;
+            fs::create_dir_all(&destination)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"backup", "name":"Backup", "destination":"backup", "mode":"backup",
+                    "deletion":"retain", "retention_seconds":60
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            let retained = destination.join("deleted");
+            fs::write(&retained, b"retained")?;
+            let digest = files::hash(&retained)?;
+            engine.baseline(
+                "backup",
+                &Inventory::from([("deleted".into(), digest.clone())]),
+            )?;
+            engine.db.execute(
+                "INSERT INTO retained_deletions VALUES ('backup','deleted',?1,?2)",
+                params![digest, now() - 61],
+            )?;
+
+            engine.backup(&managed, &source, &destination)?;
+
+            ensure!(
+                !retained.exists(),
+                "Retry restarted an elapsed retention deadline"
+            );
+            let version = fs::read_dir(engine.root()?.join("Recovery/backup"))?
+                .next()
+                .context("Expected one Recovery version")??;
+            assert_eq!(fs::read(version.path().join("deleted"))?, b"retained");
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Base interval scheduling on transfer attempts and keep one pending reconciliation.
+    #[test]
+    fn schedules_intervals_independently_of_diagnostics() -> Result<()> {
+        let state = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&state)?;
+        let result = (|| {
+            engine.save(&Managed {
+                item: serde_json::from_value(json!({
+                    "id":"interval", "name":"Interval", "destination":"Interval", "mode":"backup",
+                    "schedule":{"kind":"interval","seconds":300,"catch_up":true}
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            })?;
+            let check = engine.enqueue("interval", &Action::Preflight)?;
+            engine
+                .db
+                .execute("UPDATE jobs SET state='completed' WHERE id=?1", [check])?;
+            let timestamp = now();
+            engine.schedule(timestamp, false)?;
+            let due = engine.claim()?.context("A source check postponed a due backup")?;
+            assert!(matches!(
+                serde_json::from_str(&due.action)?,
+                Action::Reconcile
+            ));
+
+            engine
+                .db
+                .execute("UPDATE jobs SET state='failed' WHERE id=?1", [due.id])?;
+            engine.schedule(timestamp, false)?;
+            assert!(
+                engine.claim()?.is_none(),
+                "A failed backup needs an interval before retry"
+            );
+
+            let queued = engine.enqueue("interval", &Action::Reconcile)?;
+            engine.db.execute(
+                "UPDATE jobs SET queued=?1 WHERE id IN (?2,?3)",
+                params![timestamp - 301, due.id, queued],
+            )?;
+            engine.schedule(timestamp, false)?;
+            let pending: u64 = engine.db.query_row(
+                "SELECT COUNT(*) FROM jobs WHERE state='queued'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                pending, 1,
+                "Do not duplicate a pending manual reconciliation"
+            );
+            assert_eq!(
+                engine.claim()?.context("Manual backup was removed")?.id,
+                queued
+            );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(state)?;
+        result
+    }
+
     /// A quiet continuous backup queues one reconcile when a retained deletion becomes due.
     #[test]
     fn schedules_due_continuous_retention() -> Result<()> {
@@ -2769,6 +3139,7 @@ mod tests {
                     "schedule":{"kind":"continuous"}, "deletion":"retain", "retention_seconds":60
                 }))?,
                 enabled: true,
+                awaiting_review: false,
                 source_override: None,
                 last_run: 0,
             };

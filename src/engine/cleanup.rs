@@ -12,9 +12,17 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 impl Engine {
+    /// Return the existing history folder for Finder without creating or enumerating it.
+    pub(super) fn existing_recovery_folder(&self, id: &str) -> Result<Value> {
+        let item = self.item(id)?;
+        let folder = files::checked(&self.recovery_directory(&item.item.id)?)?;
+        Ok(json!(existing_metadata(&folder)?
+            .filter(fs::Metadata::is_dir)
+            .map(|_| folder)))
+    }
+
     /// Return individual entries for existing clients.
     pub(super) fn scan_cleanup(&self, include_excluded: bool) -> Result<Value> {
         let mut versions = Vec::new();
@@ -254,29 +262,26 @@ impl Engine {
                         continue;
                     }
                     let rules = Self::exclusions(&managed.item)?;
-                    let mut walk = WalkDir::new(&destination).into_iter();
-                    while let Some(entry) = walk.next() {
-                        let entry = entry?;
-                        let info = entry.metadata()?;
-                        let relative = entry.path().strip_prefix(&destination)?;
-                        if entry.depth() > 0 && rules.is_match(relative) {
-                            if info.is_dir() {
-                                walk.skip_current_dir();
-                            }
+                    files::visit_metadata_tree(&destination, files::DirectoryOrder::Native, |path, info| {
+                        let relative = path.strip_prefix(&destination)?;
+                        if !relative.as_os_str().is_empty() && rules.is_match(relative) {
                             if !info.is_symlink() {
-                                let inventory = cleanup_inventory(entry.path())?;
+                                let inventory = cleanup_inventory(path)?;
                                 visit(json!({
-                                    "path": entry.path(), "source": relative, "item": managed.item.name,
+                                    "path": path, "source": relative, "item": managed.item.name,
                                     "modified": info.mtime(), "identity": inventory.identity,
                                     "local_bytes": inventory.bytes, "incomplete": inventory.incomplete,
                                     "excluded": true, "managed_backup": true
                                 }))?;
                             }
-                        } else if info.is_dir() && offline(&info) {
-                            skipped_offline = true;
-                            walk.skip_current_dir();
+                            return Ok(false);
                         }
-                    }
+                        if info.is_dir() && offline(info) {
+                            skipped_offline = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    })?;
                 }
             }
         }
@@ -488,18 +493,13 @@ struct CleanupInventory {
 
 /// Walk one candidate without opening files or enumerating online-only folders.
 fn cleanup_inventory(path: &Path) -> Result<CleanupInventory> {
-    let mut walk = WalkDir::new(path).follow_root_links(false).into_iter();
     let mut bytes = 0_u64;
     let mut incomplete = false;
     let mut identity = [0; blake3::OUT_LEN];
-    while let Some(entry) = walk.next() {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-        let is_offline = offline(&metadata);
-        if entry.file_type().is_dir() && is_offline {
-            incomplete = true;
-            walk.skip_current_dir();
-        }
+    files::visit_metadata_tree(path, files::DirectoryOrder::Native, |entry, metadata| {
+        let is_offline = offline(metadata);
+        let skip = metadata.is_dir() && is_offline;
+        incomplete |= skip;
         bytes = bytes.saturating_add(metadata.blocks().saturating_mul(512));
 
         let mut revision = blake3::Hasher::new();
@@ -508,12 +508,13 @@ fn cleanup_inventory(path: &Path) -> Result<CleanupInventory> {
         revision.update(&metadata.ctime().to_le_bytes());
         revision.update(&metadata.ctime_nsec().to_le_bytes());
         revision.update(&[u8::from(is_offline)]);
-        revision.update(entry.path().strip_prefix(path)?.as_os_str().as_bytes());
+        revision.update(entry.strip_prefix(path)?.as_os_str().as_bytes());
         // Combine path-bound digests without depending on directory enumeration order.
         for (combined, current) in identity.iter_mut().zip(revision.finalize().as_bytes()) {
             *combined ^= current;
         }
-    }
+        Ok(!skip)
+    })?;
     Ok(CleanupInventory {
         identity: blake3::Hash::from_bytes(identity).to_hex().to_string(),
         bytes,
@@ -533,5 +534,44 @@ fn existing_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A pruned directory may disappear before enumeration, and aliases must stay untraversed.
+    #[test]
+    fn visits_metadata_before_descending() -> Result<()> {
+        let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let root = temp.join("root");
+        let pruned = root.join("pruned");
+        let deep = (0..16).fold(root.clone(), |dir, _| dir.join("deep"));
+        let result = (|| -> Result<()> {
+            fs::create_dir_all(&deep)?;
+            fs::write(deep.join("file"), b"deep contents")?;
+            fs::create_dir(&pruned)?;
+            fs::write(pruned.join("unseen"), b"pruned contents")?;
+            symlink(temp.join("moved"), root.join("alias"))?;
+            let mut found_deep = false;
+            let mut found_alias = false;
+            files::visit_metadata_tree(&root, files::DirectoryOrder::Native, |path, metadata| {
+                if path == pruned {
+                    assert!(metadata.is_dir());
+                    fs::rename(path, temp.join("moved"))?;
+                    return Ok(false);
+                }
+                found_deep |= path == deep.join("file");
+                found_alias |= metadata.is_symlink();
+                assert!(path.file_name().is_none_or(|name| name != "unseen"));
+                Ok(true)
+            })?;
+            assert!(found_deep && found_alias);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(temp);
+        result
     }
 }

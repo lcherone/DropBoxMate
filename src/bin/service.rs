@@ -2,12 +2,13 @@
 
 use anyhow::{Context, Result, ensure};
 use dropboxmate::{
+    Action,
     engine::{Engine, Work},
     protocol::{Request, Response, state_dir},
 };
 use notify::{Event, RecursiveMode, Watcher};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
@@ -25,6 +26,7 @@ fn serve(
     engine: &mut Engine,
     mut stream: UnixStream,
     cleanup: &mpsc::SyncSender<(Request, UnixStream)>,
+    next_watch: &mut Instant,
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -44,7 +46,20 @@ fn serve(
                     write_response(&mut stream, Err(anyhow::anyhow!("Cleanup is unavailable. Restart DropBoxMate to try again."))),
             }
         }
-        Ok(request) => write_response(&mut stream, engine.request(request)),
+        Ok(request) => {
+            let changes_watches = matches!(
+                request,
+                Request::Add { .. }
+                    | Request::Enable { .. }
+                    | Request::Queue { action: Action::Reconcile, .. }
+            );
+            let result = engine.request(request);
+            if changes_watches && result.is_ok() {
+                // Arm local watches before dispatching a new item's first copy.
+                *next_watch = (*next_watch).min(Instant::now());
+            }
+            write_response(&mut stream, result)
+        }
         Err(error) => write_response(&mut stream, Err(error.into())),
     }
 }
@@ -128,6 +143,7 @@ fn main() -> Result<()> {
         idle.insert(index);
     }
     let mut watched = BTreeSet::new();
+    let mut watch_coverage = BTreeMap::new();
     let mut events = BTreeSet::<PathBuf>::new();
     let mut next_watch = Instant::now();
     let mut last_event = Instant::now();
@@ -135,7 +151,7 @@ fn main() -> Result<()> {
     let mut next_configuration_review = Instant::now();
     loop {
         while let Ok((stream, _)) = listener.accept() {
-            if let Err(error) = serve(&mut engine, stream, &cleanup) {
+            if let Err(error) = serve(&mut engine, stream, &cleanup, &mut next_watch) {
                 eprintln!("{error:#}");
             }
         }
@@ -147,16 +163,22 @@ fn main() -> Result<()> {
             if let Err(error) = engine.schedule(schedule_floor, false) {
                 eprintln!("{error:#}");
             }
-            if let Ok(roots) = engine.watch_roots() {
-                let roots = roots
+            if let Ok(paths) = engine.watch_roots() {
+                let paths = paths
                     .into_iter()
                     .filter_map(|path| {
-                        if path.is_dir() {
-                            Some(path)
+                        let metadata = path.metadata().ok();
+                        let watch = if metadata.as_ref().is_some_and(|entry| entry.is_dir()) {
+                            path.clone()
                         } else {
-                            path.parent().map(PathBuf::from)
-                        }
+                            path.parent()?.to_path_buf()
+                        };
+                        Some((path, (watch, metadata.is_some())))
                     })
+                    .collect::<BTreeMap<_, _>>();
+                let roots = paths
+                    .values()
+                    .map(|(watch, _)| watch.clone())
                     .collect::<BTreeSet<_>>();
                 for path in watched.difference(&roots) {
                     let _ = watcher.unwatch(path);
@@ -171,6 +193,19 @@ fn main() -> Result<()> {
                     }
                 }
                 watched = active;
+                watch_coverage.retain(|path, _| paths.contains_key(path));
+                for (path, (watch, present)) in paths {
+                    // A sync destination may not exist until its first reconciliation.
+                    if !present && !watch_coverage.contains_key(&path) {
+                        continue;
+                    }
+                    let covered = present && watched.contains(&watch);
+                    if watch_coverage.insert(path.clone(), covered) == Some(false) && covered {
+                        events.insert(path);
+                    }
+                }
+            } else {
+                watch_coverage.values_mut().for_each(|covered| *covered = false);
             }
             next_watch = Instant::now() + Duration::from_secs(2);
         }

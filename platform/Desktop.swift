@@ -4,30 +4,71 @@ import UniformTypeIdentifiers
 
 typealias Record = [String: Any]
 
+/// Describes the live service connection independently of the last dashboard snapshot.
+enum ServiceConnection {
+    case starting, connected, disconnected, incompatible
+
+    var title: String {
+        switch self {
+        case .starting: return "Starting service…"
+        case .connected: return "Service connected"
+        case .disconnected: return "Service unavailable"
+        case .incompatible: return "Service update needed"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .starting: return "clock"
+        case .connected: return "checkmark.circle.fill"
+        case .disconnected, .incompatible: return "exclamationmark.circle"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .starting: return "Waiting for the DropBoxMate background service."
+        case .connected: return "The background service is ready."
+        case .disconnected: return "Try connecting to the background service again."
+        case .incompatible: return "Restart the background service from this DropBoxMate installation."
+        }
+    }
+}
+
 /// Talks to the separately running Rust storage service.
 final class StorageModel: ObservableObject {
+    /// A complete poll or a connection state to show while keeping the last data available.
+    private enum RefreshResult {
+        case failure(ServiceConnection)
+        case snapshot(status: Record, items: [Record], jobs: [Record], conflicts: [Record]?)
+    }
+
+    @Published private(set) var connection = ServiceConnection.starting
     @Published var status: Record = [:]
     @Published var items: [Record] = []
     @Published var jobs: [Record] = []
     @Published var conflicts: [Record] = []
     @Published var error = ""
-    @Published var selected: String?
+    @Published var selected: String? {
+        didSet { if selected != oldValue { conflicts = [] } }
+    }
     private let queue = DispatchQueue(label: "local.dropboxmate.desktop", qos: .userInitiated)
     private let cleanupQueue = DispatchQueue(label: "local.dropboxmate.cleanup", qos: .userInitiated)
     private var refreshing = false
+    private var launchOnNextRefresh = false
+    private var startingUntil: DispatchTime?
+    private var nextRefresh = DispatchTime.now()
     private let bin = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS")
 
     /// Start the service and optional accessory from the application bundle.
     func start() {
-        queue.async {
-            if (try? self.call(["command":"status"])) == nil {
-                let service = Process()
-                service.executableURL = self.bin.appendingPathComponent("dropboxmate-service")
-                service.standardOutput = FileHandle.nullDevice
-                service.standardError = FileHandle.nullDevice
-                try? service.run()
-            }
+        if connection != .connected {
+            if connection != .starting { connection = .starting }
+            startingUntil = .now() + .seconds(4)
+            nextRefresh = .now()
+            launchOnNextRefresh = true
         }
+        refresh(immediately: true)
         if ProcessInfo.processInfo.environment["DROPBOXMATE_STATE_DIR"] == nil {
             let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DropBoxMateMenu.app")
             let configuration = NSWorkspace.OpenConfiguration()
@@ -36,27 +77,87 @@ final class StorageModel: ObservableObject {
         }
     }
 
-    /// Collect data without blocking interaction.
-    func refresh() {
-        guard !refreshing else { return }
+    /// Collect a complete dashboard snapshot and keep the previous one if any required read fails.
+    func refresh(immediately: Bool = false) {
+        guard !refreshing, immediately || DispatchTime.now() >= nextRefresh else { return }
         refreshing = true
         let selection = selected
+        let shouldLaunch = launchOnNextRefresh
+        let supportsSnapshot = connection == .connected && status["dashboard_snapshot"] as? Bool == true
+        launchOnNextRefresh = false
         queue.async {
-            let status = (try? self.call(["command":"status"])) as? Record ?? [:]
-            let items = (try? self.call(["command":"list"])) as? [Record] ?? []
-            let jobs = (try? self.call(["command":"jobs"])) as? [Record] ?? []
-            let conflicts = selection.flatMap { (try? self.call(["command":"conflicts", "id":$0])) as? [Record] } ?? []
-            DispatchQueue.main.async {
-                self.refreshing = false
-                self.status = status
-                if let serviceProtocol = status["protocol_version"] as? Int, serviceProtocol != 1, self.error.isEmpty {
-                    self.error = "The background service is from an incompatible DropBoxMate release. Restart it from this installation."
-                }
-                self.items = items
-                self.jobs = jobs
-                if selection == self.selected { self.conflicts = conflicts }
-            }
+            let result = supportsSnapshot ? self.readDashboard(selection) : self.probeDashboard(selection, shouldLaunch: shouldLaunch)
+            DispatchQueue.main.async { self.applyRefresh(result, selection: selection) }
         }
+    }
+
+    /// Probe startup or reconnection and use individual commands for older services.
+    private func probeDashboard(_ selection: String?, shouldLaunch: Bool) -> RefreshResult {
+        guard let status = (try? call(["command":"status"])) as? Record else {
+            if shouldLaunch { launchService() }
+            return .failure(.disconnected)
+        }
+        guard status["protocol_version"] as? Int == 1 else { return .failure(.incompatible) }
+        if status["dashboard_snapshot"] as? Bool == true { return readDashboard(selection) }
+        guard let items = (try? call(["command":"list"])) as? [Record],
+              let jobs = (try? call(["command":"jobs"])) as? [Record] else { return .failure(.disconnected) }
+        return .snapshot(status: status, items: items, jobs: jobs, conflicts: readConflicts(selection, in: items))
+    }
+
+    /// Collect status, managed items, activity and the current selection in one subprocess.
+    private func readDashboard(_ selection: String?) -> RefreshResult {
+        var request: Record = ["command":"dashboard"]
+        if let selection { request["selected"] = selection }
+        guard let response = (try? call(request)) as? Record,
+              let status = response["status"] as? Record else { return .failure(.disconnected) }
+        guard status["protocol_version"] as? Int == 1 else { return .failure(.incompatible) }
+        guard let items = response["items"] as? [Record],
+              let jobs = response["jobs"] as? [Record] else { return .failure(.disconnected) }
+        return .snapshot(status: status, items: items, jobs: jobs, conflicts: response["conflicts"] as? [Record])
+    }
+
+    /// Publish only successful data for the selection still shown in the window.
+    private func applyRefresh(_ result: RefreshResult, selection: String?) {
+        switch result {
+        case .failure(let state):
+            finishUnavailable(state)
+        case .snapshot(let status, let items, let jobs, let conflicts):
+            refreshing = false
+            startingUntil = nil
+            nextRefresh = .now()
+            if connection != .connected { connection = .connected }
+            self.items = items
+            self.status = status
+            self.jobs = jobs
+            if selection == selected, let conflicts { self.conflicts = conflicts }
+        }
+    }
+
+    /// Start a bundled service only after the requested startup probe fails.
+    private func launchService() {
+        let service = Process()
+        service.executableURL = bin.appendingPathComponent("dropboxmate-service")
+        service.standardOutput = FileHandle.nullDevice
+        service.standardError = FileHandle.nullDevice
+        try? service.run()
+    }
+
+    /// Slow retry polling when the service has finished starting or is incompatible.
+    private func finishUnavailable(_ state: ServiceConnection) {
+        refreshing = false
+        let now = DispatchTime.now()
+        if state == .disconnected, let startingUntil, now < startingUntil { return }
+        startingUntil = nil
+        nextRefresh = now + .seconds(3)
+        if connection != state { connection = state }
+    }
+
+    /// Skip the extra request when the selected item has no reported conflicts.
+    private func readConflicts(_ selection: String?, in items: [Record]) -> [Record]? {
+        guard let selection,
+              let item = items.first(where: { ($0["item"] as? Record)?["id"] as? String == selection }),
+              ((item["status"] as? Record)?["conflicts"] as? Int ?? 0) > 0 else { return [] }
+        return (try? call(["command":"conflicts", "id":selection])) as? [Record]
     }
 
     /// Send one or more ordered requests and surface service errors.
@@ -66,12 +167,17 @@ final class StorageModel: ObservableObject {
 
     /// Surface failures inline when a form owns the request.
     func send(_ requests: [Record], onFailure: ((String) -> Void)?, then: ((Any?) -> Void)? = nil) {
+        guard connection == .connected else {
+            if let onFailure { onFailure(connection.message) }
+            else { error = connection.message }
+            return
+        }
         queue.async {
             do {
                 var value: Any?
                 for request in requests { value = try self.call(request) }
                 let response = value
-                DispatchQueue.main.async { then?(response); self.refresh() }
+                DispatchQueue.main.async { then?(response); self.refresh(immediately: true) }
             } catch {
                 DispatchQueue.main.async {
                     if let onFailure { onFailure(error.localizedDescription) }
@@ -211,6 +317,17 @@ struct Draft: Identifiable {
     var editing = false
     var advanced = false
     var preview = false
+
+    var checksSourceBeforeFirstRun: Bool {
+        !editing && ["backup", "sync", "archive"].contains(mode)
+    }
+
+    var exclusionPatterns: [String] {
+        if exclusions == originalExclusions.joined(separator: ",") { return originalExclusions }
+        return exclusions.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
 }
 
 /// A portable revision awaiting explicit review.
@@ -240,6 +357,129 @@ private struct OperationReview: Identifiable {
     let estimatedSize: String?
     let confirmsUpload: Bool
     let queue: () -> Void
+}
+
+/// A source check with entries awaiting review.
+private struct SourceIssuesReview: Identifiable {
+    let id: Int
+    let item: String
+    let name: String
+    let count: Int
+    let issues: [Record]
+    let archiveBlockers: Int
+    let enabled: Bool
+}
+
+/// An entry or enclosing folder selected for exclusion.
+private struct SourceIssueExclusion {
+    let path: String
+    var folder: String?
+
+    var title: String { folder == nil ? "Exclude this entry?" : "Exclude this folder?" }
+    var message: String {
+        folder.map { "All files and folders inside \($0)/ will be skipped by future runs of this item." }
+            ?? "\(path) will be skipped by future runs of this item."
+    }
+}
+
+/// Review source findings and select a recovery action without crowding the item panel.
+private struct SourceIssuesSheet: View {
+    let review: SourceIssuesReview
+    let exclude: (SourceIssueExclusion) -> Void
+    let compressedBackup: () -> Void
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var exclusion: SourceIssueExclusion?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    FormHeading(title: review.count == 1 ? "1 Source Issue" : "\(review.count.formatted()) Source Issues",
+                                symbol: "exclamationmark.triangle", subtitle: review.name)
+                        .padding(.bottom, 4)
+                    if let dependency = dependencyExclusion() {
+                        Button("Exclude node_modules Folder…") { exclusion = dependency }
+                            .accessibilityHint(dependency.folder ?? "")
+                    }
+                    ForEach(review.issues.indices, id: \.self) { index in
+                        if index > 0 { Divider() }
+                        issueRow(review.issues[index])
+                    }
+                    if review.count > review.issues.count {
+                        Text("Showing \(review.issues.count.formatted()) of \(review.count.formatted()) issues. Check again after resolving these entries.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    if review.archiveBlockers > 0 {
+                        Text("Make offline files available or exclude unsupported entries before creating a backup.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if review.enabled {
+                        Text("A compressed backup can preserve these symbolic links and leave your source and existing Dropbox files in place.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }.padding(24)
+            }
+            FormFooter {
+                if review.archiveBlockers == 0 && review.enabled {
+                    Button("Create Compressed Backup…", action: compressedBackup)
+                }
+                Spacer()
+                Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
+            }
+        }
+        .frame(width: 600, height: 410)
+        .background(Brand.canvas(scheme))
+        .alert(exclusion?.title ?? "Exclude this entry?", isPresented: Binding(
+            get: { exclusion != nil }, set: { if !$0 { exclusion = nil } }
+        ), presenting: exclusion) { selection in
+            Button("Add to Exclusions") { exclude(selection) }
+            Button("Cancel", role: .cancel) {}
+        } message: { selection in
+            Text(selection.message)
+        }
+    }
+
+    /// Keep the full relative path selectable and identify its exclusion menu by entry.
+    private func issueRow(_ issue: Record) -> some View {
+        let path = issue["path"] as? String ?? ""
+        let title = path.isEmpty ? "Source itself" : path
+        return HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(issue["reason"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if issue["excludable"] as? Bool == true {
+                Menu("Exclude") {
+                    Button("This Entry…") { exclusion = SourceIssueExclusion(path: path) }
+                    let folders = enclosingFolders(path)
+                    if !folders.isEmpty {
+                        Divider()
+                        ForEach(folders, id: \.self) { folder in
+                            Button("Folder: \(folder)…") { exclusion = SourceIssueExclusion(path: path, folder: folder) }
+                        }
+                    }
+                }.fixedSize().accessibilityLabel("Exclude \(title)")
+            }
+        }
+    }
+
+    /// Return relative enclosing folders from broadest to most specific.
+    private func enclosingFolders(_ path: String) -> [String] {
+        let parts = path.split(separator: "/")
+        return parts.indices.dropFirst().map { parts.prefix($0).joined(separator: "/") }
+    }
+
+    /// Find the first enclosing dependency folder that the scan allows excluding.
+    private func dependencyExclusion() -> SourceIssueExclusion? {
+        for issue in review.issues where issue["excludable"] as? Bool == true {
+            if let path = issue["path"] as? String,
+               let folder = enclosingFolders(path).first(where: { $0.split(separator: "/").last == "node_modules" }) {
+                return SourceIssueExclusion(path: path, folder: folder)
+            }
+        }
+        return nil
+    }
 }
 
 /// A branded review sheet with selectable paths and a separate confirmation footer.
@@ -305,6 +545,8 @@ struct DesktopView: View {
     @State private var recovery: RecoveryDraft?
     @State private var offeredRecovery = false
     @State private var operationReview: OperationReview?
+    @State private var sourceIssuesReview: SourceIssuesReview?
+    @State private var sourceIssuesCompletion: (() -> Void)?
     @State private var pathEntry: PathEntry?
     @State private var pathCompletion: (() -> Void)?
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -330,9 +572,13 @@ struct DesktopView: View {
                     .padding(.horizontal, 22).padding(.vertical, 14)
                     .background(Color(nsColor: .windowBackgroundColor))
                 Divider()
+                if model.connection != .connected && (!model.status.isEmpty || section == .settings) {
+                    serviceBanner
+                }
                 switch section ?? .storage {
                 case .storage: storage
-                case .activity: activity
+                case .activity:
+                    if model.status.isEmpty { servicePage } else { activity }
                 case .settings: settings
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -341,7 +587,7 @@ struct DesktopView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .accentColor(Brand.accent)
         .tint(Brand.accent)
-        .onAppear { model.start(); model.refresh() }
+        .onAppear { model.start() }
         .onReceive(NotificationCenter.default.publisher(for: .openDropBoxMateSettings)) { _ in
             section = .settings
         }
@@ -368,6 +614,20 @@ struct DesktopView: View {
         .sheet(item: $draft) { value in setup(value).preferredColorScheme(preferredScheme) }
         .sheet(item: $operationReview) { review in
             OperationReviewSheet(review: review) { operationReview = nil }
+                .preferredColorScheme(preferredScheme)
+        }
+        .sheet(item: $sourceIssuesReview, onDismiss: {
+            let complete = sourceIssuesCompletion
+            sourceIssuesCompletion = nil
+            complete?()
+        }) { review in
+            SourceIssuesSheet(review: review, exclude: { selection in
+                sourceIssuesCompletion = { excludeIssue(review, selection) }
+                sourceIssuesReview = nil
+            }, compressedBackup: {
+                sourceIssuesCompletion = { plan(review.item, ["kind":"compressed_backup"]) }
+                sourceIssuesReview = nil
+            }, close: { sourceIssuesReview = nil })
                 .preferredColorScheme(preferredScheme)
         }
         .sheet(item: $recovery) { value in
@@ -412,27 +672,47 @@ struct DesktopView: View {
                 }
             }
             Spacer(minLength: 10)
-            Label(model.status.isEmpty ? "Service unavailable" : "Service connected",
-                  systemImage: model.status.isEmpty ? "circle" : "checkmark.circle.fill")
+            Label(model.connection.title, systemImage: model.connection.symbol)
                 .font(.caption).foregroundStyle(.secondary)
+                .help(model.connection.message)
                 .padding(.horizontal, 8).padding(.bottom, 3)
         }.padding(12).frame(width: 182, alignment: .leading)
             .frame(maxHeight: .infinity).background(Brand.canvas(scheme))
     }
 
+    /// Explain the connection while the desktop is waiting for its first snapshot.
+    private var servicePage: some View {
+        PageMessage(title: model.connection.title, symbol: model.connection.symbol, message: model.connection.message) {
+            if model.connection != .starting {
+                Button("Try Again", action: model.start).buttonStyle(BrandPrimaryButton())
+            }
+        }
+    }
+
+    /// Keep navigation and cached data visible while indicating their refresh state.
+    private var serviceBanner: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Label(model.connection.title, systemImage: model.connection.symbol)
+                    .font(.callout.weight(.semibold))
+                Text(model.status.isEmpty || model.connection == .incompatible
+                     ? model.connection.message : "Showing the last available data.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                if model.connection != .starting { Button("Try Again", action: model.start) }
+            }.padding(.horizontal, 16).padding(.vertical, 9)
+            Divider()
+        }.background(Brand.canvas(scheme))
+    }
+
     private var storage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if environment == nil {
-                if model.status.isEmpty {
-                    PageMessage(title: "Background service unavailable", symbol: "externaldrive.badge.exclamationmark",
-                                message: "Connect to the background service to manage your storage.") {
-                        Button("Try Again") { model.start(); model.refresh() }.buttonStyle(BrandPrimaryButton())
-                    }
-                } else {
-                    PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
-                                message: "Select the local folder Dropbox already syncs on this Mac.") {
-                        Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
-                    }
+            if model.status.isEmpty {
+                servicePage
+            } else if environment == nil {
+                PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
+                            message: "Select the local folder Dropbox already syncs on this Mac.") {
+                    Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty {
                 PageMessage(title: "Add your first item", symbol: "folder.badge.plus",
@@ -441,13 +721,14 @@ struct DesktopView: View {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
                             .buttonStyle(BrandPrimaryButton())
                         Button("Enter Path…", action: enterItemPath)
-                    }
+                    }.disabled(model.connection != .connected)
                 }
             } else {
                 HStack(spacing: 10) {
                     HStack(spacing: 7) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                        TextField("Search managed storage", text: $search).textFieldStyle(.plain)
+                        TextField("Search managed storage", text: $search, prompt: Text("Search items"))
+                            .textFieldStyle(.plain)
                         if !search.isEmpty {
                             Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                                 .buttonStyle(.plain).accessibilityLabel("Clear search")
@@ -469,6 +750,7 @@ struct DesktopView: View {
                         Button("Enter Path…", action: enterItemPath)
                     } label: { Label("Add Item", systemImage: "plus") }
                     .menuStyle(.borderedButton)
+                    .disabled(model.connection != .connected)
                 }.padding(16).background(Brand.canvas(scheme))
                 overview.padding(.horizontal, 16).padding(.vertical, 10)
                 Divider()
@@ -496,7 +778,7 @@ struct DesktopView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
-            guard let provider = providers.first else { return false }
+            guard model.connection == .connected, let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 if let url { DispatchQueue.main.async { begin(url) } }
             }
@@ -594,6 +876,9 @@ struct DesktopView: View {
         let state = model.jobs.first {
             $0["item"] as? String == id && ( $0["action"] as? Record)?["kind"] as? String != "preflight"
         }?["state"] as? String ?? "Ready"
+        if row["awaiting_review"] as? Bool == true, !["queued", "running", "paused", "cancelling"].contains(state) {
+            return "First run awaiting review"
+        }
         return state.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
@@ -609,7 +894,7 @@ struct DesktopView: View {
             Text(item["name"] as? String ?? "").font(.headline)
             Text("Destination: \(item["destination"] as? String ?? "")").font(.caption).foregroundStyle(.secondary)
             if let bytes = status["logical_bytes"] as? Int64, let count = status["files"] as? Int {
-                Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) logical · \(count) files")
+                Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) logical · \(count.formatted()) \(count == 1 ? "file" : "files")")
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
@@ -620,6 +905,7 @@ struct DesktopView: View {
                     if let path = status["dropbox_path"] as? String, status["dropbox_present"] as? Bool == true {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
                     }
+                    Button("Show Recovery in Finder") { showRecovery(id) }
                     Button("Edit Policy…") { edit(item) }
                     if canCheck && enabled {
                         Button("Create Compressed Backup…") { plan(id, ["kind":"compressed_backup"]) }
@@ -666,7 +952,7 @@ struct DesktopView: View {
                         }
                     }
                 }.fixedSize()
-            }
+            }.disabled(model.connection != .connected)
             if pendingPolicy(id) != nil {
                 HStack {
                     Label("Policy change pending", systemImage: "clock").foregroundStyle(.secondary)
@@ -675,7 +961,7 @@ struct DesktopView: View {
                 }.font(.callout)
             }
             if canCheck {
-                sourceNotice(id, check: check, checking: checking, enabled: enabled)
+                sourceNotice(id, name: item["name"] as? String ?? "", check: check, checking: checking, enabled: enabled)
             }
             ForEach(model.conflicts.indices, id: \.self) { index in
                 let path = model.conflicts[index]["path"] as? String ?? ""
@@ -693,6 +979,23 @@ struct DesktopView: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Open retained and previous copies in Finder without queuing a restore.
+    private func showRecovery(_ id: String) {
+        guard model.status["recovery_folders"] as? Bool == true else {
+            model.error = "Restart the background service from this installation to show Recovery folders."
+            return
+        }
+        model.send([["command":"recovery_folder", "id":id]]) { result in
+            guard let path = result as? String else {
+                model.error = "This item has no Recovery folder yet. Previous copies appear here as they are saved."
+                return
+            }
+            if !NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true)) {
+                model.error = "Could not open the Recovery folder. Check that Dropbox is available on this Mac."
+            }
+        }
+    }
+
     /// Find the latest completed or active source review for an item.
     private func sourceCheck(_ id: String) -> Record? {
         model.jobs.first {
@@ -708,12 +1011,10 @@ struct DesktopView: View {
     }
 
     /// Surface the latest source findings and actions on the managed item.
-    private func sourceNotice(_ id: String, check: Record?, checking: Bool, enabled: Bool) -> some View {
+    private func sourceNotice(_ id: String, name: String, check: Record?, checking: Bool, enabled: Bool) -> some View {
         let checkID = check?["id"] as? Int
         let result = check?["result"] as? Record
-        let issues = result?["issues"] as? [Record] ?? []
         let count = result?["count"] as? Int
-        let blockers = result?["archive_blockers"] as? Int ?? 0
         let failure = model.jobs.first {
             $0["item"] as? String == id && ["reconcile", "incremental"].contains(
                 ($0["action"] as? Record)?["kind"] as? String ?? "")
@@ -736,58 +1037,20 @@ struct DesktopView: View {
                     Label("Source check", systemImage: "checklist")
                 }
                 Spacer()
+                if !checking, let count, count > 0, let checkID {
+                    Button("Review Issues…") {
+                        sourceIssuesReview = SourceIssuesReview(id: checkID, item: id, name: name, count: count,
+                            issues: result?["issues"] as? [Record] ?? [],
+                            archiveBlockers: result?["archive_blockers"] as? Int ?? 0, enabled: enabled)
+                    }
+                }
                 Button(check == nil ? "Check Source" : "Check Again") { checkSource(id, runIfClear: false) }
-                    .disabled(checking)
+                    .disabled(checking || model.connection != .connected)
             }.font(.callout.weight(.semibold))
             if let error = check?["error"] as? String, !checking {
                 Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             } else if needsReview, let error = failure?["error"] as? String {
                 Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if let count, count > 0, let checkID {
-                if let dependency = dependencyFolder(in: issues) {
-                    Button("Exclude \(dependency.folder)/…") {
-                        excludeIssue(id, scan: checkID, path: dependency.path, folder: dependency.folder)
-                    }
-                }
-                ForEach(issues.indices, id: \.self) { index in
-                    let issue = issues[index]
-                    let path = issue["path"] as? String ?? ""
-                    Divider()
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(path.isEmpty ? "Source itself" : path).font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                            Text(issue["reason"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if issue["excludable"] as? Bool == true {
-                            Menu("Exclude") {
-                                Button("This Entry") { excludeIssue(id, scan: checkID, path: path) }
-                                let folders = enclosingFolders(path)
-                                if !folders.isEmpty {
-                                    Divider()
-                                    ForEach(folders, id: \.self) { folder in
-                                        Button("Folder: \(folder)") { excludeIssue(id, scan: checkID, path: path, folder: folder) }
-                                    }
-                                }
-                            }.fixedSize()
-                        }
-                    }
-                }
-                if count > issues.count {
-                    Text("Showing \(issues.count) of \(count) issues. Check again after resolving these entries.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if blockers == 0 && enabled {
-                    Divider()
-                    Text("A compressed backup can preserve these symbolic links. It keeps your source and existing Dropbox files in place.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Create Compressed Backup…") { plan(id, ["kind":"compressed_backup"]) }
-                } else if blockers > 0 {
-                    Text("Make offline entries available or exclude unsupported entries before creating a backup.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
             }
         }
         .padding(12)
@@ -795,32 +1058,11 @@ struct DesktopView: View {
         .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
     }
 
-    /// Return relative enclosing folders, from broadest to most specific.
-    private func enclosingFolders(_ path: String) -> [String] {
-        let parts = path.split(separator: "/")
-        return parts.indices.dropFirst().map { parts.prefix($0).joined(separator: "/") }
-    }
-
-    /// Offer a shortcut when an issue belongs to a JavaScript dependency folder.
-    private func dependencyFolder(in issues: [Record]) -> (folder: String, path: String)? {
-        for issue in issues where issue["excludable"] as? Bool == true {
-            if let path = issue["path"] as? String,
-               let folder = enclosingFolders(path).first(where: { $0.split(separator: "/").last == "node_modules" }) {
-                return (folder, path)
-            }
-        }
-        return nil
-    }
-
-    /// Confirm the exclusion scope before saving it and checking the source again.
-    private func excludeIssue(_ id: String, scan: Int, path: String, folder: String? = nil) {
-        let message = folder.map { "All files and folders inside \($0)/ will be skipped by future backups of this item." }
-            ?? "\(path) will be skipped by future backups of this item."
-        confirm(folder == nil ? "Exclude this entry?" : "Exclude this folder?", message, "Add to Exclusions") {
-            var request: Record = ["command":"exclude_path", "id":id, "scan":scan, "path":path]
-            if let folder { request["folder"] = folder }
-            model.send([request, ["command":"queue", "id":id, "action":["kind":"preflight"]]])
-        }
+    /// Save a confirmed exclusion and check the updated source policy.
+    private func excludeIssue(_ review: SourceIssuesReview, _ selection: SourceIssueExclusion) {
+        var request: Record = ["command":"exclude_path", "id":review.item, "scan":review.id, "path":selection.path]
+        if let folder = selection.folder { request["folder"] = folder }
+        model.send([request, ["command":"queue", "id":review.item, "action":["kind":"preflight"]]])
     }
 
     private var activity: some View {
@@ -887,8 +1129,9 @@ struct DesktopView: View {
 
     private var settings: some View {
         SettingsWorkspace(original: model.status["preferences"] as? Record ?? [:],
-                          available: !model.status.isEmpty) { category in
+                          available: model.connection == .connected) { category in
             settingsActions(category)
+                .disabled(model.connection != .connected && category != .service && category != .diagnostics)
         } save: { value, onFailure, completion in
             model.send([["command":"preferences","value":value]], onFailure: onFailure) { _ in completion() }
         }
@@ -923,6 +1166,7 @@ struct DesktopView: View {
             SwiftUI.Section {
                 let paused = model.status["paused"] as? Bool ?? false
                 Button(paused ? "Resume Queue" : "Pause Queue") { model.send([["command":"pause", "paused":!paused]]) }
+                    .disabled(model.connection != .connected)
                 if model.status["battery_paused"] as? Bool == true {
                     Label("Processing paused on battery", systemImage: "battery.50")
                 }
@@ -992,11 +1236,11 @@ struct DesktopView: View {
 
     /// Resolve the selected path against fresh registrations before opening an existing workflow.
     private func acceptFinderSelection(_ selection: FinderSelection, status: Record) {
-        guard !status.isEmpty else { return }
+        guard model.connection == .connected, !status.isEmpty else { return }
         DispatchQueue.main.async {
-            guard desktop.finderSelection?.id == selection.id else { return }
+            guard model.connection == .connected, desktop.finderSelection?.id == selection.id else { return }
             desktop.finderSelection = nil
-            guard draft == nil, operationReview == nil, pathEntry == nil, recovery == nil else {
+            guard draft == nil, operationReview == nil, sourceIssuesReview == nil, pathEntry == nil, recovery == nil else {
                 model.error = "Finish the current DropBoxMate review, then try the Finder action again."
                 return
             }
@@ -1007,7 +1251,7 @@ struct DesktopView: View {
             }
             model.send([["command": "list"]]) { response in
                 guard let rows = response as? [Record] else { return }
-                let path = finderPath(selection.url)
+                let path = storagePath(selection.url)
                 let row = rows.first { row in
                     guard let entry = row["status"] as? Record else { return false }
                     let item = row["item"] as? Record
@@ -1023,7 +1267,7 @@ struct DesktopView: View {
                         return source
                     }
                     return [localPath, entry["dropbox_path"] as? String].compactMap { $0 }.contains { value in
-                        finderPath(URL(fileURLWithPath: value)) == path
+                        storagePath(URL(fileURLWithPath: value)) == path
                     }
                 }
                 section = .storage
@@ -1055,12 +1299,41 @@ struct DesktopView: View {
     }
 
     /// Match the macOS system aliases normalised by the storage engine.
-    private func finderPath(_ url: URL) -> String {
+    private func storagePath(_ url: URL) -> String {
         let path = url.standardizedFileURL.path
         for alias in ["/tmp", "/var", "/etc"] where path == alias || path.hasPrefix(alias + "/") {
             return "/private" + path
         }
         return path
+    }
+
+    /// Keep the selected relative path after confirming that a different root spelling names the same directory.
+    private func dropboxRelativePath(_ path: String, root: String) -> String? {
+        let prefix = root + "/"
+        if path.hasPrefix(prefix) {
+            return String(path.dropFirst(prefix.count))
+        }
+
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+        let sourceParts = URL(fileURLWithPath: path).pathComponents
+        let rootParts = rootURL.pathComponents
+        guard sourceParts.count > rootParts.count,
+              zip(sourceParts, rootParts).allSatisfy({ $0.0.caseInsensitiveCompare($0.1) == .orderedSame })
+        else { return nil }
+
+        let files = FileManager.default
+        var candidateRoot = URL(fileURLWithPath: "/", isDirectory: true)
+        // Inspect each component before continuing so an ancestor symlink cannot stand in for the configured root.
+        for component in sourceParts.prefix(rootParts.count).dropFirst() {
+            candidateRoot.appendPathComponent(component, isDirectory: true)
+            guard let attributes = try? files.attributesOfItem(atPath: candidateRoot.path),
+                  attributes[.type] as? FileAttributeType == .typeDirectory
+            else { return nil }
+        }
+        var relationship = FileManager.URLRelationship.other
+        guard (try? files.getRelationship(&relationship, ofDirectoryAt: rootURL, toItemAt: candidateRoot)) != nil,
+              relationship == .same else { return nil }
+        return sourceParts.dropFirst(rootParts.count).joined(separator: "/")
     }
 
     /// Use the same source checks and confirmation from Finder and Managed Storage.
@@ -1072,12 +1345,12 @@ struct DesktopView: View {
     /// Prepare a storage draft from the native picker, manual path or drag and drop.
     private func begin(_ url: URL) {
         guard let root = environment?["dropbox"] as? String else { section = .settings; return }
-        let path = url.standardizedFileURL.path
+        let path = storagePath(url)
         let name = url.lastPathComponent
-        let inside = path.hasPrefix(root + "/")
+        let relative = dropboxRelativePath(path, root: root)
         let defaults = model.status["preferences"] as? Record ?? [:]
-        var value = Draft(path: path, name: name, destination: inside ? String(path.dropFirst(root.count + 1)) : name,
-                          mode: inside ? "reference" : "backup")
+        var value = Draft(path: path, name: name, destination: relative ?? name,
+                          mode: relative == nil ? "backup" : "reference")
         value.deletion = defaults["default_deletion"] as? String ?? "preserve"
         value.retentionDays = String(defaults["default_retention_days"] as? Int ?? 30)
         value.exclusions = (defaults["default_exclusions"] as? [String] ?? []).joined(separator: ", ")
@@ -1109,17 +1382,20 @@ struct DesktopView: View {
             let interval = ["hourly":3600,"daily":86400,"weekly":604800][draft.schedule] ?? Int(draft.seconds) ?? 0
             let schedule: Record = ["hourly","daily","weekly","interval"].contains(draft.schedule)
                 ? ["kind":"interval", "seconds":interval, "catch_up":draft.catchUp] : ["kind":draft.schedule]
-            let exclusions = draft.exclusions == draft.originalExclusions.joined(separator: ",")
-                ? draft.originalExclusions
-                : draft.exclusions.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             let item: Record = ["id":draft.id, "name":draft.name, "source":draft.mode == "reference" ? NSNull() as Any : draft.path,
                                  "destination":draft.destination, "mode":draft.mode, "schedule":schedule, "deletion":draft.deletion,
                                  "notifications":draft.notifications,
                                  "retention_seconds":min(max(Int(draft.retentionDays) ?? 30, 1), 36500) * 86400,
-                                 "exclusions":exclusions]
-            let check = !draft.editing && ["backup", "sync", "archive"].contains(draft.mode)
+                                 "exclusions":draft.exclusionPatterns]
+            let check = draft.checksSourceBeforeFirstRun
+            if check && draft.schedule != "manual" && model.status["first_run_review"] as? Bool != true {
+                onFailure("Restart the DropBoxMate background service from this installation, then try again.")
+                return
+            }
             let requests: [Record] = draft.editing ? [["command":"update_item","item":item]] :
-                [["command":"add", "item":item], ["command":"queue", "id":draft.id, "action":["kind":check ? "preflight" : "reconcile"]]]
+                [["command":"add", "item":item, "review_first":true],
+                 ["command":"queue", "id":draft.id, "action":["kind":check ? "preflight" : "reconcile"],
+                  "first_run_confirmed":!check]]
             model.send(requests, onFailure: onFailure) { result in
                 self.draft = nil
                 self.model.selected = draft.id
@@ -1155,7 +1431,8 @@ struct DesktopView: View {
                 confirmsUpload: action["kind"] as? String == "commit_archive"
             ) {
                 operationReview = nil
-                model.send([["command":"queue", "id":id, "action":action]])
+                model.send([["command":"queue", "id":id, "action":action,
+                             "first_run_confirmed":action["kind"] as? String == "reconcile"]])
             }
         }
     }
@@ -1223,7 +1500,7 @@ private struct ActivityEntry: Identifiable {
     }
 }
 
-/// Browse the most recent operations with sortable columns and text and status filters.
+/// Browse pending and recent operations with sortable columns and text and status filters.
 private struct ActivityWorkspace: View {
     let entries: [ActivityEntry]
     let manage: () -> Void
@@ -1311,7 +1588,7 @@ private struct ActivityWorkspace: View {
             }
             Divider()
             HStack {
-                Text("\(rows.count) of \(entries.count) recent operations")
+                Text("\(rows.count) of \(entries.count) operations")
                 Spacer()
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 8)
         }
@@ -1988,7 +2265,8 @@ struct SetupView: View {
     private let symbols = ["backup":"arrow.up.doc", "sync":"arrow.triangle.2.circlepath",
                            "linked":"link", "archive":"archivebox", "reference":"cloud"]
     private let summaries = ["backup":"Keep a copy of local changes.", "sync":"Keep both locations in sync.",
-                             "linked":"Work from one managed location.", "archive":"Store a verified archive.",
+                             "linked":"Link the original path to Dropbox. Keep a recovery copy.",
+                             "archive":"Remove the original only after you confirm the Dropbox upload.",
                              "reference":"Use an existing Dropbox item."]
     private let deletionRules = ["preserve":"Preserve Dropbox copies", "recover":"Move to Recovery",
                                  "retain":"Retain, then move to Recovery", "mirror":"Mirror deletions"]
@@ -2000,7 +2278,10 @@ struct SetupView: View {
         case "backup": return "Keep the original and copy changes into Dropbox."
         case "sync": return "Maintain both copies and preserve independently changed versions for review."
         case "linked": return "Replace the original path with a symbolic link after verifying the copy. Keep a retained original for recovery."
-        case "archive": return "Keep the original until you confirm Dropbox has uploaded the verified archive."
+        case "archive":
+            return value.exclusionPatterns.isEmpty
+                ? "Keep the original until you confirm Dropbox has uploaded the verified archive."
+                : "Keep the original because this policy excludes some entries from the archive."
         default: return "Register this Dropbox location so you can restore copies when needed."
         }
     }
@@ -2017,10 +2298,20 @@ struct SetupView: View {
         value.mode == "backup" && value.deletion == "retain" && !(1...36500).contains(Int(value.retentionDays) ?? 0)
             ? "Enter between 1 and 36,500 days." : nil
     }
+    private var exclusionIssue: String? {
+        value.mode == "linked" && !value.exclusionPatterns.isEmpty
+            ? "Linked Storage requires every file. Clear the exclusion patterns under Scheduling and file rules."
+            : nil
+    }
     private var valid: Bool {
-        [nameIssue, destinationIssue, intervalIssue, retentionIssue].allSatisfy { $0 == nil }
+        [nameIssue, destinationIssue, intervalIssue, retentionIssue, exclusionIssue].allSatisfy { $0 == nil }
     }
     private var policySymbol: String { symbols[value.mode] ?? "folder" }
+    private var primaryActionTitle: String {
+        if !value.preview { return "Review Policy" }
+        if value.editing { return "Save Changes" }
+        return value.checksSourceBeforeFirstRun ? "Add and Check Source" : "Confirm and Queue"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2050,7 +2341,7 @@ struct SetupView: View {
                 }.keyboardShortcut(.cancelAction).disabled(saving)
                 Spacer()
                 if saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
-                Button(value.preview ? (value.editing ? "Save Changes" : "Confirm and Queue") : "Review Policy") {
+                Button(primaryActionTitle) {
                     if value.preview {
                         saving = true
                         failure = nil
@@ -2080,6 +2371,10 @@ struct SetupView: View {
             } else {
                 Label(names[value.mode] ?? value.mode, systemImage: policySymbol)
                     .font(.headline).foregroundStyle(Brand.accent)
+            }
+            if let exclusionIssue {
+                Label(exclusionIssue, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(alignment: .top, spacing: 12) {
                 LabelledField(title: "Name", placeholder: "Design files", text: $value.name, issue: nameIssue)

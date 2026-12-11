@@ -25,7 +25,10 @@ pub enum Request {
         value: Preferences,
     },
     List,
+    RecoveryFolder { id: String },
     Jobs,
+    /// Combine the desktop's read-only dashboard requests.
+    Dashboard { selected: Option<String> },
     JobDetails {
         job: i64,
     },
@@ -48,6 +51,9 @@ pub enum Request {
     },
     Add {
         item: Item,
+        /// Hold the first run for review when true, or start continuous monitoring when false.
+        /// Omit to keep legacy registration behaviour.
+        review_first: Option<bool>,
     },
     Enable {
         id: String,
@@ -64,6 +70,9 @@ pub enum Request {
     Queue {
         id: String,
         action: Action,
+        /// Explicit approval for a first run that was registered for review.
+        #[serde(default)]
+        first_run_confirmed: bool,
     },
     Pause {
         paused: bool,

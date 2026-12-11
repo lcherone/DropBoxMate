@@ -33,9 +33,9 @@
 
 Run on demand, on a schedule or continuously. Continuous backups batch filesystem changes, so active projects can stay backed up as you work. Use exclusion patterns for build output, caches or dependency folders.
 
-**Check Source** spots symbolic links and offline files before you commit to a regular run. From the results, exclude a single entry or an enclosing folder and check again. If the links belong in your backup, create a one-off compressed snapshot that preserves them.
+**Check Source** spots symbolic links and offline files before you commit to a regular run. Choose **Review Issues…** to see the affected paths, exclude an entry or folder, and check again. If the links belong in your backup, create a one-off compressed snapshot that preserves them.
 
-![Managed Storage showing one source issue in Studio Site and a shortcut to exclude its node_modules folder](docs/assets/screenshots/source-check.webp)
+![Source issue review showing a symbolic link, an Exclude menu and the option to create a compressed backup](docs/assets/screenshots/source-check.webp)
 
 ## See what ran and what changed
 
@@ -47,12 +47,12 @@ The background service can keep working after you close the window. Use the menu
 
 ## Watch a backup
 
-Pick a folder, choose **Backup**, and review the destination and rules before queuing the job.
+Pick a folder and choose **Backup**. Select **Review Policy**, then **Add and Check Source**. When the check passes, choose **Queue Operation** and look for **Completed** in **Activity**.
 
 <details>
-<summary>Play the backup walkthrough from an earlier build</summary>
+<summary>Play the backup walkthrough</summary>
 
-![Recorded DropBoxMate walkthrough showing policy selection, review and the completed job in Activity](docs/assets/demos/backup-walkthrough.gif)
+![DropBoxMate showing Backup selection, both confirmations and the completed backup in Activity](docs/assets/demos/backup-walkthrough.gif)
 
 </details>
 
