@@ -2196,12 +2196,12 @@ impl Engine {
 
     /// Return the tree roots required by continuous policies with valid paths.
     pub fn watch_roots(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut monitored = self.items()?.into_iter().filter(Managed::watches_changes).peekable();
+        if monitored.peek().is_some() {
+            self.root()?;
+        }
         let mut roots = BTreeSet::new();
-        for managed in self
-            .items()?
-            .into_iter()
-            .filter(Managed::watches_changes)
-        {
+        for managed in monitored {
             let Ok((source, destination)) = self.paths(&managed) else {
                 continue;
             };

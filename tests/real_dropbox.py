@@ -493,7 +493,9 @@ def main():
             assert call(state_a, "update_item", item=definition)["item"]["name"] == "Volume policy edited"
             print("PASS 512-file tree, 256 MiB sparse file, hard links, extended attributes and policy edits", flush=True)
 
-            watch = directory("watch")
+            watch_volume = directory("watch-volume")
+            watch = watch_volume / "watch"
+            watch.mkdir()
             put(watch / "first", "watch")
             watch_id = str(uuid.uuid4())
             watch_item = dict(id=watch_id, name="watch", source=str(watch), destination="watch",
@@ -539,6 +541,37 @@ def main():
             wait(lambda: (root / "Managed/watch/change").read_text() == "incremental watcher",
                  "watcher did not reconcile the modified file")
             assert any(row["action"]["kind"] == "incremental" for row in call(state_a, "jobs"))
+            detached_volume = local / "detached-watch-volume"
+            watch_volume.rename(detached_volume)
+            time.sleep(3)
+            put(detached_volume / "watch/change", "edited while volume was absent")
+            detached_volume.rename(watch_volume)
+            wait(lambda: (root / "Managed/watch/change").read_text() == "edited while volume was absent",
+                 "restored continuous watch did not catch up")
+            temporary_dropbox = directory("temporary-provider")
+            provider_source = directory("provider-watch")
+            put(provider_source / "file", "before provider outage")
+            provider_state = local / "provider"
+            provider_service = start(provider_state)
+            call(provider_state, "configure", dropbox=str(temporary_dropbox), namespace="DropBoxMate")
+            call(provider_state, "add", review_first=False, item=dict(
+                id=str(uuid.uuid4()), name="Provider Watch", source=str(provider_source),
+                destination="provider-watch", mode="backup", schedule={"kind": "continuous"},
+            ))
+            provider_copy = temporary_dropbox / "DropBoxMate/Managed/provider-watch/file"
+            wait(provider_copy.is_file, "continuous provider test did not begin")
+            detached_provider = local / "detached-provider"
+            temporary_dropbox.rename(detached_provider)
+            try:
+                time.sleep(3)
+                put(provider_source / "file", "edited while Dropbox was absent")
+                time.sleep(1)
+            finally:
+                detached_provider.rename(temporary_dropbox)
+            wait(lambda: provider_copy.read_text() == "edited while Dropbox was absent",
+                 "restored Dropbox directory did not catch up")
+            provider_service.terminate()
+            provider_service.wait(timeout=5)
             legacy_source = directory("legacy-continuous")
             put(legacy_source / "existing", "older client")
             legacy_id = add("legacy-continuous", "backup", legacy_source, schedule={"kind": "continuous"})

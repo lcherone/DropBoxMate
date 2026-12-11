@@ -8,7 +8,7 @@ use dropboxmate::{
 };
 use notify::{Event, RecursiveMode, Watcher};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
@@ -143,6 +143,7 @@ fn main() -> Result<()> {
         idle.insert(index);
     }
     let mut watched = BTreeSet::new();
+    let mut watch_coverage = BTreeMap::new();
     let mut events = BTreeSet::<PathBuf>::new();
     let mut next_watch = Instant::now();
     let mut last_event = Instant::now();
@@ -162,16 +163,22 @@ fn main() -> Result<()> {
             if let Err(error) = engine.schedule(schedule_floor, false) {
                 eprintln!("{error:#}");
             }
-            if let Ok(roots) = engine.watch_roots() {
-                let roots = roots
+            if let Ok(paths) = engine.watch_roots() {
+                let paths = paths
                     .into_iter()
                     .filter_map(|path| {
-                        if path.is_dir() {
-                            Some(path)
+                        let metadata = path.metadata().ok();
+                        let watch = if metadata.as_ref().is_some_and(|entry| entry.is_dir()) {
+                            path.clone()
                         } else {
-                            path.parent().map(PathBuf::from)
-                        }
+                            path.parent()?.to_path_buf()
+                        };
+                        Some((path, (watch, metadata.is_some())))
                     })
+                    .collect::<BTreeMap<_, _>>();
+                let roots = paths
+                    .values()
+                    .map(|(watch, _)| watch.clone())
                     .collect::<BTreeSet<_>>();
                 for path in watched.difference(&roots) {
                     let _ = watcher.unwatch(path);
@@ -186,6 +193,19 @@ fn main() -> Result<()> {
                     }
                 }
                 watched = active;
+                watch_coverage.retain(|path, _| paths.contains_key(path));
+                for (path, (watch, present)) in paths {
+                    // A sync destination may not exist until its first reconciliation.
+                    if !present && !watch_coverage.contains_key(&path) {
+                        continue;
+                    }
+                    let covered = present && watched.contains(&watch);
+                    if watch_coverage.insert(path.clone(), covered) == Some(false) && covered {
+                        events.insert(path);
+                    }
+                }
+            } else {
+                watch_coverage.values_mut().for_each(|covered| *covered = false);
             }
             next_watch = Instant::now() + Duration::from_secs(2);
         }
