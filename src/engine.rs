@@ -6,7 +6,7 @@ mod files;
 use crate::{
     Action, Deletion, Item, Mode, Preferences, Resolution, Schedule, expand_path, protocol::Request,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -1681,7 +1681,7 @@ impl Engine {
     fn release_archive(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let retained = source.with_file_name(format!(".dropboxmate-archive-{}", managed.item.id));
         let id = &managed.item.id;
-        let remote = files::scan(destination, &GlobSet::empty())?;
+        let remote = self.scan(destination, &GlobSet::empty())?;
         let approval: Option<String> = self
             .db
             .query_row(
@@ -1695,16 +1695,21 @@ impl Engine {
                 !retained.exists(),
                 "An earlier archive is retained for recovery"
             );
-            let entries = files::scan(source, &GlobSet::empty())?;
+            let entries = self.scan(source, &GlobSet::empty())?;
             ensure!(remote == entries, "Archive differs from original");
+            self.checkpoint()?;
             self.db.execute(
                 "INSERT OR REPLACE INTO archive_release VALUES (?1,?2)",
                 params![id, serde_json::to_string(&entries)?],
             )?;
             files::publish_new(source, &retained)?;
-            if !files::scan(&retained, &GlobSet::empty()).is_ok_and(|current| current == entries) {
+            let verified = self.scan(&retained, &GlobSet::empty()).and_then(|current| {
+                ensure!(current == entries, "Original changed while preparing release");
+                self.checkpoint()
+            });
+            if let Err(error) = verified {
                 files::publish_new(&retained, source)?;
-                bail!("Original changed while preparing release");
+                return Err(error);
             }
         } else {
             let approved: Inventory = serde_json::from_str(
@@ -1717,12 +1722,13 @@ impl Engine {
             );
             if retained.exists() {
                 ensure!(
-                    files::scan(&retained, &GlobSet::empty())?
+                    self.scan(&retained, &GlobSet::empty())?
                         .iter()
                         .all(|(path, digest)| approved.get(path) == Some(digest)),
                     "Interrupted release retained files that differ from the approved archive"
                 );
             }
+            self.checkpoint()?;
         }
         if retained.is_dir() {
             fs::remove_dir_all(retained)?;
@@ -2878,6 +2884,43 @@ mod tests {
             assert!(!storage_paths_overlap(&link, &original));
             Ok(())
         })();
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Stop a cancelled archive verification without staging or removing the original.
+    #[test]
+    fn cancelled_archive_release_preserves_original() -> Result<()> {
+        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let source = fixture.join("original");
+            let archive = fixture.join("archive");
+            fs::write(&source, "same content")?;
+            fs::write(&archive, "same content")?;
+            let id = Uuid::new_v4().to_string();
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":id, "name":"Archive", "source":source, "destination":"Archive", "mode":"archive"
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: now(),
+            };
+            let job = engine.enqueue(&id, &Action::CommitArchive { cloud_confirmed: true })?;
+            engine
+                .db
+                .execute("UPDATE jobs SET state='cancelling' WHERE id=?1", [job])?;
+            engine.active.set(Some(job));
+            let error = engine.release_archive(&managed, &source, &archive).unwrap_err();
+            assert!(error.to_string().contains("Cancelled"));
+            assert_eq!(fs::read(&source)?, b"same content");
+            assert_eq!(fs::read(&archive)?, b"same content");
+            assert!(!fixture.join(format!(".dropboxmate-archive-{id}")).exists());
+            Ok(())
+        })();
+        drop(engine);
         fs::remove_dir_all(fixture)?;
         result
     }
