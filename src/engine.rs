@@ -1753,25 +1753,86 @@ impl Engine {
         Ok(())
     }
 
-    fn unlink(&self, source: &Path, destination: &Path) -> Result<()> {
+    /// Replace a managed link with verified files and preserve the held entry across retries.
+    fn unlink(&self, id: &str, source: &Path, destination: &Path) -> Result<()> {
+        let parent = source.parent().context("Source link has no parent folder")?;
+        files::checked(parent)?;
+        let held = source.with_file_name(format!(".dropboxmate-link-{id}"));
+        let interrupted = match fs::symlink_metadata(&held) {
+            Ok(_) => {
+                ensure!(
+                    fs::symlink_metadata(source)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        && fs::read_link(&held).ok().as_deref() == Some(destination),
+                    "An earlier reversal left an original at {}. Check both paths before retrying.",
+                    held.display()
+                );
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
         ensure!(
-            fs::read_link(source)? == destination,
+            interrupted || fs::read_link(source).ok().as_deref() == Some(destination),
             "Source is not the expected link"
         );
-        let stage = source.with_file_name(format!(".dropboxmate-unlink-{}", Uuid::new_v4()));
+        let stage = source.with_file_name(format!(".dropboxmate-unlink-{id}-{}", Uuid::new_v4()));
         self.restore(destination, &stage)?;
-        ensure!(
-            fs::read_link(source)? == destination,
-            "Source link changed during restore"
-        );
-        fs::rename(&stage, source).or_else(|_| {
-            fs::remove_file(source)?;
-            fs::rename(&stage, source).or_else(|error| {
-                let _ = symlink(destination, source);
-                Err(error)
-            })
-        })?;
-        Ok(())
+        let staged = fs::symlink_metadata(&stage)?;
+        let staged_identity = (staged.dev(), staged.ino());
+        let result = (|| {
+            self.checkpoint()?;
+            files::checked(&stage)?;
+            let current = fs::symlink_metadata(&stage)?;
+            ensure!(
+                (current.dev(), current.ino()) == staged_identity,
+                "Staged restore changed before publication"
+            );
+            if !interrupted {
+                ensure!(
+                    fs::read_link(source).ok().as_deref() == Some(destination),
+                    "Source link changed during restore"
+                );
+                files::publish_new(source, &held)?;
+            }
+            let publish = (|| {
+                ensure!(
+                    fs::read_link(&held).ok().as_deref() == Some(destination),
+                    "Source link changed during restore"
+                );
+                files::publish_new(&stage, source)
+            })();
+            if let Err(error) = publish {
+                if interrupted {
+                    return Err(error).with_context(|| {
+                        format!("An earlier reversal left an original at {}", held.display())
+                    });
+                }
+                files::publish_new(&held, source).with_context(|| {
+                    format!(
+                        "Could not return the original from {} to {}",
+                        held.display(),
+                        source.display()
+                    )
+                })?;
+                return Err(error);
+            }
+            if fs::read_link(&held).ok().as_deref() == Some(destination) {
+                let _ = fs::remove_file(held);
+            }
+            Ok(())
+        })();
+        if result.is_err()
+            && let Ok(current) = fs::symlink_metadata(&stage)
+            && (current.dev(), current.ino()) == staged_identity
+        {
+            if current.is_dir() {
+                let _ = fs::remove_dir_all(&stage);
+            } else {
+                let _ = fs::remove_file(&stage);
+            }
+        }
+        result
     }
 
     /// Release the original only after recording the exact inventory approved by the user.
@@ -2097,7 +2158,7 @@ impl Engine {
             Action::Unlink => {
                 ensure!(managed.item.mode == Mode::Linked, "Item is not linked");
                 self.ensure_current_revision()?;
-                self.unlink(local()?, &destination)?;
+                self.unlink(&managed.item.id, local()?, &destination)?;
                 managed.item.mode = Mode::Backup;
                 managed.enabled = false;
                 self.save(managed)?;
@@ -2143,7 +2204,7 @@ impl Engine {
                     fs::remove_file(local()?)?;
                 } else if restore_original {
                     if managed.item.mode == Mode::Linked {
-                        self.unlink(local()?, &destination)?;
+                        self.unlink(&managed.item.id, local()?, &destination)?;
                     } else {
                         self.restore(&destination, local()?)?;
                     }
@@ -2168,7 +2229,7 @@ impl Engine {
                 let (_, target) = self.paths(&proposal)?;
                 self.ensure_current_revision()?;
                 if previous == Mode::Linked {
-                    self.unlink(source, &destination)?;
+                    self.unlink(&managed.item.id, source, &destination)?;
                 }
                 if previous == Mode::Archive && !source.exists() {
                     self.restore(&destination, source)?;
@@ -3329,6 +3390,63 @@ mod tests {
             assert_eq!(fs::read(&source)?, b"original data");
             assert_eq!(fs::read(&destination)?, b"original data");
             assert!(!fixture.join(".dropboxmate-original-linked").exists());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Resume publication from an exact held link and keep ambiguous occupied paths intact.
+    #[test]
+    fn linked_reversal_recovers_a_held_link_without_overwriting() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let source = fixture.join("original");
+            let dropbox = fixture.join("dropbox");
+            let destination = dropbox.join("managed");
+            let held = fixture.join(".dropboxmate-link-item");
+            let stage = fixture.join(".dropboxmate-unlink-item");
+            fs::create_dir(&dropbox)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            fs::write(&destination, b"managed content")?;
+            fs::write(&stage, b"ambiguous older stage")?;
+            fs::write(&source, b"new user content")?;
+            symlink(&destination, &held)?;
+
+            let held_path = held.to_string_lossy();
+            let occupied = engine.unlink("item", &source, &destination).unwrap_err();
+            assert!(occupied.to_string().contains(held_path.as_ref()));
+            assert_eq!(fs::read(&source)?, b"new user content");
+            assert_eq!(fs::read_link(&held)?, destination);
+            assert_eq!(fs::read(&stage)?, b"ambiguous older stage");
+
+            let preserved = fixture.join("saved-user-content");
+            fs::rename(&source, &preserved)?;
+            fs::remove_file(&held)?;
+            fs::write(&held, b"unexpected original")?;
+            let unexpected = engine.unlink("item", &source, &destination).unwrap_err();
+            assert!(unexpected.to_string().contains(held_path.as_ref()));
+            assert!(!source.exists());
+            assert_eq!(fs::read(&held)?, b"unexpected original");
+
+            fs::remove_file(&held)?;
+            symlink(&destination, &held)?;
+            engine.unlink("item", &source, &destination)?;
+            assert_eq!(fs::read(&source)?, b"managed content");
+            assert_eq!(fs::read(&preserved)?, b"new user content");
+            assert!(!fs::symlink_metadata(&source)?.is_symlink());
+            assert!(fs::symlink_metadata(&held).is_err());
+            assert_eq!(fs::read(&stage)?, b"ambiguous older stage");
             Ok(())
         })();
         drop(engine);
