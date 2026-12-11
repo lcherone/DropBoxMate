@@ -11,6 +11,11 @@ enum Brand {
             ? NSColor(srgbRed: 169/255, green: 243/255, blue: 203/255, alpha: 1)
             : NSColor(srgbRed: 23/255, green: 98/255, blue: 76/255, alpha: 1)
     })
+    static let warning = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 255/255, green: 180/255, blue: 94/255, alpha: 1)
+            : NSColor(srgbRed: 133/255, green: 67/255, blue: 0, alpha: 1)
+    })
 
     /// Use a softer surface around forms while keeping native text contrast.
     static func canvas(_ scheme: ColorScheme) -> Color {

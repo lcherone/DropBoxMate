@@ -556,7 +556,7 @@ private struct OperationReviewSheet: View {
                     .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
                     if review.confirmsUpload {
                         Label("Confirm that Dropbox shows the upload has completed.", systemImage: "exclamationmark.triangle")
-                            .font(.callout).foregroundStyle(.orange)
+                            .font(.callout).foregroundStyle(Brand.warning)
                     }
                     if let blockedMessage {
                         Label(blockedMessage, systemImage: "exclamationmark.icloud")
@@ -1140,9 +1140,9 @@ struct DesktopView: View {
                     Text("Checking source…")
                 } else if let count, count > 0 {
                     Label(count == 1 ? "1 source issue" : "\(count) source issues", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Brand.warning)
                 } else if needsReview {
-                    Label("Last run failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Label("Last run failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(Brand.warning)
                 } else if count == 0 {
                     Label("No unsupported or offline entries found", systemImage: "checkmark.circle").foregroundStyle(Brand.accent)
                 } else {
@@ -1651,7 +1651,7 @@ private struct ActivityEntry: Identifiable {
         switch state {
         case "completed", "running": return Brand.accent
         case "failed": return .red
-        case "recovery_required", "paused": return .orange
+        case "recovery_required", "paused": return Brand.warning
         default: return .secondary
         }
     }
@@ -1708,7 +1708,7 @@ private struct ActivityWorkspace: View {
                     }.width(min: 85, ideal: 95)
                     TableColumn("Status", value: \.status) { entry in
                         Label(entry.status, systemImage: entry.statusSymbol)
-                            .foregroundStyle(entry.statusColor).lineLimit(1).help(entry.status)
+                            .foregroundStyle(entry.statusColor).lineLimit(2).help(entry.status)
                     }.width(min: 95, ideal: 123)
                     TableColumn("Queued", value: \.queued) { entry in
                         Text(Date(timeIntervalSince1970: entry.queued), format: .dateTime.month(.abbreviated).day().hour().minute())
