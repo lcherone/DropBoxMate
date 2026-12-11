@@ -2065,7 +2065,8 @@ struct SetupView: View {
     private let symbols = ["backup":"arrow.up.doc", "sync":"arrow.triangle.2.circlepath",
                            "linked":"link", "archive":"archivebox", "reference":"cloud"]
     private let summaries = ["backup":"Keep a copy of local changes.", "sync":"Keep both locations in sync.",
-                             "linked":"Work from one managed location.", "archive":"Store a verified archive.",
+                             "linked":"Link the original path to Dropbox. Keep a recovery copy.",
+                             "archive":"Remove the original only after you confirm the Dropbox upload.",
                              "reference":"Use an existing Dropbox item."]
     private let deletionRules = ["preserve":"Preserve Dropbox copies", "recover":"Move to Recovery",
                                  "retain":"Retain, then move to Recovery", "mirror":"Mirror deletions"]
