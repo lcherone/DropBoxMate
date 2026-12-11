@@ -434,6 +434,7 @@ private struct SourceIssueExclusion {
 /// Review source findings and select a recovery action without crowding the item panel.
 private struct SourceIssuesSheet: View {
     let review: SourceIssuesReview
+    let canModify: Bool
     let exclude: (SourceIssueExclusion) -> Void
     let compressedBackup: () -> Void
     let close: () -> Void
@@ -450,6 +451,7 @@ private struct SourceIssuesSheet: View {
                     if let dependency = dependencyExclusion() {
                         Button("Exclude node_modules Folder…") { exclusion = dependency }
                             .accessibilityHint(dependency.folder ?? "")
+                            .disabled(!canModify)
                     }
                     ForEach(review.issues.indices, id: \.self) { index in
                         if index > 0 { Divider() }
@@ -471,6 +473,7 @@ private struct SourceIssuesSheet: View {
             FormFooter {
                 if review.archiveBlockers == 0 && review.enabled {
                     Button("Create Compressed Backup…", action: compressedBackup)
+                        .disabled(!canModify)
                 }
                 Spacer()
                 Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
@@ -481,7 +484,7 @@ private struct SourceIssuesSheet: View {
         .alert(exclusion?.title ?? "Exclude this entry?", isPresented: Binding(
             get: { exclusion != nil }, set: { if !$0 { exclusion = nil } }
         ), presenting: exclusion) { selection in
-            Button("Add to Exclusions") { exclude(selection) }
+            Button("Add to Exclusions") { exclude(selection) }.disabled(!canModify)
             Button("Cancel", role: .cancel) {}
         } message: { selection in
             Text(selection.message)
@@ -508,7 +511,7 @@ private struct SourceIssuesSheet: View {
                             Button("Folder: \(folder)…") { exclusion = SourceIssueExclusion(path: path, folder: folder) }
                         }
                     }
-                }.fixedSize().accessibilityLabel("Exclude \(title)")
+                }.fixedSize().accessibilityLabel("Exclude \(title)").disabled(!canModify)
             }
         }
     }
@@ -534,6 +537,7 @@ private struct SourceIssuesSheet: View {
 /// A branded review sheet with selectable paths and a separate confirmation footer.
 private struct OperationReviewSheet: View {
     let review: OperationReview
+    let blockedMessage: String?
     let cancel: () -> Void
     @Environment(\.colorScheme) private var scheme
 
@@ -554,6 +558,10 @@ private struct OperationReviewSheet: View {
                         Label("Confirm that Dropbox shows the upload has completed.", systemImage: "exclamationmark.triangle")
                             .font(.callout).foregroundStyle(.orange)
                     }
+                    if let blockedMessage {
+                        Label(blockedMessage, systemImage: "exclamationmark.icloud")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }.padding(24)
             }
             FormFooter {
@@ -561,6 +569,7 @@ private struct OperationReviewSheet: View {
                 Spacer()
                 Button("Queue Operation", action: review.queue)
                     .buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
+                    .disabled(blockedMessage != nil)
             }
         }
         .frame(width: 590, height: 345)
@@ -604,6 +613,12 @@ struct DesktopView: View {
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let names = ["backup":"Backup", "sync":"Two-way Sync", "linked":"Linked Storage", "archive":"Cloud Archive", "reference":"Dropbox Reference"]
     private var environment: Record? { model.status["environment"] as? Record }
+    private var dropboxUnavailable: Bool { model.status["dropbox_available"] as? Bool == false }
+    private var storageAvailable: Bool { model.connection == .connected && !dropboxUnavailable }
+    private var dropboxReconnectMessage: String {
+        model.items.isEmpty ? "Reconnect the configured folder or choose a new one."
+            : "Reconnect Dropbox at the configured path to resume storage operations."
+    }
     @Environment(\.colorScheme) private var scheme
     private var preferredScheme: ColorScheme? {
         switch (model.status["preferences"] as? Record)?["appearance"] as? String {
@@ -672,7 +687,9 @@ struct DesktopView: View {
         .preferredColorScheme(preferredScheme)
         .sheet(item: $draft) { value in setup(value).preferredColorScheme(preferredScheme) }
         .sheet(item: $operationReview) { review in
-            OperationReviewSheet(review: review) { operationReview = nil }
+            OperationReviewSheet(review: review, blockedMessage: dropboxUnavailable ? dropboxReconnectMessage : nil) {
+                operationReview = nil
+            }
                 .preferredColorScheme(preferredScheme)
         }
         .sheet(item: $sourceIssuesReview, onDismiss: {
@@ -680,7 +697,7 @@ struct DesktopView: View {
             sourceIssuesCompletion = nil
             complete?()
         }) { review in
-            SourceIssuesSheet(review: review, exclude: { selection in
+            SourceIssuesSheet(review: review, canModify: storageAvailable, exclude: { selection in
                 sourceIssuesCompletion = { excludeIssue(review, selection) }
                 sourceIssuesReview = nil
             }, compressedBackup: {
@@ -770,12 +787,20 @@ struct DesktopView: View {
 
     private var storage: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if model.connection == .connected && dropboxUnavailable && !model.items.isEmpty {
+                dropboxBanner
+            }
             if model.status.isEmpty {
                 servicePage
             } else if environment == nil {
                 PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
                             message: "Select the local folder Dropbox already syncs on this Mac.") {
                     Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
+                }
+            } else if model.items.isEmpty && dropboxUnavailable {
+                PageMessage(title: "Dropbox folder unavailable", symbol: "exclamationmark.icloud",
+                            message: dropboxReconnectMessage) {
+                    Button("Storage Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty {
                 PageMessage(title: "Add your first item", symbol: "folder.badge.plus",
@@ -784,7 +809,7 @@ struct DesktopView: View {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
                             .buttonStyle(BrandPrimaryButton())
                         Button("Enter Path…", action: enterItemPath)
-                    }.disabled(model.connection != .connected)
+                    }.disabled(!storageAvailable)
                 }
             } else {
                 HStack(spacing: 10) {
@@ -813,7 +838,7 @@ struct DesktopView: View {
                         Button("Enter Path…", action: enterItemPath)
                     } label: { Label("Add Item", systemImage: "plus") }
                     .menuStyle(.borderedButton)
-                    .disabled(model.connection != .connected)
+                    .disabled(!storageAvailable)
                 }.padding(16).background(Brand.canvas(scheme))
                 overview.padding(.horizontal, 16).padding(.vertical, 10)
                 Divider()
@@ -852,12 +877,30 @@ struct DesktopView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
-            guard model.connection == .connected, let provider = providers.first else { return false }
+            guard storageAvailable, let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 if let url { DispatchQueue.main.async { begin(url) } }
             }
             return true
         }
+    }
+
+    /// Keep existing items visible when their configured Dropbox folder is unavailable.
+    private var dropboxBanner: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.icloud").foregroundStyle(Brand.accent).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Dropbox folder unavailable").font(.callout.weight(.semibold))
+                    Text(dropboxReconnectMessage).font(.callout).foregroundStyle(.secondary)
+                }.fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Storage Settings") { section = .settings }
+                    .fixedSize()
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            Divider()
+        }.background(Brand.canvas(scheme))
     }
 
     /// Start policy setup from a local path entered by the user.
@@ -1026,7 +1069,7 @@ struct DesktopView: View {
                         }
                     }
                 }.fixedSize()
-            }.disabled(model.connection != .connected)
+            }.disabled(!storageAvailable)
             if pendingPolicy(id) != nil {
                 HStack {
                     Label("Policy change pending", systemImage: "clock").foregroundStyle(.secondary)
@@ -1047,7 +1090,7 @@ struct DesktopView: View {
                                 plan(id, ["kind":"resolve", "path":path, "choice":choice])
                             }
                         }
-                    }
+                    }.disabled(!storageAvailable)
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1114,7 +1157,7 @@ struct DesktopView: View {
                     }
                 }
                 Button(check == nil ? "Check Source" : "Check Again") { checkSource(id, runIfClear: false) }
-                    .disabled(checking || model.connection != .connected)
+                    .disabled(checking || !storageAvailable)
             }.font(.callout.weight(.semibold))
             if let error = check?["error"] as? String, !checking {
                 Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -1220,7 +1263,13 @@ struct DesktopView: View {
         case .storage:
             Form {
             SwiftUI.Section("Dropbox") {
-                if let root = environment?["dropbox"] as? String { LabeledContent("Local folder", value: root) }
+                if let root = environment?["dropbox"] as? String {
+                    LabeledContent("Local folder", value: root).textSelection(.enabled)
+                    if dropboxUnavailable {
+                        Label("Dropbox folder unavailable", systemImage: "exclamationmark.icloud")
+                        Text(dropboxReconnectMessage).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
                 if let bytes = model.status["free_bytes"] as? Int64 {
                     LabeledContent("Free local space", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                 }
@@ -1228,13 +1277,18 @@ struct DesktopView: View {
                     Button("Use Detected Dropbox") { configure(URL(fileURLWithPath: root)) }.buttonStyle(BrandPrimaryButton())
                 }
                 Button("Choose Folder…") { choose(folder: true, then: configure) }
+                    .disabled(!model.items.isEmpty)
                 if let root = environment?["dropbox"] as? String, let namespace = environment?["namespace"] as? String {
                     LabeledContent("Managed directory", value: namespace)
                     Button("Change Managed Directory…") {
                         enter("Change managed directory", label: "Dropbox-relative directory", kind: .relative) { value in
                             model.send([["command":"configure","dropbox":root,"namespace":value]])
                         }
-                    }.disabled(!model.items.isEmpty)
+                    }.disabled(!model.items.isEmpty || dropboxUnavailable)
+                }
+                if !model.items.isEmpty {
+                    Text("The Dropbox folder and managed directory are fixed while this Mac has managed items.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
@@ -1344,6 +1398,11 @@ struct DesktopView: View {
                 model.error = "Choose your Dropbox folder in Settings, then try the Finder action again."
                 return
             }
+            guard !dropboxUnavailable else {
+                section = .storage
+                model.error = dropboxReconnectMessage
+                return
+            }
             model.send([["command": "list"]]) { response in
                 guard let rows = response as? [Record] else { return }
                 let path = storagePath(selection.url)
@@ -1440,6 +1499,7 @@ struct DesktopView: View {
     /// Prepare a storage draft from the native picker, manual path or drag and drop.
     private func begin(_ url: URL) {
         guard let root = environment?["dropbox"] as? String else { section = .settings; return }
+        guard !dropboxUnavailable else { model.error = dropboxReconnectMessage; return }
         let path = storagePath(url)
         let name = url.lastPathComponent
         let relative = dropboxRelativePath(path, root: root)
@@ -1474,6 +1534,7 @@ struct DesktopView: View {
     /// Present the draft and explicit confirmation before registration.
     private func setup(_ value: Draft) -> some View {
         SetupView(value: value, names: names) { draft, onFailure in
+            guard !dropboxUnavailable else { onFailure(dropboxReconnectMessage); return }
             let interval = ["hourly":3600,"daily":86400,"weekly":604800][draft.schedule] ?? Int(draft.seconds) ?? 0
             let schedule: Record = ["hourly","daily","weekly","interval"].contains(draft.schedule)
                 ? ["kind":"interval", "seconds":interval, "catch_up":draft.catchUp] : ["kind":draft.schedule]
@@ -1508,6 +1569,7 @@ struct DesktopView: View {
 
     /// Review the service plan before queueing it.
     private func plan(_ id: String, _ action: Record) {
+        guard !dropboxUnavailable else { model.error = dropboxReconnectMessage; return }
         model.send([["command":"plan", "id":id, "action":action]]) { result in
             let plan = result as? Record ?? [:]
             if plan["target_exists"] as? Bool == true {

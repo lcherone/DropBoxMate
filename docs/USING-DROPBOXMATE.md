@@ -6,6 +6,8 @@
 
 Open **Settings** from the sidebar or press **Command–Comma**. Under **Storage**, use the detected folder or choose your existing local Dropbox folder. The default managed directory is `Dropbox/DropBoxMate`, where the app keeps managed copies, archives, recovery files and the portable manifest. The storage engine uses the local filesystem. The Dropbox desktop app handles upload, download and hydration.
 
+If DropBoxMate reports **Dropbox folder unavailable**, open **Storage Settings** to check the configured path. Reconnect the folder at that path to resume storage operations. Managed items and Activity remain available for review while the folder is offline. You can choose a different folder when this Mac has no managed items.
+
 ## Pick a policy
 
 Open **Managed Storage** and use **Choose File or Folder…** or **Enter Path…**. Both options move under **Add Item** after you add your first item. You can also drop a file or folder onto the page.
