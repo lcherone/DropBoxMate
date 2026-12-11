@@ -1621,15 +1621,17 @@ impl Engine {
             "Restore target overlaps Dropbox or operational state"
         );
         ensure!(!target.exists(), "Restore target already exists");
-        let entries = files::scan(destination, &GlobSet::empty())?;
+        let exclude = GlobSet::empty();
+        let entries = self.scan(destination, &exclude)?;
         let parent = target.parent().context("Invalid restore target")?;
         let stage = parent.join(format!(".dropboxmate-restore-{}", Uuid::new_v4()));
         let result = (|| {
             self.transfer(destination, &stage, &entries, &Inventory::new())?;
             ensure!(
-                files::scan(&stage, &GlobSet::empty())? == entries,
+                self.scan(&stage, &exclude)? == entries,
                 "Restore verification failed"
             );
+            self.checkpoint()?;
             files::publish_new(&stage, &target)
         })();
         if result.is_err() {
@@ -3011,6 +3013,64 @@ mod tests {
             assert!(!storage_paths_overlap(&link, &original));
             Ok(())
         })();
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Cancel after staging all restored files, then publish only on an explicit retry.
+    #[test]
+    fn cancelled_restore_does_not_publish_stage() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = dropbox.join("source");
+            let relative = Path::new("nested/content.txt");
+            let target = fixture.join("restored");
+            fs::create_dir_all(source.join("nested"))?;
+            fs::write(source.join(relative), b"managed content")?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            engine.save(&Managed {
+                item: serde_json::from_value(json!({
+                    "id":"reference", "name":"Reference", "destination":"source", "mode":"reference"
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            })?;
+            let job = engine.enqueue("reference", &Action::Restore { target: target.clone() })?;
+            engine.db.execute_batch(
+                "CREATE TEMP TRIGGER cancel_staged_restore AFTER INSERT ON progress
+                 WHEN NEW.files = NEW.total BEGIN
+                    UPDATE jobs SET state='cancelling' WHERE id=NEW.job;
+                 END;",
+            )?;
+            engine.execute(engine.claim()?.context("Expected restore job")?)?;
+            let jobs = engine.request(Request::Jobs)?;
+            ensure!(jobs[0]["state"] == "cancelled", "Restore completed after cancellation");
+            assert!(!target.exists());
+            assert!(!fs::read_dir(&fixture)?.any(|entry| {
+                entry.is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with(".dropboxmate-"))
+            }));
+            assert_eq!(fs::read(source.join(relative))?, b"managed content");
+
+            engine.db.execute_batch("DROP TRIGGER cancel_staged_restore")?;
+            engine.request(Request::Retry { job })?;
+            engine.execute(engine.claim()?.context("Expected restore retry")?)?;
+            assert_eq!(engine.request(Request::Jobs)?[0]["state"], "completed");
+            assert_eq!(fs::read(target.join(relative))?, b"managed content");
+            Ok(())
+        })();
+        drop(engine);
         fs::remove_dir_all(fixture)?;
         result
     }
