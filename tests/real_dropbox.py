@@ -487,7 +487,25 @@ def main():
 
             watch = directory("watch")
             put(watch / "first", "watch")
-            watch_id = add("watch", "backup", watch, schedule={"kind": "continuous"}, review_first=False)
+            watch_id = str(uuid.uuid4())
+            watch_item = dict(id=watch_id, name="watch", source=str(watch), destination="watch",
+                              mode="backup", schedule={"kind": "continuous"})
+            if args.local_fixture:
+                previous = call(state_a, "inspect_configuration")
+                devices = root / ".dropboxmate/devices"
+                saved_devices = devices.with_name("fixture-saved-devices")
+                devices.rename(saved_devices)
+                devices.touch()
+                try:
+                    call(state_a, "add", item=watch_item, review_first=False, ok=False)
+                    assert not any(row["item"]["id"] == watch_id for row in call(state_a, "list"))
+                    assert not any(row["item"] == watch_id for row in call(state_a, "jobs"))
+                    assert call(state_a, "inspect_configuration") == previous
+                    assert not call(state_a, "status")["configuration_changed"]
+                finally:
+                    devices.unlink()
+                    saved_devices.rename(devices)
+            call(state_a, "add", item=watch_item, review_first=False)
             wait(lambda: any(row["item"] == watch_id and row["state"] == "completed" for row in call(state_a, "jobs")),
                  "continuous registration did not copy the existing source")
             assert (root / "Managed/watch/first").read_text() == "watch"

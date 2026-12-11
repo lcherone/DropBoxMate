@@ -552,9 +552,9 @@ impl Engine {
             );
         }
         let manifest = self.snapshot(previous.as_ref())?;
+        self.write_device()?;
         self.publish_manifest(&manifest)?;
         self.set("revision", &manifest.revision)?;
-        self.write_device()?;
         Ok(json!(manifest))
     }
 
