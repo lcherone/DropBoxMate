@@ -727,7 +727,8 @@ struct DesktopView: View {
                 HStack(spacing: 10) {
                     HStack(spacing: 7) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                        TextField("Search managed storage", text: $search).textFieldStyle(.plain)
+                        TextField("Search managed storage", text: $search, prompt: Text("Search items"))
+                            .textFieldStyle(.plain)
                         if !search.isEmpty {
                             Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                                 .buttonStyle(.plain).accessibilityLabel("Clear search")
