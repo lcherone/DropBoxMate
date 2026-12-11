@@ -2056,11 +2056,12 @@ impl Engine {
                 );
                 let retained =
                     source.with_file_name(format!(".dropboxmate-original-{}", managed.item.id));
+                let exclude = GlobSet::empty();
                 ensure!(
-                    files::scan(&retained, &GlobSet::empty())?
-                        == files::scan(&destination, &GlobSet::empty())?,
+                    self.scan(&retained, &exclude)? == self.scan(&destination, &exclude)?,
                     "The retained original differs from Dropbox. Review both versions before releasing it."
                 );
+                self.checkpoint()?;
                 if retained.is_dir() {
                     fs::remove_dir_all(retained)?;
                 } else {
@@ -3105,6 +3106,61 @@ mod tests {
             assert_eq!(fs::read(&source)?, b"same content");
             assert_eq!(fs::read(&archive)?, b"same content");
             assert!(!fixture.join(format!(".dropboxmate-archive-{id}")).exists());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Stop a linked release during verification and keep the linked and retained copies.
+    #[test]
+    fn cancelled_linked_release_preserves_original() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let destination = dropbox.join("namespace/Managed/linked");
+            let source = fixture.join("original");
+            let retained = fixture.join(".dropboxmate-original-linked");
+            fs::create_dir_all(destination.parent().unwrap())?;
+            fs::write(&destination, b"verified original")?;
+            fs::write(&retained, b"verified original")?;
+            symlink(&destination, &source)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let mut managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"linked", "name":"Linked", "source":source, "destination":"linked",
+                    "mode":"linked"
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: now(),
+            };
+            let action = Action::ReleaseLinkedOriginal;
+            let job = engine.enqueue("linked", &action)?;
+            engine
+                .db
+                .execute("UPDATE jobs SET state='cancelling' WHERE id=?1", [job])?;
+            engine.active.set(Some(job));
+            // Simulate a cancellation after the worker's dispatch checkpoint.
+            let error = engine
+                .run(&mut managed, action)
+                .err()
+                .context("Linked release completed after cancellation")?;
+            assert!(error.to_string().contains("Cancelled"));
+            assert_eq!(fs::read(&retained)?, b"verified original");
+            assert_eq!(fs::read(&destination)?, b"verified original");
+            assert_eq!(fs::read_link(&source)?, destination);
             Ok(())
         })();
         drop(engine);
