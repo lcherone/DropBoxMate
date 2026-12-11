@@ -242,6 +242,129 @@ private struct OperationReview: Identifiable {
     let queue: () -> Void
 }
 
+/// A source check with entries awaiting review.
+private struct SourceIssuesReview: Identifiable {
+    let id: Int
+    let item: String
+    let name: String
+    let count: Int
+    let issues: [Record]
+    let archiveBlockers: Int
+    let enabled: Bool
+}
+
+/// An entry or enclosing folder selected for exclusion.
+private struct SourceIssueExclusion {
+    let path: String
+    var folder: String?
+
+    var title: String { folder == nil ? "Exclude this entry?" : "Exclude this folder?" }
+    var message: String {
+        folder.map { "All files and folders inside \($0)/ will be skipped by future runs of this item." }
+            ?? "\(path) will be skipped by future runs of this item."
+    }
+}
+
+/// Review source findings and select a recovery action without crowding the item panel.
+private struct SourceIssuesSheet: View {
+    let review: SourceIssuesReview
+    let exclude: (SourceIssueExclusion) -> Void
+    let compressedBackup: () -> Void
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var exclusion: SourceIssueExclusion?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    FormHeading(title: review.count == 1 ? "1 Source Issue" : "\(review.count.formatted()) Source Issues",
+                                symbol: "exclamationmark.triangle", subtitle: review.name)
+                        .padding(.bottom, 4)
+                    if let dependency = dependencyExclusion() {
+                        Button("Exclude node_modules Folder…") { exclusion = dependency }
+                            .accessibilityHint(dependency.folder ?? "")
+                    }
+                    ForEach(review.issues.indices, id: \.self) { index in
+                        if index > 0 { Divider() }
+                        issueRow(review.issues[index])
+                    }
+                    if review.count > review.issues.count {
+                        Text("Showing \(review.issues.count.formatted()) of \(review.count.formatted()) issues. Check again after resolving these entries.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    if review.archiveBlockers > 0 {
+                        Text("Make offline files available or exclude unsupported entries before creating a backup.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if review.enabled {
+                        Text("A compressed backup can preserve these symbolic links and leave your source and existing Dropbox files in place.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }.padding(24)
+            }
+            FormFooter {
+                if review.archiveBlockers == 0 && review.enabled {
+                    Button("Create Compressed Backup…", action: compressedBackup)
+                }
+                Spacer()
+                Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
+            }
+        }
+        .frame(width: 600, height: 410)
+        .background(Brand.canvas(scheme))
+        .alert(exclusion?.title ?? "Exclude this entry?", isPresented: Binding(
+            get: { exclusion != nil }, set: { if !$0 { exclusion = nil } }
+        ), presenting: exclusion) { selection in
+            Button("Add to Exclusions") { exclude(selection) }
+            Button("Cancel", role: .cancel) {}
+        } message: { selection in
+            Text(selection.message)
+        }
+    }
+
+    /// Keep the full relative path selectable and identify its exclusion menu by entry.
+    private func issueRow(_ issue: Record) -> some View {
+        let path = issue["path"] as? String ?? ""
+        let title = path.isEmpty ? "Source itself" : path
+        return HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(issue["reason"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if issue["excludable"] as? Bool == true {
+                Menu("Exclude") {
+                    Button("This Entry…") { exclusion = SourceIssueExclusion(path: path) }
+                    let folders = enclosingFolders(path)
+                    if !folders.isEmpty {
+                        Divider()
+                        ForEach(folders, id: \.self) { folder in
+                            Button("Folder: \(folder)…") { exclusion = SourceIssueExclusion(path: path, folder: folder) }
+                        }
+                    }
+                }.fixedSize().accessibilityLabel("Exclude \(title)")
+            }
+        }
+    }
+
+    /// Return relative enclosing folders from broadest to most specific.
+    private func enclosingFolders(_ path: String) -> [String] {
+        let parts = path.split(separator: "/")
+        return parts.indices.dropFirst().map { parts.prefix($0).joined(separator: "/") }
+    }
+
+    /// Find the first enclosing dependency folder that the scan allows excluding.
+    private func dependencyExclusion() -> SourceIssueExclusion? {
+        for issue in review.issues where issue["excludable"] as? Bool == true {
+            if let path = issue["path"] as? String,
+               let folder = enclosingFolders(path).first(where: { $0.split(separator: "/").last == "node_modules" }) {
+                return SourceIssueExclusion(path: path, folder: folder)
+            }
+        }
+        return nil
+    }
+}
+
 /// A branded review sheet with selectable paths and a separate confirmation footer.
 private struct OperationReviewSheet: View {
     let review: OperationReview
@@ -305,6 +428,8 @@ struct DesktopView: View {
     @State private var recovery: RecoveryDraft?
     @State private var offeredRecovery = false
     @State private var operationReview: OperationReview?
+    @State private var sourceIssuesReview: SourceIssuesReview?
+    @State private var sourceIssuesCompletion: (() -> Void)?
     @State private var pathEntry: PathEntry?
     @State private var pathCompletion: (() -> Void)?
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -368,6 +493,20 @@ struct DesktopView: View {
         .sheet(item: $draft) { value in setup(value).preferredColorScheme(preferredScheme) }
         .sheet(item: $operationReview) { review in
             OperationReviewSheet(review: review) { operationReview = nil }
+                .preferredColorScheme(preferredScheme)
+        }
+        .sheet(item: $sourceIssuesReview, onDismiss: {
+            let complete = sourceIssuesCompletion
+            sourceIssuesCompletion = nil
+            complete?()
+        }) { review in
+            SourceIssuesSheet(review: review, exclude: { selection in
+                sourceIssuesCompletion = { excludeIssue(review, selection) }
+                sourceIssuesReview = nil
+            }, compressedBackup: {
+                sourceIssuesCompletion = { plan(review.item, ["kind":"compressed_backup"]) }
+                sourceIssuesReview = nil
+            }, close: { sourceIssuesReview = nil })
                 .preferredColorScheme(preferredScheme)
         }
         .sheet(item: $recovery) { value in
@@ -675,7 +814,7 @@ struct DesktopView: View {
                 }.font(.callout)
             }
             if canCheck {
-                sourceNotice(id, check: check, checking: checking, enabled: enabled)
+                sourceNotice(id, name: item["name"] as? String ?? "", check: check, checking: checking, enabled: enabled)
             }
             ForEach(model.conflicts.indices, id: \.self) { index in
                 let path = model.conflicts[index]["path"] as? String ?? ""
@@ -708,12 +847,10 @@ struct DesktopView: View {
     }
 
     /// Surface the latest source findings and actions on the managed item.
-    private func sourceNotice(_ id: String, check: Record?, checking: Bool, enabled: Bool) -> some View {
+    private func sourceNotice(_ id: String, name: String, check: Record?, checking: Bool, enabled: Bool) -> some View {
         let checkID = check?["id"] as? Int
         let result = check?["result"] as? Record
-        let issues = result?["issues"] as? [Record] ?? []
         let count = result?["count"] as? Int
-        let blockers = result?["archive_blockers"] as? Int ?? 0
         let failure = model.jobs.first {
             $0["item"] as? String == id && ["reconcile", "incremental"].contains(
                 ($0["action"] as? Record)?["kind"] as? String ?? "")
@@ -736,58 +873,19 @@ struct DesktopView: View {
                     Label("Source check", systemImage: "checklist")
                 }
                 Spacer()
-                Button(check == nil ? "Check Source" : "Check Again") { checkSource(id, runIfClear: false) }
-                    .disabled(checking)
+                if !checking, let count, count > 0, let checkID {
+                    Button("Review Issues…") {
+                        sourceIssuesReview = SourceIssuesReview(id: checkID, item: id, name: name, count: count,
+                            issues: result?["issues"] as? [Record] ?? [],
+                            archiveBlockers: result?["archive_blockers"] as? Int ?? 0, enabled: enabled)
+                    }
+                }
+                Button(check == nil ? "Check Source" : "Check Again") { checkSource(id, runIfClear: false) }.disabled(checking)
             }.font(.callout.weight(.semibold))
             if let error = check?["error"] as? String, !checking {
                 Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             } else if needsReview, let error = failure?["error"] as? String {
                 Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if let count, count > 0, let checkID {
-                if let dependency = dependencyFolder(in: issues) {
-                    Button("Exclude \(dependency.folder)/…") {
-                        excludeIssue(id, scan: checkID, path: dependency.path, folder: dependency.folder)
-                    }
-                }
-                ForEach(issues.indices, id: \.self) { index in
-                    let issue = issues[index]
-                    let path = issue["path"] as? String ?? ""
-                    Divider()
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(path.isEmpty ? "Source itself" : path).font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                            Text(issue["reason"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if issue["excludable"] as? Bool == true {
-                            Menu("Exclude") {
-                                Button("This Entry") { excludeIssue(id, scan: checkID, path: path) }
-                                let folders = enclosingFolders(path)
-                                if !folders.isEmpty {
-                                    Divider()
-                                    ForEach(folders, id: \.self) { folder in
-                                        Button("Folder: \(folder)") { excludeIssue(id, scan: checkID, path: path, folder: folder) }
-                                    }
-                                }
-                            }.fixedSize()
-                        }
-                    }
-                }
-                if count > issues.count {
-                    Text("Showing \(issues.count) of \(count) issues. Check again after resolving these entries.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if blockers == 0 && enabled {
-                    Divider()
-                    Text("A compressed backup can preserve these symbolic links. It keeps your source and existing Dropbox files in place.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Create Compressed Backup…") { plan(id, ["kind":"compressed_backup"]) }
-                } else if blockers > 0 {
-                    Text("Make offline entries available or exclude unsupported entries before creating a backup.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
             }
         }
         .padding(12)
@@ -795,32 +893,11 @@ struct DesktopView: View {
         .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
     }
 
-    /// Return relative enclosing folders, from broadest to most specific.
-    private func enclosingFolders(_ path: String) -> [String] {
-        let parts = path.split(separator: "/")
-        return parts.indices.dropFirst().map { parts.prefix($0).joined(separator: "/") }
-    }
-
-    /// Offer a shortcut when an issue belongs to a JavaScript dependency folder.
-    private func dependencyFolder(in issues: [Record]) -> (folder: String, path: String)? {
-        for issue in issues where issue["excludable"] as? Bool == true {
-            if let path = issue["path"] as? String,
-               let folder = enclosingFolders(path).first(where: { $0.split(separator: "/").last == "node_modules" }) {
-                return (folder, path)
-            }
-        }
-        return nil
-    }
-
-    /// Confirm the exclusion scope before saving it and checking the source again.
-    private func excludeIssue(_ id: String, scan: Int, path: String, folder: String? = nil) {
-        let message = folder.map { "All files and folders inside \($0)/ will be skipped by future backups of this item." }
-            ?? "\(path) will be skipped by future backups of this item."
-        confirm(folder == nil ? "Exclude this entry?" : "Exclude this folder?", message, "Add to Exclusions") {
-            var request: Record = ["command":"exclude_path", "id":id, "scan":scan, "path":path]
-            if let folder { request["folder"] = folder }
-            model.send([request, ["command":"queue", "id":id, "action":["kind":"preflight"]]])
-        }
+    /// Save a confirmed exclusion and check the updated source policy.
+    private func excludeIssue(_ review: SourceIssuesReview, _ selection: SourceIssueExclusion) {
+        var request: Record = ["command":"exclude_path", "id":review.item, "scan":review.id, "path":selection.path]
+        if let folder = selection.folder { request["folder"] = folder }
+        model.send([request, ["command":"queue", "id":review.item, "action":["kind":"preflight"]]])
     }
 
     private var activity: some View {
@@ -996,7 +1073,7 @@ struct DesktopView: View {
         DispatchQueue.main.async {
             guard desktop.finderSelection?.id == selection.id else { return }
             desktop.finderSelection = nil
-            guard draft == nil, operationReview == nil, pathEntry == nil, recovery == nil else {
+            guard draft == nil, operationReview == nil, sourceIssuesReview == nil, pathEntry == nil, recovery == nil else {
                 model.error = "Finish the current DropBoxMate review, then try the Finder action again."
                 return
             }
