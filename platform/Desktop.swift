@@ -1142,7 +1142,7 @@ struct DesktopView: View {
                     Label(count == 1 ? "1 source issue" : "\(count) source issues", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                 } else if needsReview {
-                    Label("Last file backup failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Label("Last run failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 } else if count == 0 {
                     Label("No unsupported or offline entries found", systemImage: "checkmark.circle").foregroundStyle(Brand.accent)
                 } else {
