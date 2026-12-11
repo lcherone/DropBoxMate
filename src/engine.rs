@@ -104,6 +104,11 @@ impl Engine {
             CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, item TEXT NOT NULL, action TEXT NOT NULL,
                 state TEXT NOT NULL, queued INTEGER NOT NULL, started INTEGER, finished INTEGER, error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0);
+            -- Match the claim predicates so SQLite can use the index without indexing terminal jobs.
+            CREATE INDEX IF NOT EXISTS jobs_claim_state ON jobs(state,id)
+                WHERE state='queued' OR state IN ('running','paused','cancelling');
+            CREATE INDEX IF NOT EXISTS jobs_item_verification ON jobs(item,id)
+                WHERE json_valid(action) AND json_extract(action,'$.kind')='verify';
             CREATE TABLE IF NOT EXISTS item_stats (item TEXT PRIMARY KEY, logical_bytes INTEGER, files INTEGER);
             CREATE TABLE IF NOT EXISTS archive_release (item TEXT PRIMARY KEY, inventory TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS archive_state (item TEXT PRIMARY KEY, local_verified INTEGER, cloud_confirmed INTEGER);
@@ -284,7 +289,8 @@ impl Engine {
                 )
                 .optional()?;
             let verification = self.db.query_row(
-                "SELECT state FROM jobs WHERE item=?1 AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
+                "SELECT state FROM jobs WHERE item=?1 AND json_valid(action)
+                AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
                 [id], |row| row.get::<_,String>(0)).optional()?;
             let conflicts: u64 = self.db.query_row(
                 "SELECT COUNT(*) FROM conflicts WHERE item=?1",
