@@ -47,6 +47,8 @@ When an item already has work in progress or queued, **Save Changes** adds the e
 
 DropBoxMate verifies the restored files against Dropbox before placing them at the destination. To replace a Linked Storage item’s symbolic link with ordinary local files at the original path, use **More → Restore Ordinary Files…**.
 
+**Restore To…** uses the current Dropbox copy. To look for a previous copy of a changed or deleted file, select its managed item and choose **More → Show Recovery in Finder**. Open the version folders to find the file you need, then copy it to a new local path. Use Finder’s Date Modified column to help identify a version.
+
 ## Recover on another Mac
 
 1. Under **Settings → Storage**, connect the local folder for the same Dropbox account. If you used a custom managed directory on the previous Mac, choose **Change Managed Directory…** and enter that same Dropbox-relative path before importing.

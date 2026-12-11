@@ -15,6 +15,15 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 impl Engine {
+    /// Return the existing history folder for Finder without creating or enumerating it.
+    pub(super) fn existing_recovery_folder(&self, id: &str) -> Result<Value> {
+        let item = self.item(id)?;
+        let folder = files::checked(&self.recovery_directory(&item.item.id)?)?;
+        Ok(json!(existing_metadata(&folder)?
+            .filter(fs::Metadata::is_dir)
+            .map(|_| folder)))
+    }
+
     /// Return individual entries for existing clients.
     pub(super) fn scan_cleanup(&self, include_excluded: bool) -> Result<Value> {
         let mut versions = Vec::new();

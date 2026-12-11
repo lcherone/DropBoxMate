@@ -1150,12 +1150,13 @@ impl Engine {
         Ok(())
     }
 
+    /// Locate the item’s history independently of its current managed destination.
+    fn recovery_directory(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.root()?.join("Recovery").join(id))
+    }
+
     fn recovery(&self, id: &str) -> Result<PathBuf> {
-        Ok(self
-            .root()?
-            .join("Recovery")
-            .join(id)
-            .join(Uuid::new_v4().to_string()))
+        Ok(self.recovery_directory(id)?.join(Uuid::new_v4().to_string()))
     }
 
     fn recover_entry(&self, id: &str, path: &Path, digest: &str) -> Result<PathBuf> {
@@ -2501,6 +2502,7 @@ impl Engine {
             Request::CleanupBatch { token, categories, after } => self.cleanup_batch(&token, &categories, after),
             Request::CompactDatabase => self.compact_database(),
             Request::ReviewCleanupVersion { path, identity } => self.review_cleanup_version(&path, &identity),
+            Request::RecoveryFolder { id } => self.existing_recovery_folder(&id),
             Request::Status => {
                 let env = self.get::<Environment>("environment")?;
                 let manifest = env
@@ -2514,7 +2516,7 @@ impl Engine {
                 Ok(
                     json!({"version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"device":self.device,"environment":env,
                     "discovered":crate::storage::Provider::Dropbox.discover(),"free_bytes":files::free_bytes(&self.state).ok(),"paused":self.get::<bool>("paused")?.unwrap_or(false),
-                    "portable_configuration":manifest.is_some(),
+                    "portable_configuration":manifest.is_some(), "recovery_folders":true,
                     "dropbox_available":env.as_ref().map(|environment| environment.dropbox.is_dir()),
                     "preferences":self.preferences()?, "battery_paused":self.battery_pause()?,
                     "configuration_changed":!divergent.is_empty() || manifest.as_ref().map(|value| &value.revision) != portable.as_ref(),

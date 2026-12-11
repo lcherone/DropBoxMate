@@ -109,6 +109,7 @@ def main():
             put(backup / "ignored.tmp", "omit")
             (backup / "empty").mkdir()
             identifier = add("backup", "backup", backup, exclusions=["*.tmp"])
+            assert call(state_a, "recovery_folder", id=identifier) is None
             first_job = job(identifier)
             assert call(state_a, "job_details", job=first_job["id"])
             destination = root / "Managed/backup"
@@ -119,7 +120,9 @@ def main():
             put(backup / "résumé.txt", "second")
             job(identifier)
             assert (destination / "résumé.txt").read_text() == "second"
-            assert next((root / "Recovery" / identifier).glob("*/résumé.txt")).read_text() == "first"
+            recovery_folder = Path(call(state_a, "recovery_folder", id=identifier))
+            assert recovery_folder == root / "Recovery" / identifier
+            assert next(recovery_folder.glob("*/résumé.txt")).read_text() == "first"
             (backup / "résumé.txt").unlink()
             job(identifier)
             assert (destination / "résumé.txt").exists()

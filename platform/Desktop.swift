@@ -864,6 +864,7 @@ struct DesktopView: View {
                     if let path = status["dropbox_path"] as? String, status["dropbox_present"] as? Bool == true {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
                     }
+                    Button("Show Recovery in Finder") { showRecovery(id) }
                     Button("Edit Policy…") { edit(item) }
                     if canCheck && enabled {
                         Button("Create Compressed Backup…") { plan(id, ["kind":"compressed_backup"]) }
@@ -935,6 +936,23 @@ struct DesktopView: View {
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Open retained and previous copies in Finder without queuing a restore.
+    private func showRecovery(_ id: String) {
+        guard model.status["recovery_folders"] as? Bool == true else {
+            model.error = "Restart the background service from this installation to show Recovery folders."
+            return
+        }
+        model.send([["command":"recovery_folder", "id":id]]) { result in
+            guard let path = result as? String else {
+                model.error = "This item has no Recovery folder yet. Previous copies appear here as they are saved."
+                return
+            }
+            if !NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true)) {
+                model.error = "Could not open the Recovery folder. Check that Dropbox is available on this Mac."
+            }
+        }
     }
 
     /// Find the latest completed or active source review for an item.

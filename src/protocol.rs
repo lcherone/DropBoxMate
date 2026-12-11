@@ -25,6 +25,7 @@ pub enum Request {
         value: Preferences,
     },
     List,
+    RecoveryFolder { id: String },
     Jobs,
     JobDetails {
         job: i64,
