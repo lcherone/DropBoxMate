@@ -570,6 +570,39 @@ def main():
                 detached_provider.rename(temporary_dropbox)
             wait(lambda: provider_copy.read_text() == "edited while Dropbox was absent",
                  "restored Dropbox directory did not catch up")
+            swap_source = directory("swap-sync-source")
+            put(swap_source / "file", "before replacement")
+            call(provider_state, "add", review_first=False, item=dict(
+                id=str(uuid.uuid4()), name="Swap Sync", source=str(swap_source),
+                destination="swap-sync", mode="sync", schedule={"kind": "continuous"},
+            ))
+            swap_relative = Path("DropBoxMate/Managed/swap-sync/file")
+            swap_copy = temporary_dropbox / swap_relative
+            wait(swap_copy.is_file, "continuous sync did not begin")
+            time.sleep(2.5)
+            replacement_provider = local / "replacement-provider"
+            shutil.copytree(temporary_dropbox, replacement_provider)
+            put(replacement_provider / swap_relative, "edited before quick replacement")
+            temporary_dropbox.rename(detached_provider)
+            replacement_provider.rename(temporary_dropbox)
+            wait(lambda: (swap_source / "file").read_text() == "edited before quick replacement",
+                 "quickly replaced Dropbox directory did not catch up")
+            put(swap_copy, "edited after quick replacement")
+            wait(lambda: (swap_source / "file").read_text() == "edited after quick replacement",
+                 "replaced Dropbox directory did not retain its watch")
+            same_provider = local / "same-provider-away"
+            previous_inode = swap_copy.parent.stat().st_ino
+            temporary_dropbox.rename(same_provider)
+            try:
+                put(same_provider / swap_relative, "edited while the same Dropbox tree was detached")
+            finally:
+                same_provider.rename(temporary_dropbox)
+            assert swap_copy.parent.stat().st_ino == previous_inode
+            wait(lambda: (swap_source / "file").read_text() == "edited while the same Dropbox tree was detached",
+                 "same-inode Dropbox directory did not catch up")
+            put(swap_copy, "edited after reattaching the same Dropbox tree")
+            wait(lambda: (swap_source / "file").read_text() == "edited after reattaching the same Dropbox tree",
+                 "same-inode Dropbox directory did not retain its watch")
             provider_service.terminate()
             provider_service.wait(timeout=5)
             legacy_source = directory("legacy-continuous")

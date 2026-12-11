@@ -6,17 +6,21 @@ use dropboxmate::{
     engine::{Engine, Work},
     protocol::{Request, Response, state_dir},
 };
-use notify::{Event, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
-    sync::mpsc::{self, TrySendError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, TrySendError},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -82,6 +86,70 @@ fn write_response(stream: &mut UnixStream, result: Result<serde_json::Value>) ->
     Ok(())
 }
 
+type WatchRoots = BTreeMap<PathBuf, (u64, u64)>;
+
+/// Observe configured Dropbox moves that the deeper managed-directory watches cannot see.
+struct ProviderWatch {
+    root: PathBuf,
+    parent: (u64, u64),
+    changed: Arc<AtomicBool>,
+    _watcher: RecommendedWatcher,
+}
+
+impl ProviderWatch {
+    /// Watch the parent and flag renames of the configured Dropbox entry.
+    fn start(root: PathBuf, parent_identity: (u64, u64)) -> notify::Result<Self> {
+        let parent = root
+            .parent()
+            .ok_or_else(|| notify::Error::generic("Dropbox has no parent directory"))?;
+        let target = root.clone();
+        let changed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&changed);
+        let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+            if let Ok(event) = result
+                && matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
+                && event.paths.contains(&target)
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+        })?;
+        watcher.watch(parent, RecursiveMode::NonRecursive)?;
+        Ok(Self {
+            root,
+            parent: parent_identity,
+            changed,
+            _watcher: watcher,
+        })
+    }
+}
+
+/// Replace registrations as a batch, keeping the previous stream until the new one starts.
+fn refresh_watcher<W: Watcher>(
+    create: impl FnOnce() -> notify::Result<W>,
+    roots: &WatchRoots,
+    watched: &mut WatchRoots,
+    watcher: &mut W,
+) -> notify::Result<()> {
+    if roots == watched {
+        return Ok(());
+    }
+    let mut replacement = create()?;
+    let mut registrations = replacement.paths_mut();
+    let active = roots
+        .iter()
+        .filter(|(path, _)| registrations.add(path, RecursiveMode::Recursive).is_ok())
+        .map(|(path, identity)| (path.clone(), *identity))
+        .collect::<WatchRoots>();
+    if active == *watched {
+        return Ok(());
+    }
+    // A single-path unwatch in FSEvents can remove case-distinct siblings.
+    registrations.commit()?;
+    *watcher = replacement;
+    *watched = active;
+    Ok(())
+}
+
 /// Run the singleton background service.
 fn main() -> Result<()> {
     let state = state_dir();
@@ -101,7 +169,7 @@ fn main() -> Result<()> {
     }
     let mut engine = Engine::open(&state)?;
     let (cleanup, cleanup_requests) = mpsc::sync_channel::<(Request, UnixStream)>(1);
-    let mut cleanup_engine = Engine::worker(&state)?;
+    let mut cleanup_engine = engine.worker()?;
     thread::spawn(move || {
         while let Ok((request, mut stream)) = cleanup_requests.recv() {
             if let Err(error) = write_response(&mut stream, cleanup_engine.request(request)) {
@@ -113,13 +181,18 @@ fn main() -> Result<()> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     let (tx, rx) = mpsc::sync_channel(512);
-    let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = overflow.clone();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if matches!(tx.try_send(event), Err(TrySendError::Full(_))) {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    })?;
+    let overflow = Arc::new(AtomicBool::new(false));
+    let create_watcher = || {
+        let tx = tx.clone();
+        let flag = overflow.clone();
+        notify::recommended_watcher(move |event: notify::Result<Event>| {
+            if matches!(tx.try_send(event), Err(TrySendError::Full(_))) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        })
+    };
+    let mut watcher = create_watcher()?;
+    let mut provider_watch: Option<ProviderWatch> = None;
     let mut schedule_floor = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     engine.schedule(schedule_floor, true)?;
     let (complete, completed) = mpsc::sync_channel(4);
@@ -128,7 +201,7 @@ fn main() -> Result<()> {
     for index in 0..4 {
         let (dispatch, work) = mpsc::sync_channel::<Work>(1);
         let complete = complete.clone();
-        let worker = Engine::worker(&state)?;
+        let worker = engine.worker()?;
         thread::spawn(move || {
             while let Ok(job) = work.recv() {
                 if let Err(error) = worker.execute(job) {
@@ -142,14 +215,17 @@ fn main() -> Result<()> {
         workers.push(dispatch);
         idle.insert(index);
     }
-    let mut watched = BTreeSet::new();
+    let mut watched = WatchRoots::new();
     let mut watch_coverage = BTreeMap::new();
     let mut events = BTreeSet::<PathBuf>::new();
     let mut next_watch = Instant::now();
     let mut last_event = Instant::now();
-    let mut last_flush = Instant::now();
+    let mut burst_started = Instant::now();
     let mut next_configuration_review = Instant::now();
     loop {
+        if events.is_empty() {
+            burst_started = Instant::now();
+        }
         while let Ok((stream, _)) = listener.accept() {
             if let Err(error) = serve(&mut engine, stream, &cleanup, &mut next_watch) {
                 eprintln!("{error:#}");
@@ -157,55 +233,77 @@ fn main() -> Result<()> {
         }
         if Instant::now() >= next_watch {
             if Instant::now().saturating_duration_since(next_watch) > Duration::from_secs(5) {
-                events.extend(watched.iter().cloned());
+                events.extend(watched.keys().cloned());
                 schedule_floor = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             }
             if let Err(error) = engine.schedule(schedule_floor, false) {
                 eprintln!("{error:#}");
             }
             if let Ok(paths) = engine.watch_roots() {
+                let provider = engine
+                    .configured_dropbox()
+                    .ok()
+                    .flatten()
+                    .filter(|root| paths.iter().any(|path| path.starts_with(root)))
+                    .and_then(|root| {
+                        let parent = root.parent()?.metadata().ok()?;
+                        Some((root, (parent.dev(), parent.ino())))
+                    });
+                let current = provider_watch
+                    .as_ref()
+                    .map(|watch| (&watch.root, watch.parent));
+                if provider.as_ref().map(|(root, parent)| (root, *parent)) != current {
+                    provider_watch = provider.and_then(|(root, parent)| {
+                        ProviderWatch::start(root, parent)
+                            .inspect_err(|error| eprintln!("Could not watch the Dropbox parent: {error}"))
+                            .ok()
+                    });
+                }
+                let mut roots = BTreeMap::new();
                 let paths = paths
                     .into_iter()
                     .filter_map(|path| {
                         let metadata = path.metadata().ok();
-                        let watch = if metadata.as_ref().is_some_and(|entry| entry.is_dir()) {
-                            path.clone()
+                        let present = metadata.is_some();
+                        let (watch, root) = if metadata.as_ref().is_some_and(|entry| entry.is_dir())
+                        {
+                            (path.clone(), metadata)
                         } else {
-                            path.parent()?.to_path_buf()
+                            let watch = path.parent()?.to_path_buf();
+                            let root = watch.metadata().ok();
+                            (watch, root)
                         };
-                        Some((path, (watch, metadata.is_some())))
+                        if let Some(root) = root {
+                            roots.insert(watch.clone(), (root.dev(), root.ino()));
+                        }
+                        Some((path, (watch, present)))
                     })
                     .collect::<BTreeMap<_, _>>();
-                let roots = paths
-                    .values()
-                    .map(|(watch, _)| watch.clone())
-                    .collect::<BTreeSet<_>>();
-                for path in watched.difference(&roots) {
-                    let _ = watcher.unwatch(path);
+                // A replacement directory can appear at the same path between polls.
+                if let Err(error) =
+                    refresh_watcher(create_watcher, &roots, &mut watched, &mut watcher)
+                {
+                    eprintln!("Could not refresh filesystem watches: {error}");
                 }
-                let mut active = watched
-                    .intersection(&roots)
-                    .cloned()
-                    .collect::<BTreeSet<_>>();
-                for path in roots.difference(&watched) {
-                    if watcher.watch(path, RecursiveMode::Recursive).is_ok() {
-                        active.insert(path.clone());
-                    }
-                }
-                watched = active;
                 watch_coverage.retain(|path, _| paths.contains_key(path));
                 for (path, (watch, present)) in paths {
                     // A sync destination may not exist until its first reconciliation.
                     if !present && !watch_coverage.contains_key(&path) {
                         continue;
                     }
-                    let covered = present && watched.contains(&watch);
-                    if watch_coverage.insert(path.clone(), covered) == Some(false) && covered {
+                    let covered = watched
+                        .get(&watch)
+                        .copied()
+                        .filter(|identity| present && roots.get(&watch) == Some(identity));
+                    let previous = watch_coverage.insert(path.clone(), covered);
+                    if covered.is_some() && previous.is_some_and(|identity| identity != covered) {
                         events.insert(path);
                     }
                 }
             } else {
-                watch_coverage.values_mut().for_each(|covered| *covered = false);
+                watch_coverage
+                    .values_mut()
+                    .for_each(|covered| *covered = None);
             }
             next_watch = Instant::now() + Duration::from_secs(2);
         }
@@ -221,18 +319,29 @@ fn main() -> Result<()> {
                             .is_some_and(|name| name.to_string_lossy().starts_with(".dropboxmate-"))
                     }));
                 }
-                _ => events.extend(watched.iter().cloned()),
+                _ => events.extend(watched.keys().cloned()),
             }
             last_event = Instant::now();
         }
-        if overflow.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            events.extend(watched.iter().cloned());
+        if overflow.swap(false, Ordering::Relaxed) {
+            events.extend(watched.keys().cloned());
+        }
+        if let Some(provider) = &provider_watch
+            && provider.changed.swap(false, Ordering::Relaxed)
+        {
+            // A provider can return between polls with the same device and inode.
+            events.extend(
+                watch_coverage
+                    .iter()
+                    .filter(|(path, covered)| covered.is_some() && path.starts_with(&provider.root))
+                    .map(|(path, _)| path.clone()),
+            );
+            last_event = Instant::now();
         }
         if !events.is_empty()
             && (last_event.elapsed() > Duration::from_millis(650)
-                || last_flush.elapsed() > Duration::from_secs(5))
+                || burst_started.elapsed() > Duration::from_secs(5))
         {
-            last_flush = Instant::now();
             let paths = std::mem::take(&mut events).into_iter().collect::<Vec<_>>();
             if let Err(error) = engine.changed(&paths) {
                 eprintln!("{error:#}");

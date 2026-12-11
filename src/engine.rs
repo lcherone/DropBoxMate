@@ -16,6 +16,7 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -61,6 +62,19 @@ impl Managed {
     fn watches_changes(&self) -> bool {
         self.enabled && matches!(self.item.schedule, Schedule::Continuous)
     }
+
+    /// Distinguish a missing archive source from a present or inaccessible one.
+    fn missing_archive_original(&self, source: Option<&Path>) -> bool {
+        self.item.mode == Mode::Archive
+            && source.is_some_and(|source| {
+                matches!(fs::symlink_metadata(source), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            })
+    }
+
+    /// Check that Dropbox confirmation applies to the current verified archive.
+    fn confirmed_archive(&self, archive: Option<(Option<u64>, Option<u64>)>) -> bool {
+        matches!(archive, Some((Some(verified), Some(_))) if verified == self.last_run)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +96,15 @@ pub struct Work {
     action: String,
 }
 
+/// Recently verified file pairs produced by one completed sync.
+struct SyncEchoes {
+    recorded: Instant,
+    files: BTreeMap<PathBuf, (files::Fingerprint, files::Fingerprint)>,
+}
+
+const SYNC_ECHO_TTL: Duration = Duration::from_secs(10);
+const MAX_SYNC_ECHO_FILES: usize = 16;
+
 /// Owns persistent local state and serializes filesystem changes.
 pub struct Engine {
     db: Connection,
@@ -89,6 +112,7 @@ pub struct Engine {
     device: String,
     active: std::cell::Cell<Option<i64>>,
     power: std::cell::Cell<(u64, bool)>,
+    sync_echoes: Arc<Mutex<BTreeMap<String, SyncEchoes>>>,
 }
 
 fn now() -> u64 {
@@ -169,6 +193,7 @@ impl Engine {
             device: String::new(),
             active: std::cell::Cell::new(None),
             power: std::cell::Cell::new((0, false)),
+            sync_echoes: Arc::default(),
         };
         engine.device = engine
             .get::<String>("device")?
@@ -178,19 +203,17 @@ impl Engine {
     }
 
     /// Open the bounded worker's independent connection without recovering jobs.
-    pub fn worker(state: &Path) -> Result<Self> {
-        let state = state.canonicalize()?;
-        let db = Connection::open(state.join("local.sqlite3"))?;
+    pub fn worker(&self) -> Result<Self> {
+        let db = Connection::open(self.state.join("local.sqlite3"))?;
         db.busy_timeout(std::time::Duration::from_secs(3))?;
-        let mut engine = Self {
+        Ok(Self {
             db,
-            state,
-            device: String::new(),
+            state: self.state.clone(),
+            device: self.device.clone(),
             active: std::cell::Cell::new(None),
             power: std::cell::Cell::new((0, false)),
-        };
-        engine.device = engine.get("device")?.context("Local device is missing")?;
-        Ok(engine)
+            sync_echoes: Arc::clone(&self.sync_echoes),
+        })
     }
 
     fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -310,6 +333,18 @@ impl Engine {
             .collect()
     }
 
+    /// Read the latest local verification and Dropbox confirmation for an item.
+    fn archive_status(&self, id: &str) -> Result<Option<(Option<u64>, Option<u64>)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT local_verified,cloud_confirmed FROM archive_state WHERE item=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Return stored inventory and current availability without walking watched trees.
     fn listing(&self) -> Result<Value> {
         let mut values = Vec::new();
@@ -323,14 +358,7 @@ impl Engine {
                     |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
                 )
                 .optional()?;
-            let archive = self
-                .db
-                .query_row(
-                    "SELECT local_verified,cloud_confirmed FROM archive_state WHERE item=?1",
-                    [id],
-                    |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?)),
-                )
-                .optional()?;
+            let archive = self.archive_status(id)?;
             let verification = self.db.query_row(
                 "SELECT state FROM jobs WHERE item=?1 AND json_valid(action)
                 AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
@@ -341,8 +369,13 @@ impl Engine {
                 |row| row.get(0),
             )?;
             let paths = self.paths(&managed).ok();
+            let local = paths.as_ref().and_then(|(source, _)| source.as_deref());
+            let released =
+                managed.confirmed_archive(archive) && managed.missing_archive_original(local);
             let overdue = match managed.item.schedule {
-                Schedule::Interval { seconds, .. } if managed.enabled && managed.last_run > 0 => {
+                Schedule::Interval { seconds, .. }
+                    if managed.enabled && managed.last_run > 0 && !released =>
+                {
                     now().saturating_sub(managed.last_run) > seconds.saturating_mul(2)
                 }
                 _ => false,
@@ -350,12 +383,13 @@ impl Engine {
             let mut value = json!(managed);
             value["status"] = json!({
                 "logical_bytes":stats.map(|value|value.0), "files":stats.map(|value|value.1),
-                "local_present":paths.as_ref().and_then(|value| value.0.as_ref()).map(|path| path.exists()),
+                "local_present":local.map(Path::exists),
                 "dropbox_present":paths.as_ref().is_some_and(|value| value.1.exists()),
                 "dropbox_path":paths.as_ref().map(|value| &value.1),
-                "local_path":paths.as_ref().and_then(|value| value.0.as_ref()),
+                "local_path":local,
                 "local_verified":archive.and_then(|value|value.0),
                 "cloud_confirmed":archive.and_then(|value|value.1),
+                "archive_released":released,
                 "verification":verification, "conflicts":conflicts, "backup_overdue":overdue,
             });
             values.push(value);
@@ -1144,6 +1178,9 @@ impl Engine {
             };
             if current.get(key) != Some(hash) {
                 let previous = current.get(key).map(String::as_str);
+                if previous.is_none() {
+                    files::require_destination_spelling(destination, key)?;
+                }
                 let alias = metadata
                     .as_ref()
                     .and_then(|meta| linked.get(&(meta.dev(), meta.ino())))
@@ -1261,6 +1298,7 @@ impl Engine {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
         let remote = self.scan_optional(destination, &exclude)?;
+        files::check_destination_spelling(destination, &local, &remote, self.periodic_checkpoint())?;
         for (key, hash) in &remote {
             if hash != "directory" && local.get(key).is_some_and(|local| local != hash) {
                 self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
@@ -1302,18 +1340,18 @@ impl Engine {
                     }
                     Deletion::Recover => {
                         self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
-                        ensure!(
-                            files::hash(&target)? == *hash,
-                            "Destination changed during recovery"
-                        );
-                        fs::remove_file(target)?;
+                        self.remove_verified_file(
+                            &target,
+                            hash,
+                            "Destination changed during recovery",
+                        )?;
                     }
                     Deletion::Mirror => {
-                        ensure!(
-                            files::hash(&target)? == *hash,
-                            "Destination changed before deletion"
-                        );
-                        fs::remove_file(target)?;
+                        self.remove_verified_file(
+                            &target,
+                            hash,
+                            "Destination changed before deletion",
+                        )?;
                     }
                 }
             }
@@ -1338,6 +1376,7 @@ impl Engine {
         );
         files::checked(source)?;
         let exclude = Self::exclusions(&managed.item)?;
+        let mut checkpoint = self.periodic_checkpoint();
         let mut entries = Inventory::new();
         for relative in paths {
             files::relative(&relative)?;
@@ -1349,13 +1388,14 @@ impl Engine {
                 return self.backup(managed, source, destination);
             }
             files::checked(&from)?;
-            entries.insert(relative, files::hash(&from)?);
+            files::require_destination_spelling(destination, &relative)?;
+            entries.insert(relative, files::hash_with_checkpoint(&from, &mut checkpoint)?);
         }
         let mut current = Inventory::new();
         for (relative, hash) in &entries {
             let target = files::checked(&destination.join(relative))?;
             if target.exists() {
-                let previous = files::hash(&target)?;
+                let previous = files::hash_with_checkpoint(&target, &mut checkpoint)?;
                 if &previous != hash {
                     self.recover_backup_entry(&managed.item.id, destination, relative, &previous)?;
                 }
@@ -1413,17 +1453,28 @@ impl Engine {
                 }
                 let target = Self::entry(destination, path);
                 self.recover_backup_entry(id, destination, path, &hash)?;
-                ensure!(
-                    files::hash(&target)? == hash,
-                    "Retained backup changed during recovery"
-                );
-                fs::remove_file(target)?;
+                self.remove_verified_file(
+                    &target,
+                    &hash,
+                    "Retained backup changed during recovery",
+                )?;
             }
             self.db.execute(
                 "DELETE FROM retained_deletions WHERE item=?1 AND path=?2",
                 params![id, key],
             )?;
         }
+        Ok(())
+    }
+
+    /// Verify a file with job control and check once more before deleting it.
+    fn remove_verified_file(&self, path: &Path, digest: &str, mismatch: &str) -> Result<()> {
+        ensure!(
+            files::hash_with_checkpoint(path, &mut self.periodic_checkpoint())? == digest,
+            "{mismatch}"
+        );
+        self.checkpoint()?;
+        fs::remove_file(path)?;
         Ok(())
     }
 
@@ -1456,6 +1507,7 @@ impl Engine {
         let mut next = baseline.clone();
         let mut prune = Vec::new();
         let mut blocked = BTreeSet::<PathBuf>::new();
+        let mut copied = Vec::new();
         for key in keys {
             if key
                 .ancestors()
@@ -1517,11 +1569,14 @@ impl Engine {
                     params![id, key.to_str(), serde_json::to_string(&conflict)?],
                 )?;
             } else {
-                let (from, to, digest) = if left != old {
-                    (&a, &b, left)
+                let (from, to, root, digest) = if left != old {
+                    (&a, &b, destination, left)
                 } else {
-                    (&b, &a, right)
+                    (&b, &a, source, right)
                 };
+                if old.is_none() && digest.is_some() {
+                    files::require_destination_spelling(root, key)?;
+                }
                 if digest.is_none() && old.is_some_and(|value| value == "directory") {
                     if !key.as_os_str().is_empty() {
                         prune.push((key.clone(), to.to_owned()));
@@ -1531,6 +1586,13 @@ impl Engine {
                 self.sync_entry(id, from, to, digest, old)?;
                 if let Some(value) = digest {
                     next.insert(key.clone(), value.clone());
+                    // Bound the extra verification for typical small-file watcher bursts.
+                    if managed.watches_changes()
+                        && value != "directory"
+                        && copied.len() < MAX_SYNC_ECHO_FILES
+                    {
+                        copied.push((key, value));
+                    }
                 } else {
                     next.remove(key);
                 }
@@ -1541,7 +1603,40 @@ impl Engine {
                 next.remove(&key);
             }
         }
-        self.baseline(id, &next)
+        self.baseline(id, &next)?;
+        self.record_sync_echoes(id, source, destination, copied);
+        Ok(())
+    }
+
+    /// Remember verified file pairs from a sync without reading content in the watcher.
+    fn record_sync_echoes(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        copied: Vec<(&PathBuf, &String)>,
+    ) {
+        let files = copied
+            .into_iter()
+            .filter_map(|(key, digest)| {
+                let local = files::verify_small_file(&Self::entry(source, key), digest).ok()??;
+                let remote =
+                    files::verify_small_file(&Self::entry(destination, key), digest).ok()??;
+                Some((key.clone(), (local, remote)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if !files.is_empty()
+            && let Ok(mut echoes) = self.sync_echoes.lock()
+        {
+            echoes.retain(|_, entry| entry.recorded.elapsed() < SYNC_ECHO_TTL);
+            echoes.insert(
+                id.to_owned(),
+                SyncEchoes {
+                    recorded: Instant::now(),
+                    files,
+                },
+            );
+        }
     }
 
     fn sync_entry(
@@ -1556,8 +1651,7 @@ impl Engine {
             self.copy(from, to, value, old.map(String::as_str))?;
         } else if let Some(old) = old.filter(|value| *value != "directory") {
             self.recover_entry(id, to, old)?;
-            ensure!(files::hash(to)? == *old, "File changed before deletion");
-            fs::remove_file(to)?;
+            self.remove_verified_file(to, old, "File changed before deletion")?;
         }
         Ok(())
     }
@@ -1570,15 +1664,17 @@ impl Engine {
             "Restore target overlaps Dropbox or operational state"
         );
         ensure!(!target.exists(), "Restore target already exists");
-        let entries = files::scan(destination, &GlobSet::empty())?;
+        let exclude = GlobSet::empty();
+        let entries = self.scan(destination, &exclude)?;
         let parent = target.parent().context("Invalid restore target")?;
         let stage = parent.join(format!(".dropboxmate-restore-{}", Uuid::new_v4()));
         let result = (|| {
             self.transfer(destination, &stage, &entries, &Inventory::new())?;
             ensure!(
-                files::scan(&stage, &GlobSet::empty())? == entries,
+                self.scan(&stage, &exclude)? == entries,
                 "Restore verification failed"
             );
+            self.checkpoint()?;
             files::publish_new(&stage, &target)
         })();
         if result.is_err() {
@@ -1608,15 +1704,16 @@ impl Engine {
             safe || source.starts_with("/private/tmp"),
             "Choose a regular user folder for linked storage"
         );
+        let exclude = GlobSet::empty();
         let retained = source.with_file_name(format!(".dropboxmate-original-{}", managed.item.id));
         if matches!(fs::symlink_metadata(source), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
             && retained.exists()
         {
             ensure!(
-                files::scan(&retained, &GlobSet::empty())?
-                    == files::scan(destination, &GlobSet::empty())?,
+                self.scan(&retained, &exclude)? == self.scan(destination, &exclude)?,
                 "Interrupted link retained its original. Compare it with the Dropbox copy before proceeding."
             );
+            self.checkpoint()?;
             symlink(destination, source)?;
             ensure!(
                 source.canonicalize()? == destination,
@@ -1624,8 +1721,8 @@ impl Engine {
             );
             return Ok(());
         }
-        let local = files::scan(source, &GlobSet::empty())?;
-        let remote = self.scan_optional(destination, &GlobSet::empty())?;
+        let local = self.scan(source, &exclude)?;
+        let remote = self.scan_optional(destination, &exclude)?;
         ensure!(
             remote
                 .iter()
@@ -1634,8 +1731,7 @@ impl Engine {
         );
         self.transfer(source, destination, &local, &remote)?;
         ensure!(
-            files::scan(destination, &GlobSet::empty())? == local
-                && files::scan(source, &GlobSet::empty())? == local,
+            self.scan(destination, &exclude)? == local && self.scan(source, &exclude)? == local,
             "Link verification failed"
         );
         ensure!(
@@ -1643,6 +1739,7 @@ impl Engine {
             "An earlier original is retained at {}",
             retained.display()
         );
+        self.checkpoint()?;
         fs::rename(source, &retained)?;
         if let Err(error) = symlink(destination, source) {
             fs::rename(retained, source)?;
@@ -1656,25 +1753,86 @@ impl Engine {
         Ok(())
     }
 
-    fn unlink(&self, source: &Path, destination: &Path) -> Result<()> {
+    /// Replace a managed link with verified files and preserve the held entry across retries.
+    fn unlink(&self, id: &str, source: &Path, destination: &Path) -> Result<()> {
+        let parent = source.parent().context("Source link has no parent folder")?;
+        files::checked(parent)?;
+        let held = source.with_file_name(format!(".dropboxmate-link-{id}"));
+        let interrupted = match fs::symlink_metadata(&held) {
+            Ok(_) => {
+                ensure!(
+                    fs::symlink_metadata(source)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        && fs::read_link(&held).ok().as_deref() == Some(destination),
+                    "An earlier reversal left an original at {}. Check both paths before retrying.",
+                    held.display()
+                );
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
         ensure!(
-            fs::read_link(source)? == destination,
+            interrupted || fs::read_link(source).ok().as_deref() == Some(destination),
             "Source is not the expected link"
         );
-        let stage = source.with_file_name(format!(".dropboxmate-unlink-{}", Uuid::new_v4()));
+        let stage = source.with_file_name(format!(".dropboxmate-unlink-{id}-{}", Uuid::new_v4()));
         self.restore(destination, &stage)?;
-        ensure!(
-            fs::read_link(source)? == destination,
-            "Source link changed during restore"
-        );
-        fs::rename(&stage, source).or_else(|_| {
-            fs::remove_file(source)?;
-            fs::rename(&stage, source).or_else(|error| {
-                let _ = symlink(destination, source);
-                Err(error)
-            })
-        })?;
-        Ok(())
+        let staged = fs::symlink_metadata(&stage)?;
+        let staged_identity = (staged.dev(), staged.ino());
+        let result = (|| {
+            self.checkpoint()?;
+            files::checked(&stage)?;
+            let current = fs::symlink_metadata(&stage)?;
+            ensure!(
+                (current.dev(), current.ino()) == staged_identity,
+                "Staged restore changed before publication"
+            );
+            if !interrupted {
+                ensure!(
+                    fs::read_link(source).ok().as_deref() == Some(destination),
+                    "Source link changed during restore"
+                );
+                files::publish_new(source, &held)?;
+            }
+            let publish = (|| {
+                ensure!(
+                    fs::read_link(&held).ok().as_deref() == Some(destination),
+                    "Source link changed during restore"
+                );
+                files::publish_new(&stage, source)
+            })();
+            if let Err(error) = publish {
+                if interrupted {
+                    return Err(error).with_context(|| {
+                        format!("An earlier reversal left an original at {}", held.display())
+                    });
+                }
+                files::publish_new(&held, source).with_context(|| {
+                    format!(
+                        "Could not return the original from {} to {}",
+                        held.display(),
+                        source.display()
+                    )
+                })?;
+                return Err(error);
+            }
+            if fs::read_link(&held).ok().as_deref() == Some(destination) {
+                let _ = fs::remove_file(held);
+            }
+            Ok(())
+        })();
+        if result.is_err()
+            && let Ok(current) = fs::symlink_metadata(&stage)
+            && (current.dev(), current.ino()) == staged_identity
+        {
+            if current.is_dir() {
+                let _ = fs::remove_dir_all(&stage);
+            } else {
+                let _ = fs::remove_file(&stage);
+            }
+        }
+        result
     }
 
     /// Release the original only after recording the exact inventory approved by the user.
@@ -1887,12 +2045,24 @@ impl Engine {
             }
             Action::Resolve { .. } => "Apply the selected resolution to the recorded conflict.",
         };
-        let estimate_from = match action {
-            Action::Restore { .. } | Action::ConvertReference { .. } => Some(destination.as_path()),
-            Action::Reconcile | Action::Transition { .. } => source.as_deref(),
+        let estimate = match action {
+            Action::Restore { .. } | Action::ConvertReference { .. } => {
+                files::logical_size(&destination).ok()
+            }
+            Action::Reconcile | Action::Transition { .. } => source.as_deref().and_then(|path| {
+                let mode = match action {
+                    Action::Transition { mode, .. } => *mode,
+                    _ => managed.item.mode,
+                };
+                if matches!(mode, Mode::Backup | Mode::Sync | Mode::Archive) {
+                    let excludes = Self::exclusions(&managed.item).ok()?;
+                    files::source_size(path, &excludes).ok()
+                } else {
+                    files::logical_size(path).ok()
+                }
+            }),
             _ => None,
         };
-        let estimate = estimate_from.and_then(|path| files::logical_size(path).ok());
         let destination = if matches!(action, Action::CompressedBackup) {
             self.compressed_folder(managed)?
         } else {
@@ -1988,7 +2158,7 @@ impl Engine {
             Action::Unlink => {
                 ensure!(managed.item.mode == Mode::Linked, "Item is not linked");
                 self.ensure_current_revision()?;
-                self.unlink(local()?, &destination)?;
+                self.unlink(&managed.item.id, local()?, &destination)?;
                 managed.item.mode = Mode::Backup;
                 managed.enabled = false;
                 self.save(managed)?;
@@ -2003,11 +2173,12 @@ impl Engine {
                 );
                 let retained =
                     source.with_file_name(format!(".dropboxmate-original-{}", managed.item.id));
+                let exclude = GlobSet::empty();
                 ensure!(
-                    files::scan(&retained, &GlobSet::empty())?
-                        == files::scan(&destination, &GlobSet::empty())?,
+                    self.scan(&retained, &exclude)? == self.scan(&destination, &exclude)?,
                     "The retained original differs from Dropbox. Review both versions before releasing it."
                 );
+                self.checkpoint()?;
                 if retained.is_dir() {
                     fs::remove_dir_all(retained)?;
                 } else {
@@ -2033,7 +2204,7 @@ impl Engine {
                     fs::remove_file(local()?)?;
                 } else if restore_original {
                     if managed.item.mode == Mode::Linked {
-                        self.unlink(local()?, &destination)?;
+                        self.unlink(&managed.item.id, local()?, &destination)?;
                     } else {
                         self.restore(&destination, local()?)?;
                     }
@@ -2058,7 +2229,7 @@ impl Engine {
                 let (_, target) = self.paths(&proposal)?;
                 self.ensure_current_revision()?;
                 if previous == Mode::Linked {
-                    self.unlink(source, &destination)?;
+                    self.unlink(&managed.item.id, source, &destination)?;
                 }
                 if previous == Mode::Archive && !source.exists() {
                     self.restore(&destination, source)?;
@@ -2198,7 +2369,20 @@ impl Engine {
                         || (managed.item.mode == Mode::Sync && overlaps(&destination, path))
                 })
                 .collect::<Vec<_>>();
-            if relevant.is_empty() {
+            if relevant.is_empty() || self.skip_absent_archive(&managed, source.as_deref())? {
+                continue;
+            }
+            if managed.item.mode == Mode::Sync
+                && let Some(source) = &source
+                && self
+                    .sync_events_already_reconciled(
+                        &managed.item.id,
+                        source,
+                        &destination,
+                        &relevant,
+                    )
+                    .unwrap_or(false)
+            {
                 continue;
             }
             let delta = source
@@ -2230,6 +2414,55 @@ impl Engine {
             self.queue_watch(&managed.item.id, action)?;
         }
         Ok(())
+    }
+
+    /// Skip events only while both copies still match a recently verified sync.
+    fn sync_events_already_reconciled(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        paths: &[&PathBuf],
+    ) -> Result<bool> {
+        if paths.len() > MAX_SYNC_ECHO_FILES * 2 {
+            return Ok(false);
+        }
+        let observed = self.sync_echoes.lock().ok().and_then(|echoes| {
+            echoes
+                .get(id)
+                .filter(|entry| entry.recorded.elapsed() < SYNC_ECHO_TTL)
+                .map(|entry| entry.files.clone())
+        });
+        let Some(observed) = observed else {
+            return Ok(false);
+        };
+        let pending: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state IN
+             ('queued','running','paused','cancelling','recovery_required'))",
+            [id],
+            |row| row.get(0),
+        )?;
+        if pending {
+            return Ok(false);
+        }
+        let relative = paths
+            .iter()
+            .map(|path| {
+                path.strip_prefix(source)
+                    .or_else(|_| path.strip_prefix(destination))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(relative.into_iter().all(|key| {
+            observed.get(key).is_some_and(|(local, remote)| {
+                files::matches_fingerprint(&Self::entry(source, key), local)
+                    && files::matches_fingerprint(&Self::entry(destination, key), remote)
+            })
+        }))
+    }
+
+    /// Return the configured Dropbox root for monitoring changes to its directory entry.
+    pub fn configured_dropbox(&self) -> Result<Option<PathBuf>> {
+        Ok(self.get::<Environment>("environment")?.map(|env| env.dropbox))
     }
 
     /// Return the tree roots required by continuous policies with valid paths.
@@ -2294,12 +2527,35 @@ impl Engine {
         Ok(())
     }
 
-    fn auto_queue(&self, id: &str) -> Result<()> {
+    /// Leave the intentionally released original alone until the user restores a local source.
+    fn skip_absent_archive(&self, managed: &Managed, source: Option<&Path>) -> Result<bool> {
+        if !managed.missing_archive_original(source) {
+            return Ok(false);
+        }
+        if managed.confirmed_archive(self.archive_status(&managed.item.id)?) {
+            return Ok(true);
+        }
+        // The watcher can see the original move while a release is still verifying its staged copy.
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state IN ('running','paused','cancelling')
+             AND json_extract(action,'$.kind')='commit_archive')",
+            [&managed.item.id],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn auto_queue(&self, managed: &Managed) -> Result<()> {
+        if managed.item.mode == Mode::Archive
+            && let Ok((source, _)) = self.paths(managed)
+            && self.skip_absent_archive(managed, source.as_deref())?
+        {
+            return Ok(());
+        }
         let action = serde_json::to_string(&Action::Reconcile)?;
         self.db.execute("INSERT INTO jobs(item,action,state,queued)
             SELECT ?1,?2,'queued',?3 WHERE NOT EXISTS
             (SELECT 1 FROM jobs WHERE item=?1 AND state IN ('queued','running','paused','cancelling','recovery_required'))",
-            params![id,action,now()])?;
+            params![managed.item.id,action,now()])?;
         Ok(())
     }
 
@@ -2332,14 +2588,13 @@ impl Engine {
     pub fn schedule(&self, started: u64, startup: bool) -> Result<()> {
         for managed in self.items()?.into_iter().filter(Managed::runs_automatically) {
             match managed.item.schedule {
-                Schedule::Startup if startup => self.auto_queue(&managed.item.id)?,
-                Schedule::Continuous if startup => self.auto_queue(&managed.item.id)?,
+                Schedule::Startup | Schedule::Continuous if startup => self.auto_queue(&managed)?,
                 Schedule::Continuous
                     if managed.item.mode == Mode::Backup
                         && matches!(managed.item.deletion, Deletion::Retain)
                         && self.retention_due(&managed.item)? =>
                 {
-                    self.auto_queue(&managed.item.id)?;
+                    self.auto_queue(&managed)?;
                 }
                 Schedule::Interval { seconds, catch_up } => {
                     let floor = if catch_up { 0 } else { started };
@@ -2350,7 +2605,7 @@ impl Engine {
                         |row| row.get(0),
                     )?;
                     if now().saturating_sub(last.max(floor)) >= seconds {
-                        self.auto_queue(&managed.item.id)?;
+                        self.auto_queue(&managed)?;
                     }
                 }
                 _ => {}
@@ -2403,6 +2658,9 @@ impl Engine {
 
     /// Execute a claimed job and persist the result.
     pub fn execute(&self, job: Work) -> Result<()> {
+        if let Ok(mut echoes) = self.sync_echoes.lock() {
+            echoes.remove(&job.item);
+        }
         self.active.set(Some(job.id));
         let result = self
             .checkpoint()
@@ -2785,7 +3043,14 @@ impl Engine {
                 let tx = self.db.unchecked_transaction()?;
                 self.save(&managed)?;
                 if activated && managed.watches_changes() && !managed.awaiting_review {
-                    self.queue_watch(&id, Action::Reconcile)?;
+                    let source = if managed.item.mode == Mode::Archive {
+                        self.paths(&managed)?.0
+                    } else {
+                        None
+                    };
+                    if !self.skip_absent_archive(&managed, source.as_deref())? {
+                        self.queue_watch(&id, Action::Reconcile)?;
+                    }
                 }
                 self.write_device()?;
                 tx.commit()?;
@@ -2818,8 +3083,24 @@ impl Engine {
                 Ok(Value::Null)
             }
             Request::Retry { job } => {
-                ensure!(self.db.execute("UPDATE jobs SET state='queued',error=NULL WHERE id=?1 AND state IN ('failed','recovery_required','cancelled')", [job])? == 1,
-                    "This job cannot be retried");
+                let transaction = self.db.transaction()?;
+                ensure!(
+                    transaction.execute(
+                        "UPDATE jobs SET state='queued',queued=?2,started=NULL,finished=NULL,error=NULL
+                         WHERE id=?1 AND state IN ('failed','recovery_required','cancelled')",
+                        params![job, now()],
+                    )? == 1,
+                    "This job cannot be retried"
+                );
+                for query in [
+                    "DELETE FROM progress WHERE job=?1",
+                    "DELETE FROM job_files WHERE job=?1",
+                    "DELETE FROM job_results WHERE job=?1",
+                    "DELETE FROM transfer_estimates WHERE job=?1",
+                ] {
+                    transaction.execute(query, [job])?;
+                }
+                transaction.commit()?;
                 Ok(Value::Null)
             }
             Request::Export => self.export(),
@@ -2888,6 +3169,152 @@ mod tests {
         result
     }
 
+    /// Estimate eligible backup and sync source files while restoring the full managed copy.
+    #[test]
+    fn storage_review_estimates_match_the_requested_copy() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let destination = dropbox.join("namespace/Managed/backup");
+            let source = fixture.join("source");
+            fs::create_dir_all(source.join("blocked"))?;
+            fs::create_dir_all(destination.join("blocked"))?;
+            fs::write(source.join("included"), b"abc")?;
+            fs::write(source.join("blocked/excluded"), b"excluded")?;
+            fs::write(destination.join("included"), b"abcd")?;
+            fs::write(destination.join("blocked/previous"), b"retained")?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"backup", "name":"Backup", "source":source, "destination":"backup",
+                    "mode":"backup", "exclusions":["blocked"]
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            for action in [Action::Reconcile, Action::Transition { mode: Mode::Sync }] {
+                let plan = engine.plan(&managed, &action)?;
+                assert_eq!(plan["estimated_bytes"], 3);
+                assert_eq!(plan["estimated_files"], 1);
+            }
+            let plan = engine.plan(
+                &managed,
+                &Action::Restore {
+                    target: fixture.join("new"),
+                },
+            )?;
+            assert_eq!(plan["estimated_bytes"], 12);
+            assert_eq!(plan["estimated_files"], 2);
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Cancel after staging all restored files, then publish only on an explicit retry.
+    #[test]
+    fn cancelled_restore_does_not_publish_stage() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = dropbox.join("source");
+            let relative = Path::new("nested/content.txt");
+            let target = fixture.join("restored");
+            fs::create_dir_all(source.join("nested"))?;
+            fs::write(source.join(relative), b"managed content")?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            engine.save(&Managed {
+                item: serde_json::from_value(json!({
+                    "id":"reference", "name":"Reference", "destination":"source", "mode":"reference"
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            })?;
+            let job = engine.enqueue("reference", &Action::Restore { target: target.clone() })?;
+            engine.db.execute_batch(
+                "CREATE TEMP TRIGGER cancel_staged_restore AFTER INSERT ON progress
+                 WHEN NEW.files = NEW.total BEGIN
+                    UPDATE jobs SET state='cancelling' WHERE id=NEW.job;
+                 END;",
+            )?;
+            engine.execute(engine.claim()?.context("Expected restore job")?)?;
+            let jobs = engine.request(Request::Jobs)?;
+            ensure!(jobs[0]["state"] == "cancelled", "Restore completed after cancellation");
+            assert!(!target.exists());
+            assert!(!fs::read_dir(&fixture)?.any(|entry| {
+                entry.is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with(".dropboxmate-"))
+            }));
+            assert_eq!(fs::read(source.join(relative))?, b"managed content");
+
+            engine.db.execute_batch("DROP TRIGGER cancel_staged_restore")?;
+            engine.request(Request::Retry { job })?;
+            engine.execute(engine.claim()?.context("Expected restore retry")?)?;
+            assert_eq!(engine.request(Request::Jobs)?[0]["state"], "completed");
+            assert_eq!(fs::read(target.join(relative))?, b"managed content");
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Refuse a verified deletion when the job is cancelled or the copy changed.
+    #[test]
+    fn verified_deletion_preserves_cancelled_or_changed_files() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let target = fixture.join("managed");
+            fs::write(&target, b"only copy")?;
+            let digest = files::hash(&target)?;
+            let job = engine.enqueue("mirror", &Action::Reconcile)?;
+            engine
+                .db
+                .execute("UPDATE jobs SET state='cancelling' WHERE id=?1", [job])?;
+            engine.active.set(Some(job));
+            let cancelled = engine.remove_verified_file(&target, &digest, "Copy changed");
+            assert!(cancelled.unwrap_err().to_string().contains("Cancelled"));
+            assert_eq!(fs::read(&target)?, b"only copy");
+
+            engine.active.set(None);
+            fs::write(&target, b"changed copy")?;
+            let changed = engine.remove_verified_file(&target, &digest, "Copy changed");
+            assert_eq!(changed.unwrap_err().to_string(), "Copy changed");
+            assert_eq!(fs::read(&target)?, b"changed copy");
+            let verified = files::hash(&target)?;
+            engine.remove_verified_file(&target, &verified, "Copy changed")?;
+            assert!(!target.exists());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
     /// Stop a cancelled archive verification without staging or removing the original.
     #[test]
     fn cancelled_archive_release_preserves_original() -> Result<()> {
@@ -2918,6 +3345,163 @@ mod tests {
             assert_eq!(fs::read(&source)?, b"same content");
             assert_eq!(fs::read(&archive)?, b"same content");
             assert!(!fixture.join(format!(".dropboxmate-archive-{id}")).exists());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Cancel Linked Storage setup after copying and leave the source at its ordinary path.
+    #[test]
+    fn cancelled_link_setup_keeps_source_in_place() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let source = fixture.join("original");
+            let destination = fixture.join("managed");
+            fs::write(&source, b"original data")?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"linked", "name":"Linked", "source":source, "destination":"managed",
+                    "mode":"linked"
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            let job = engine.enqueue("linked", &Action::Reconcile)?;
+            assert_eq!(engine.claim()?.context("Expected Linked Storage job")?.id, job);
+            engine.active.set(Some(job));
+            engine.db.execute_batch(
+                "CREATE TEMP TRIGGER cancel_link_after_copy AFTER INSERT ON progress
+                 WHEN NEW.files = NEW.total BEGIN
+                    UPDATE jobs SET state='cancelling' WHERE id=NEW.job;
+                 END;",
+            )?;
+            let error = engine
+                .link(&managed, &source, &destination)
+                .err()
+                .context("Linked Storage setup completed after cancellation")?;
+            assert!(error.to_string().contains("Cancelled"));
+            assert!(!fs::symlink_metadata(&source)?.is_symlink());
+            assert_eq!(fs::read(&source)?, b"original data");
+            assert_eq!(fs::read(&destination)?, b"original data");
+            assert!(!fixture.join(".dropboxmate-original-linked").exists());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Resume publication from an exact held link and keep ambiguous occupied paths intact.
+    #[test]
+    fn linked_reversal_recovers_a_held_link_without_overwriting() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let source = fixture.join("original");
+            let dropbox = fixture.join("dropbox");
+            let destination = dropbox.join("managed");
+            let held = fixture.join(".dropboxmate-link-item");
+            let stage = fixture.join(".dropboxmate-unlink-item");
+            fs::create_dir(&dropbox)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            fs::write(&destination, b"managed content")?;
+            fs::write(&stage, b"ambiguous older stage")?;
+            fs::write(&source, b"new user content")?;
+            symlink(&destination, &held)?;
+
+            let held_path = held.to_string_lossy();
+            let occupied = engine.unlink("item", &source, &destination).unwrap_err();
+            assert!(occupied.to_string().contains(held_path.as_ref()));
+            assert_eq!(fs::read(&source)?, b"new user content");
+            assert_eq!(fs::read_link(&held)?, destination);
+            assert_eq!(fs::read(&stage)?, b"ambiguous older stage");
+
+            let preserved = fixture.join("saved-user-content");
+            fs::rename(&source, &preserved)?;
+            fs::remove_file(&held)?;
+            fs::write(&held, b"unexpected original")?;
+            let unexpected = engine.unlink("item", &source, &destination).unwrap_err();
+            assert!(unexpected.to_string().contains(held_path.as_ref()));
+            assert!(!source.exists());
+            assert_eq!(fs::read(&held)?, b"unexpected original");
+
+            fs::remove_file(&held)?;
+            symlink(&destination, &held)?;
+            engine.unlink("item", &source, &destination)?;
+            assert_eq!(fs::read(&source)?, b"managed content");
+            assert_eq!(fs::read(&preserved)?, b"new user content");
+            assert!(!fs::symlink_metadata(&source)?.is_symlink());
+            assert!(fs::symlink_metadata(&held).is_err());
+            assert_eq!(fs::read(&stage)?, b"ambiguous older stage");
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Stop a linked release during verification and keep the linked and retained copies.
+    #[test]
+    fn cancelled_linked_release_preserves_original() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let destination = dropbox.join("namespace/Managed/linked");
+            let source = fixture.join("original");
+            let retained = fixture.join(".dropboxmate-original-linked");
+            fs::create_dir_all(destination.parent().unwrap())?;
+            fs::write(&destination, b"verified original")?;
+            fs::write(&retained, b"verified original")?;
+            symlink(&destination, &source)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let mut managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"linked", "name":"Linked", "source":source, "destination":"linked",
+                    "mode":"linked"
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: now(),
+            };
+            let action = Action::ReleaseLinkedOriginal;
+            let job = engine.enqueue("linked", &action)?;
+            engine
+                .db
+                .execute("UPDATE jobs SET state='cancelling' WHERE id=?1", [job])?;
+            engine.active.set(Some(job));
+            // Simulate a cancellation after the worker's dispatch checkpoint.
+            let error = engine
+                .run(&mut managed, action)
+                .err()
+                .context("Linked release completed after cancellation")?;
+            assert!(error.to_string().contains("Cancelled"));
+            assert_eq!(fs::read(&retained)?, b"verified original");
+            assert_eq!(fs::read(&destination)?, b"verified original");
+            assert_eq!(fs::read_link(&source)?, destination);
             Ok(())
         })();
         drop(engine);
@@ -2968,6 +3552,101 @@ mod tests {
         result
     }
 
+    /// Coalesce a sync echo while retaining real edits, root rescans and in-flight events.
+    #[test]
+    fn sync_watch_keeps_changes_around_a_completed_copy() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = fixture.join("source");
+            let destination = dropbox.join("namespace/Managed/sync");
+            let folder = source.join("folder");
+            fs::create_dir_all(&folder)?;
+            fs::create_dir_all(destination.join("folder"))?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"sync", "name":"Sync", "source":source, "destination":"sync",
+                    "mode":"sync", "schedule":{"kind":"continuous"}
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            engine.save(&managed)?;
+            let local = folder.join("file.txt");
+            let remote = destination.join("folder/file.txt");
+            fs::write(&local, b"older!")?;
+            fs::write(&remote, b"older!")?;
+            engine.baseline("sync", &files::scan(&source, &GlobSet::empty())?)?;
+            fs::write(&local, b"before")?;
+            engine.worker()?.sync(&managed, &source, &destination)?;
+            assert_eq!(fs::read(&remote)?, b"before");
+
+            engine.changed(std::slice::from_ref(&local))?;
+            assert!(engine.claim()?.is_none());
+
+            let renamed = source.join("FOLDER");
+            fs::rename(&folder, &renamed)?;
+            assert!(!engine.sync_events_already_reconciled(
+                "sync",
+                &source,
+                &destination,
+                &[&local],
+            )?);
+            fs::rename(&renamed, &folder)?;
+
+            let modified = fs::metadata(&local)?.modified()?;
+            fs::write(&local, b"edited")?;
+            fs::File::options()
+                .write(true)
+                .open(&local)?
+                .set_modified(modified)?;
+            engine.changed(std::slice::from_ref(&local))?;
+            let job = engine
+                .claim()?
+                .context("A same-size edit should queue a sync")?;
+            fs::write(&local, b"before")?;
+            engine.changed(std::slice::from_ref(&local))?;
+            let queued: bool = engine.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='queued')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(queued, "An event during a sync must remain queued");
+            engine.execute(job)?;
+            engine.execute(engine.claim()?.context("Expected queued sync")?)?;
+
+            fs::write(&local, b"same on both sides")?;
+            fs::write(&remote, b"same on both sides")?;
+            engine.changed(std::slice::from_ref(&local))?;
+            engine.execute(
+                engine
+                    .claim()?
+                    .context("Both sides changed from their baseline")?,
+            )?;
+            engine.changed(&[source])?;
+            assert!(
+                engine.claim()?.is_some(),
+                "Root coverage requires a full scan"
+            );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
     /// Keep older pending jobs visible alongside exactly 250 recent jobs.
     #[test]
     fn job_listing_keeps_older_pending_work() -> Result<()> {
@@ -2999,6 +3678,63 @@ mod tests {
             );
             let ids = rows.iter().map(|row| row["id"].as_i64().unwrap());
             assert!(ids.eq((7..=newest).rev().chain((1..=5).rev())));
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Keep recorded transfers for completed jobs and reset the attempt being retried.
+    #[test]
+    fn retry_clears_only_the_retried_attempt() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture)?;
+        let result = (|| {
+            engine.db.execute_batch(
+                r#"INSERT INTO jobs(id,item,action,state,queued,started,finished,error,attempts)
+                    VALUES (1,'backup','{"kind":"reconcile"}','failed',1,2,3,'read failed',1),
+                           (2,'backup','{"kind":"reconcile"}','completed',4,5,6,NULL,1);
+                INSERT INTO progress VALUES (1,2,1,42,'failed.txt'), (2,2,2,63,'completed.txt');
+                INSERT INTO job_files VALUES (1,0,'failed.txt',42), (2,0,'completed.txt',63);
+                INSERT INTO job_results VALUES (1,'{"count":1}'), (2,'{"count":0}');
+                INSERT INTO transfer_estimates VALUES (1,63), (2,63);"#,
+            )?;
+            let queued = now();
+            engine.request(Request::Retry { job: 1 })?;
+            assert!(engine.request(Request::Retry { job: 2 }).is_err());
+            let jobs = engine.request(Request::Jobs)?;
+            let retry = &jobs[1];
+            assert_eq!(retry["id"], 1);
+            assert_eq!(retry["state"], "queued");
+            assert!(retry["queued"].as_u64().is_some_and(|time| time >= queued));
+            assert_eq!(retry["attempts"], 1);
+            for key in [
+                "started",
+                "finished",
+                "error",
+                "total_files",
+                "processed_files",
+                "processed_bytes",
+                "total_bytes",
+                "current",
+                "result",
+            ] {
+                assert!(retry[key].is_null(), "Retry should clear {key}");
+            }
+            assert_eq!(engine.request(Request::JobDetails { job: 1 })?, json!([]));
+            assert_eq!(jobs[0]["processed_bytes"], 63);
+            assert_eq!(jobs[0]["result"], json!({"count": 0}));
+            assert_eq!(
+                engine.request(Request::JobDetails { job: 2 })?,
+                json!([{"path": "completed.txt", "bytes": 63}])
+            );
+            let claimed = engine.claim()?.context("The retry should be claimable")?;
+            assert_eq!(claimed.id, 1);
+            let jobs = engine.request(Request::Jobs)?;
+            assert_eq!(jobs[1]["attempts"], 2);
+            assert!(jobs[1]["finished"].is_null());
             Ok(())
         })();
         drop(engine);
@@ -3124,6 +3860,101 @@ mod tests {
         })();
         drop(engine);
         fs::remove_dir_all(state)?;
+        result
+    }
+
+    /// Quiet a confirmed release while its original is absent, then resume when it reappears.
+    #[test]
+    fn scheduled_archive_waits_for_its_released_original() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = fixture.join("original.txt");
+            fs::create_dir(&dropbox)?;
+            let archived = dropbox.join("namespace/Archives/archive.txt");
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let mut managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"archive", "name":"Archive", "source":source, "destination":"archive.txt",
+                    "mode":"archive", "schedule":{"kind":"interval","seconds":10,"catch_up":true}
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: now() - 60,
+            };
+            engine.save(&managed)?;
+
+            engine.schedule(now(), false)?;
+            let first = engine
+                .claim()?
+                .context("An unconfirmed missing source must report a failure")?;
+            let failed = first.id;
+            engine.execute(first)?;
+            assert_eq!(engine.request(Request::Jobs)?[0]["state"], "failed");
+            engine.db.execute(
+                "UPDATE jobs SET queued=?1 WHERE id=?2",
+                params![managed.last_run, failed],
+            )?;
+            let release = engine.enqueue("archive", &Action::CommitArchive { cloud_confirmed: true })?;
+            assert_eq!(engine.claim()?.context("Expected archive release")?.id, release);
+            assert!(engine.skip_absent_archive(&managed, Some(&source))?);
+            assert_eq!(engine.listing()?[0]["status"]["archive_released"], false);
+            engine.db.execute("UPDATE jobs SET state='cancelled' WHERE id=?1", [release])?;
+
+            engine.db.execute(
+                "INSERT INTO archive_state VALUES ('archive',?1,?2)",
+                params![managed.last_run, now()],
+            )?;
+            fs::create_dir_all(archived.parent().context("Expected archive parent")?)?;
+            fs::write(&archived, b"previous archive contents")?;
+            assert_eq!(engine.listing()?[0]["status"]["archive_released"], true);
+            assert_eq!(engine.listing()?[0]["status"]["backup_overdue"], false);
+            engine.schedule(now(), false)?;
+            assert!(engine.claim()?.is_none());
+
+            managed.item.schedule = Schedule::Continuous;
+            engine.save(&managed)?;
+            engine.schedule(now(), true)?;
+            engine.changed(std::slice::from_ref(&source))?;
+            assert!(engine.claim()?.is_none());
+            assert!(engine.watch_roots()?.contains(&source));
+
+            fs::write(&source, b"restored local contents")?;
+            assert_eq!(engine.listing()?[0]["status"]["archive_released"], false);
+            engine.changed(std::slice::from_ref(&source))?;
+            engine.execute(
+                engine
+                    .claim()?
+                    .context("A restored source must resume continuous work")?,
+            )?;
+            assert_eq!(engine.request(Request::Jobs)?[0]["state"], "completed");
+            assert!(engine.listing()?[0]["status"]["cloud_confirmed"].is_null());
+            assert_eq!(fs::read(&archived)?, b"restored local contents");
+            let version = fs::read_dir(engine.recovery_directory("archive")?)?
+                .next()
+                .context("Expected previous archive version")??
+                .path();
+            assert_eq!(fs::read(version.join("archive.txt"))?, b"previous archive contents");
+
+            managed.enabled = false;
+            engine.save(&managed)?;
+            engine.schedule(now(), true)?;
+            engine.changed(&[source])?;
+            assert!(engine.claim()?.is_none());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
         result
     }
 

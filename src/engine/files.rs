@@ -86,8 +86,45 @@ pub fn checked(path: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
-#[derive(PartialEq, Eq)]
-struct Fingerprint {
+/// Detect collisions with existing destination spellings before a full backup transfers entries.
+pub(super) fn check_destination_spelling(
+    destination: &Path,
+    incoming: &BTreeMap<PathBuf, String>,
+    existing: &BTreeMap<PathBuf, String>,
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if existing.is_empty() {
+        return Ok(());
+    }
+    for key in incoming.keys().filter(|key| !existing.contains_key(*key)) {
+        checkpoint()?;
+        require_destination_spelling(destination, key)?;
+    }
+    Ok(())
+}
+
+/// Require an existing destination entry to use the spelling of the incoming relative path.
+pub(super) fn require_destination_spelling(destination: &Path, key: &Path) -> Result<()> {
+    let candidate = destination.join(key);
+    if fs::symlink_metadata(&candidate).is_ok()
+        && let Some((root, true)) = path_with_disk_spelling(destination)
+        && let Some((actual, true)) = path_with_disk_spelling(&candidate)
+        && let Ok(spelling) = actual.strip_prefix(&root)
+        && spelling != key
+    {
+        bail!(
+            "“{}” and “{}” refer to the same entry in {}. Use a distinct name before retrying.",
+            key.display(),
+            spelling.display(),
+            destination.display()
+        );
+    }
+    Ok(())
+}
+
+/// Identify a stable filesystem entry without opening its contents.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Fingerprint {
     volume: u64,
     inode: u64,
     size: u64,
@@ -119,16 +156,19 @@ fn available(metadata: &fs::Metadata, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Reuse stable inventory digests without holding the cache across file reads.
-fn inventory_hash(path: &Path, checkpoint: &mut impl FnMut() -> Result<()>) -> Result<String> {
-    let metadata = fs::symlink_metadata(path)?;
-    available(&metadata, path)?;
+/// Reuse a digest when the inventory metadata still matches its cached fingerprint.
+fn inventory_hash(
+    path: &Path,
+    metadata: &fs::Metadata,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> Result<String> {
+    available(metadata, path)?;
     ensure!(
         metadata.is_file() && !metadata.is_symlink(),
         "Unsupported file: {}",
         path.display()
     );
-    let current = fingerprint(&metadata);
+    let current = fingerprint(metadata);
     let cached = HASH_CACHE.with_borrow(|cache| {
         cache.get(path)
             .filter(|(previous, _)| *previous == current)
@@ -164,6 +204,29 @@ pub fn logical_size(path: &Path) -> Result<(u64, u64)> {
         })
 }
 
+/// Count eligible source files without opening their contents or excluded directories.
+pub(super) fn source_size(path: &Path, excludes: &GlobSet) -> Result<(u64, u64)> {
+    let root = checked(path)?;
+    let (mut bytes, mut count) = (0_u64, 0_u64);
+    visit_tree(&root, 0, DirectoryOrder::Native, &mut |entry| {
+        let relative = entry.strip_prefix(&root)?;
+        if !relative.as_os_str().is_empty() && excludes.is_match(relative) {
+            return Ok(false);
+        }
+        let metadata = fs::symlink_metadata(entry)?;
+        if metadata.is_dir() {
+            available(&metadata, entry)?;
+            return Ok(true);
+        }
+        if metadata.is_file() {
+            bytes = bytes.saturating_add(metadata.len());
+            count = count.saturating_add(1);
+        }
+        Ok(false)
+    })?;
+    Ok((bytes, count))
+}
+
 /// Report free bytes on the volume that would hold a destination.
 pub fn free_bytes(path: &Path) -> Result<u64> {
     let ancestor = path
@@ -185,8 +248,65 @@ pub fn hash(path: &Path) -> Result<String> {
     hash_with_checkpoint(path, &mut || Ok(()))
 }
 
+/// Capture a small online file's fingerprint when its content matches the given digest.
+pub(super) fn verify_small_file(path: &Path, expected: &str) -> Result<Option<Fingerprint>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const LIMIT: u64 = 64 * 1024;
+    let path = checked(path)?;
+    let observed = fs::symlink_metadata(&path)?;
+    if !observed.is_file() || observed.len() > LIMIT {
+        return Ok(None);
+    }
+    available(&observed, &path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // The descriptor is live and Darwin fills the structure on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), volume.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let volume = unsafe { volume.assume_init() };
+    // A coarse filesystem clock could hide a quick same-size edit with a restored mtime.
+    if !volume
+        .f_fstypename
+        .iter()
+        .take(5)
+        .map(|&byte| byte as u8)
+        .eq(b"apfs\0".iter().copied())
+    {
+        return Ok(None);
+    }
+    let before = fingerprint(&observed);
+    if fingerprint(&file.metadata()?) != before {
+        return Ok(None);
+    }
+    let mut digest = blake3::Hasher::new();
+    let read = io::copy(&mut (&mut file).take(LIMIT + 1), &mut digest)?;
+    let after = fingerprint(&fs::symlink_metadata(&path)?);
+    Ok(
+        (read == before.size && before == after && digest.finalize().to_hex().as_str() == expected)
+            .then_some(before),
+    )
+}
+
+/// Confirm the exact spelling and fingerprint without reading file contents.
+pub(super) fn matches_fingerprint(path: &Path, expected: &Fingerprint) -> bool {
+    path_with_disk_spelling(path).is_some_and(|(actual, exact)| exact && actual == path)
+        && fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_file()
+                && available(&metadata, path).is_ok()
+                && fingerprint(&metadata) == *expected
+        })
+}
+
 /// Check job control between bounded reads while verifying a file digest.
-fn hash_with_checkpoint(path: &Path, checkpoint: &mut impl FnMut() -> Result<()>) -> Result<String> {
+pub(super) fn hash_with_checkpoint(
+    path: &Path,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
     const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
     let mut previous = None;
@@ -254,21 +374,22 @@ pub fn scan_with_checkpoint(
 ) -> Result<BTreeMap<PathBuf, String>> {
     checked(root)?;
     let mut entries = BTreeMap::new();
-    for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
-        entry.depth() == 0
-            || !excludes.is_match(entry.path().strip_prefix(root).unwrap_or(entry.path()))
-    }) {
+    visit_tree(root, 0, DirectoryOrder::Native, &mut |entry| {
+        let relative = entry.strip_prefix(root)?;
+        if !relative.as_os_str().is_empty() && excludes.is_match(relative) {
+            return Ok(false);
+        }
         checkpoint()?;
-        let entry = entry?;
-        let relative = entry.path().strip_prefix(root)?.to_owned();
-        let value = if entry.file_type().is_dir() {
-            available(&entry.metadata()?, entry.path())?;
+        let metadata = fs::symlink_metadata(entry)?;
+        let value = if metadata.is_dir() {
+            available(&metadata, entry)?;
             "directory".to_string()
         } else {
-            inventory_hash(entry.path(), &mut checkpoint)?
+            inventory_hash(entry, &metadata, &mut checkpoint)?
         };
-        entries.insert(relative, value);
-    }
+        entries.insert(relative.to_owned(), value);
+        Ok(metadata.is_dir())
+    })?;
     Ok(entries)
 }
 
@@ -294,29 +415,27 @@ pub(super) fn visit_metadata_tree(
     order: DirectoryOrder,
     mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<bool>,
 ) -> Result<()> {
-    visit_metadata_entry(path, 0, order, &|_| Ok(true), &mut visit)
+    visit_tree(path, 0, order, &mut |entry| {
+        let metadata = fs::symlink_metadata(entry)?;
+        Ok(visit(entry, &metadata)? && metadata.is_dir())
+    })
 }
 
 /// Descend after the visitor agrees to enumerate the directory.
-fn visit_metadata_entry(
+fn visit_tree(
     path: &Path,
     depth: usize,
     order: DirectoryOrder,
-    include: &impl Fn(&Path) -> Result<bool>,
-    visit: &mut impl FnMut(&Path, &fs::Metadata) -> Result<bool>,
+    visit: &mut impl FnMut(&Path) -> Result<bool>,
 ) -> Result<()> {
     const MAX_OPEN_DIRECTORIES: usize = 10;
-    if !include(path)? {
-        return Ok(());
-    }
-    let metadata = fs::symlink_metadata(path)?;
-    if !visit(path, &metadata)? || !metadata.is_dir() {
+    if !visit(path)? {
         return Ok(());
     }
     let children = fs::read_dir(path).with_context(|| format!("Could not read {}", path.display()))?;
     if order == DirectoryOrder::Native && depth + 1 < MAX_OPEN_DIRECTORIES {
         for child in children {
-            visit_metadata_entry(&child?.path(), depth + 1, order, include, visit)?;
+            visit_tree(&child?.path(), depth + 1, order, visit)?;
         }
     } else {
         // Close deep directory streams before descending to cap open handles.
@@ -327,7 +446,7 @@ fn visit_metadata_entry(
             children.sort_unstable();
         }
         for child in children {
-            visit_metadata_entry(&child, depth + 1, order, include, visit)?;
+            visit_tree(&child, depth + 1, order, visit)?;
         }
     }
     Ok(())
@@ -340,32 +459,26 @@ pub fn review_source(
     mut visit: impl FnMut(&Path, &fs::Metadata, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     checked(root)?;
-    let include = |entry: &Path| {
+    visit_tree(root, 0, DirectoryOrder::ByName, &mut |entry| {
         let path = entry.strip_prefix(root)?;
-        Ok(path.as_os_str().is_empty() || !excludes.is_match(path))
-    };
-    visit_metadata_entry(
-        root,
-        0,
-        DirectoryOrder::ByName,
-        &include,
-        &mut |entry, metadata| {
-            let path = entry.strip_prefix(root)?;
-            let issue = if available(metadata, entry).is_err() {
-                Some("Offline file or folder")
-            } else if path.to_str().is_none() {
-                Some("File name is not valid UTF-8")
-            } else if metadata.is_symlink() {
-                Some("Symbolic link")
-            } else if !metadata.is_file() && !metadata.is_dir() {
-                Some("Unsupported file type")
-            } else {
-                None
-            };
-            visit(path, metadata, issue)?;
-            Ok(issue.is_none())
-        },
-    )
+        if !path.as_os_str().is_empty() && excludes.is_match(path) {
+            return Ok(false);
+        }
+        let metadata = fs::symlink_metadata(entry)?;
+        let issue = if available(&metadata, entry).is_err() {
+            Some("Offline file or folder")
+        } else if path.to_str().is_none() {
+            Some("File name is not valid UTF-8")
+        } else if metadata.is_symlink() {
+            Some("Symbolic link")
+        } else if !metadata.is_file() && !metadata.is_dir() {
+            Some("Unsupported file type")
+        } else {
+            None
+        };
+        visit(path, &metadata, issue)?;
+        Ok(issue.is_none() && metadata.is_dir())
+    })
 }
 
 /// Create a gzip-compressed tar from the reviewed entries, preserving links as links.
@@ -684,9 +797,9 @@ mod tests {
             let target = root.join("target");
             let link = root.join("alias");
             fs::write(&source, "before")?;
-            let original = inventory_hash(&source, &mut || Ok(()))?;
+            let original = scan(&source, &GlobSet::empty())?[Path::new("")].clone();
             fs::write(&source, "change")?;
-            assert_ne!(original, inventory_hash(&source, &mut || Ok(()))?);
+            assert_ne!(original, scan(&source, &GlobSet::empty())?[Path::new("")]);
             assert!(copy(&source, &target, &original, None, |_| Ok(()), || Ok(())).is_err());
             assert!(!target.exists());
             copy(&source, &target, &hash(&source)?, None, |_| Ok(()), || Ok(()))?;
@@ -695,6 +808,64 @@ mod tests {
             assert!(checked(&link).is_err());
             assert!(copy(&source, &link, &hash(&source)?, None, |_| Ok(()), || Ok(())).is_err());
             Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    /// Inventory a deep tree while skipping excluded files and directory descendants.
+    #[test]
+    fn inventory_preserves_entries_around_excluded_directories() -> Result<()> {
+        use globset::{Glob, GlobSetBuilder};
+
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let excludes = GlobSetBuilder::new()
+                .add(Glob::new("**/blocked")?)
+                .add(Glob::new("*.tmp")?)
+                .build()?;
+            let contents = b"included content";
+            let mut expected = BTreeMap::from([(PathBuf::new(), "directory".into())]);
+            let mut relative = PathBuf::new();
+            for _ in 0..12 {
+                relative.push("deep");
+                let directory = root.join(&relative);
+                fs::create_dir(&directory)?;
+                fs::create_dir(directory.join("blocked"))?;
+                std::os::unix::fs::symlink("/missing", directory.join("blocked/alias"))?;
+                expected.insert(relative.clone(), "directory".into());
+            }
+            let included = relative.join("included");
+            fs::write(root.join(&included), contents)?;
+            fs::write(root.join("exclude.tmp"), b"excluded content")?;
+            expected.insert(included, blake3::hash(contents).to_hex().to_string());
+            assert_eq!(scan(&root, &excludes)?, expected);
+            assert!(scan(&root, &GlobSet::empty()).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    /// Compare incoming spellings using the destination volume's existing entries.
+    #[test]
+    fn inventory_spelling_detects_existing_aliases() -> Result<()> {
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("Documents"))?;
+        let result = (|| {
+            fs::write(root.join("Documents/Résumé.txt"), b"previous")?;
+            let existing = scan(&root, &GlobSet::empty())?;
+            let incoming = BTreeMap::from([(PathBuf::from("Documents/RÉSUMÉ.txt"), "new".into())]);
+            let validation = check_destination_spelling(&root, &incoming, &existing, || Ok(()));
+            if root.join("Documents/RÉSUMÉ.txt").is_file() {
+                assert!(validation.unwrap_err().to_string().contains("distinct name"));
+                assert_eq!(fs::read(root.join("Documents/Résumé.txt"))?, b"previous");
+            } else {
+                validation?;
+            }
+            let incoming = BTreeMap::from([(PathBuf::from("Documents/Another.txt"), "new".into())]);
+            check_destination_spelling(&root, &incoming, &existing, || Ok(()))
         })();
         fs::remove_dir_all(root)?;
         result

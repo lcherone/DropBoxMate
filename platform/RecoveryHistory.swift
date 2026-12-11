@@ -1,0 +1,253 @@
+import AppKit
+import Darwin
+import SwiftUI
+
+/// Identifies the selected item's Recovery folder, if it has previous copies.
+struct RecoveryHistory: Identifiable {
+    let id: String
+    let name: String
+    let folder: URL?
+}
+
+/// A saved file or folder inside a Recovery version directory.
+struct RecoveryVersion: Identifiable {
+    let url: URL
+    let saved: Date
+    let isDirectory: Bool
+
+    var id: URL { url }
+    var name: String { url.lastPathComponent }
+    var savedSecond: Double { saved.timeIntervalSince1970.rounded(.down) }
+}
+
+/// Read version names and timestamps without following aliases or opening file contents.
+struct RecoveryContents {
+    let versions: [RecoveryVersion]
+    let limited: Bool
+    let skipped: Bool
+
+    /// Scan one level of each version directory, with a bound on total entries inspected.
+    static func load(_ folder: URL, limit: Int = 2_000) throws -> Self {
+        try checkDirectoryChain(folder.deletingLastPathComponent())
+        _ = try directoryMetadata(folder)
+        var versions: [RecoveryVersion] = []
+        var visited = 0
+        var limited = false
+        var skipped = false
+        let items = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [],
+            options: .skipsSubdirectoryDescendants) { _, _ in
+            skipped = true
+            return true
+        }
+        scan: while let version = items?.nextObject() as? URL {
+            try Task.checkCancellation()
+            guard visited < limit else { limited = true; break }
+            visited += 1
+            guard UUID(uuidString: version.lastPathComponent) != nil else { continue }
+            guard let info = try? directoryMetadata(version) else { skipped = true; continue }
+            let time = info.st_birthtimespec.tv_sec > 0 ? info.st_birthtimespec : info.st_mtimespec
+            let saved = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
+            let files = FileManager.default.enumerator(at: version, includingPropertiesForKeys: [],
+                options: .skipsSubdirectoryDescendants) { _, _ in
+                skipped = true
+                return true
+            }
+            while let entry = files?.nextObject() as? URL {
+                try Task.checkCancellation()
+                guard visited < limit else { limited = true; break scan }
+                visited += 1
+                let name = entry.lastPathComponent
+                if name.hasPrefix(".dropboxmate-"), name.hasSuffix(".tmp"),
+                   UUID(uuidString: String(name.dropFirst(13).dropLast(4))) != nil { continue }
+                guard let info = try? metadata(entry) else { skipped = true; continue }
+                let kind = info.st_mode & mode_t(S_IFMT)
+                guard kind == mode_t(S_IFREG) || kind == mode_t(S_IFDIR) else { continue }
+                versions.append(RecoveryVersion(url: entry, saved: saved, isDirectory: kind == mode_t(S_IFDIR)))
+            }
+        }
+        versions.sort {
+            if $0.saved != $1.saved { return $0.saved > $1.saved }
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.url.path < $1.url.path : order == .orderedAscending
+        }
+        return Self(versions: versions, limited: limited, skipped: skipped)
+    }
+
+    /// Check that a selected entry and its containing directories still exist before revealing it.
+    static func canReveal(_ version: RecoveryVersion, inside folder: URL) -> Bool {
+        let versionFolder = version.url.deletingLastPathComponent()
+        guard versionFolder.deletingLastPathComponent().path == folder.path, canOpen(versionFolder),
+              let info = try? metadata(version.url) else { return false }
+        let kind = info.st_mode & mode_t(S_IFMT)
+        return kind == mode_t(S_IFREG) || kind == mode_t(S_IFDIR)
+    }
+
+    /// Recheck the folder and its ancestors before handing a path to Finder.
+    static func canOpen(_ folder: URL) -> Bool {
+        (try? checkDirectoryChain(folder)) != nil
+    }
+
+    /// Reject an ancestor replaced with a symbolic link after the service verified the path.
+    private static func checkDirectoryChain(_ folder: URL) throws {
+        let components = folder.pathComponents
+        guard folder.isFileURL, components.first == "/" else { throw POSIXError(.EINVAL) }
+        var current = URL(fileURLWithPath: "/", isDirectory: true)
+        for component in components.dropFirst() {
+            current.appendPathComponent(component, isDirectory: true)
+            guard try metadata(current).st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+                throw POSIXError(.ENOTDIR)
+            }
+        }
+    }
+
+    /// Check a directory's offline flag before asking Foundation to enumerate it.
+    private static func directoryMetadata(_ folder: URL) throws -> stat {
+        let info = try metadata(folder)
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { throw POSIXError(.ENOTDIR) }
+        // macOS marks a dataless File Provider directory with this flag.
+        guard info.st_flags & 0x4000_0000 == 0 else {
+            throw NSError(domain: "DropBoxMate", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Make the Recovery folder available offline in Dropbox, then refresh."
+            ])
+        }
+        return info
+    }
+
+    /// Read metadata for the entry itself, including symbolic links.
+    private static func metadata(_ url: URL) throws -> stat {
+        var info = stat()
+        let status = url.withUnsafeFileSystemRepresentation { path in
+            path.map { lstat($0, &info) } ?? -1
+        }
+        if status != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return info
+    }
+}
+
+/// Browse previous copies and reveal them in Finder without changing stored files.
+struct RecoveryHistorySheet: View {
+    let history: RecoveryHistory
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var scan: RecoveryContents?
+    @State private var search = ""
+    @State private var selection: URL?
+    @State private var refresh = 0
+    @State private var scanError: String?
+    @State private var revealError: String?
+
+    private var matches: [RecoveryVersion] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return scan?.versions.filter { query.isEmpty || $0.name.localizedStandardContains(query) } ?? []
+    }
+
+    var body: some View {
+        let rows = matches
+        VStack(spacing: 0) {
+            FormHeading(title: "Recovery Versions", symbol: "clock.arrow.circlepath", subtitle: history.name)
+                .padding(20)
+            Divider()
+            if history.folder == nil {
+                message("No previous copies", detail: "Previous copies appear here as they are saved.")
+            } else {
+                HStack(spacing: 10) {
+                    TextField("Search filenames", text: $search)
+                        .accessibilityLabel("Search Recovery filenames")
+                    Button("Refresh") { refresh += 1 }
+                }.padding(12)
+                Divider()
+                if let scanError {
+                    message("Couldn’t read Recovery", detail: scanError)
+                } else if let scan {
+                    if scan.versions.isEmpty {
+                        message("No previous copies found", detail: "")
+                    } else if rows.isEmpty {
+                        message("No matching filenames", detail: "Try another search.")
+                    } else {
+                        Table(rows, selection: $selection) {
+                            TableColumn("Name") { row in
+                                Label(row.name, systemImage: row.isDirectory ? "folder" : "doc")
+                                    .lineLimit(1).help(row.name)
+                            }
+                            TableColumn("Saved") { row in
+                                let date = Date.FormatStyle.dateTime.year().month(.abbreviated).day().hour().minute().second()
+                                let exact = row.saved.formatted(date.secondFraction(.fractional(3)))
+                                let sharesSecond = rows.contains {
+                                    $0.id != row.id && $0.name == row.name && $0.savedSecond == row.savedSecond
+                                }
+                                Text(sharesSecond ? exact : row.saved.formatted(date))
+                                    .foregroundStyle(.secondary)
+                                    .help(exact).accessibilityLabel(exact)
+                            }.width(min: 152, ideal: 180)
+                        }
+                    }
+                    if scan.limited || scan.skipped {
+                        Text(scan.limited ? "This list shows part of the Recovery folder. Open it in Finder to browse the rest."
+                             : "Some version folders were unavailable. Open Recovery in Finder to check them.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    }
+                } else {
+                    ProgressView().accessibilityLabel("Reading Recovery versions")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            if let revealError {
+                Label(revealError, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red).padding(12)
+            }
+            FormFooter {
+                if let folder = history.folder {
+                    Button("Open Recovery Folder") {
+                        revealError = RecoveryContents.canOpen(folder) && NSWorkspace.shared.open(folder)
+                            ? nil : "Couldn’t open Recovery in Finder."
+                    }
+                }
+                Spacer()
+                Button("Show in Finder") {
+                    guard let entry = rows.first(where: { $0.id == selection }),
+                          let folder = history.folder, RecoveryContents.canReveal(entry, inside: folder) else {
+                        revealError = "This version is unavailable. Refresh the list and try again."
+                        return
+                    }
+                    revealError = nil
+                    NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+                }.disabled(!rows.contains { $0.id == selection })
+                Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
+            }
+        }
+        .frame(width: 620, height: 440)
+        .background(Brand.canvas(scheme))
+        .task(id: refresh, load)
+    }
+
+    /// Present an empty or failed scan state in the list area.
+    private func message(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.headline)
+            if !detail.isEmpty { Text(detail).foregroundStyle(.secondary) }
+        }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    /// Scan off the interface thread and discard work when the sheet closes or reloads.
+    @MainActor private func load() async {
+        guard let folder = history.folder else { return }
+        scan = nil
+        selection = nil
+        scanError = nil
+        revealError = nil
+        let worker = Task.detached(priority: .userInitiated) { try RecoveryContents.load(folder) }
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            if !Task.isCancelled { scan = result }
+        } catch {
+            if !Task.isCancelled { scanError = error.localizedDescription }
+        }
+    }
+}

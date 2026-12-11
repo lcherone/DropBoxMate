@@ -7,7 +7,7 @@ cargo build --locked --profile "$profile" --bin dropboxmate-service --bin dropbo
 if [[ "$profile" == dev ]]; then profile=debug; fi
 app="$PWD/dist/DropBoxMate.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-swiftc -parse-as-library -module-cache-path "$PWD/target/swift-module-cache" -O -target "$(uname -m)-apple-macos13.0" platform/Design.swift platform/Desktop.swift -o "$app/Contents/MacOS/DropBoxMate"
+swiftc -parse-as-library -module-cache-path "$PWD/target/swift-module-cache" -O -target "$(uname -m)-apple-macos13.0" platform/Design.swift platform/Desktop.swift platform/RecoveryHistory.swift -o "$app/Contents/MacOS/DropBoxMate"
 install -m 755 "target/$profile/dropboxmate-service" "$app/Contents/MacOS/dropboxmate-service"
 install -m 755 "target/$profile/dropboxmate-cli" "$app/Contents/MacOS/dropboxmate-cli"
 install -m 644 scripts/Info.plist "$app/Contents/Info.plist"

@@ -6,6 +6,8 @@
 
 Open **Settings** from the sidebar or press **Command–Comma**. Under **Storage**, use the detected folder or choose your existing local Dropbox folder. The default managed directory is `Dropbox/DropBoxMate`, where the app keeps managed copies, archives, recovery files and the portable manifest. The storage engine uses the local filesystem. The Dropbox desktop app handles upload, download and hydration.
 
+If DropBoxMate reports **Dropbox folder unavailable**, open **Storage Settings** to check the configured path. Reconnect the folder at that path to resume storage operations. Managed items and Activity remain available for review while the folder is offline. You can choose a different folder when this Mac has no managed items.
+
 ## Pick a policy
 
 Open **Managed Storage** and use **Choose File or Folder…** or **Enter Path…**. Both options move under **Add Item** after you add your first item. You can also drop a file or folder onto the page.
@@ -17,7 +19,7 @@ Use **Review Policy** to check the destination and what DropBoxMate will do. For
 - **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. Continuous backups check expired retention even when the source has no new changes. Other schedules check retention when a backup runs.
 - **Two-way Sync** reconciles changes from either location. When both versions change independently, review the conflict and choose a version, preserve both, or resolve it manually.
 - **Linked Storage** verifies a managed copy, then links the original path to it. Clear any exclusion patterns under **Scheduling and file rules** so the managed copy includes every file. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
-- **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Archive policies with exclusions keep the original. Use the Dropbox controls in Finder to make the archive online-only if desired.
+- **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Archive policies with exclusions keep the original. After release, **Verify** and **Restore To…** remain available, and automatic runs wait for the local source to reappear. Use the Dropbox controls in Finder to make the archive online-only if desired.
 - **Dropbox Reference** registers an existing Dropbox location. Use **Restore To** to write a verified local copy at a new path.
 
 Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
@@ -34,9 +36,11 @@ Open DropBoxMate from Applications once so macOS can discover the services. If t
 
 **Settings → Processing** controls concurrency, per-worker speed, the disk space reserve and battery behaviour. Two workers process independent jobs by default, with a choice of one to four. Jobs for a single item run in order, and storage-changing transitions run exclusively. Pause or cancel at a safe checkpoint.
 
-Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Background Service** controls the queue and login startup. The menu bar companion provides quick actions and can start at login. Notification delivery requires macOS permission.
+Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Settings → Background Service** shows whether login startup is on. Turning it off leaves the current service running. If it needs repair after you move the app, choose **Repair Login Startup** to register the current copy. The menu bar companion provides quick actions and can start at login. Notification delivery requires macOS permission.
 
 When an item already has work in progress or queued, **Save Changes** adds the edit to Activity as a **Policy Change**. The edit applies after the earlier work for that item and before its later jobs. You can cancel a queued edit in Activity.
+
+Activity explains when processing is paused. Use **Resume Queue** to release a manual pause. If processing is paused on battery, connect the Mac to power.
 
 ## Restore a local copy
 
@@ -47,7 +51,7 @@ When an item already has work in progress or queued, **Save Changes** adds the e
 
 DropBoxMate verifies the restored files against Dropbox before placing them at the destination. To replace a Linked Storage item’s symbolic link with ordinary local files at the original path, use **More → Restore Ordinary Files…**.
 
-**Restore To…** uses the current Dropbox copy. To look for a previous copy of a changed or deleted file, select its managed item and choose **More → Show Recovery in Finder**. Open the version folders to find the file you need, then copy it to a new local path. Use Finder’s Date Modified column to help identify a version.
+**Restore To…** uses the current Dropbox copy. For a previous copy of a changed or deleted file, select its managed item and choose **More → Browse Recovery…**. Search by filename and use the **Saved** column to identify the version. Select it and choose **Show in Finder** to copy it to a new local path. Use **Open Recovery Folder** to browse the full history in Finder.
 
 ## Recover on another Mac
 

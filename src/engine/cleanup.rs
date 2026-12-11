@@ -296,7 +296,7 @@ impl Engine {
         source: &Path,
         digest: &str,
     ) -> Result<()> {
-        let copy = self.recover_entry(id, &destination.join(source), digest)?;
+        let copy = self.recover_entry(id, &Self::entry(destination, source), digest)?;
         let version = copy
             .parent()
             .context("Missing Recovery version directory")?;
