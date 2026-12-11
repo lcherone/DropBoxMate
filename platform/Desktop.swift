@@ -35,6 +35,19 @@ enum ServiceConnection {
     }
 }
 
+/// The launch agent's configuration for the current app bundle.
+enum LoginStartup: String {
+    case enabled, disabled, repair
+
+    var title: String {
+        switch self {
+        case .enabled: return "On"
+        case .disabled: return "Off"
+        case .repair: return "Needs repair"
+        }
+    }
+}
+
 /// Talks to the separately running Rust storage service.
 final class StorageModel: ObservableObject {
     /// A complete poll or a connection state to show while keeping the last data available.
@@ -44,6 +57,9 @@ final class StorageModel: ObservableObject {
     }
 
     @Published private(set) var connection = ServiceConnection.starting
+    @Published private(set) var loginStartup: LoginStartup?
+    @Published private(set) var checkingLoginStartup = false
+    @Published private(set) var loginStartupError: String?
     @Published var status: Record = [:]
     @Published var items: [Record] = []
     @Published var jobs: [Record] = []
@@ -266,25 +282,53 @@ final class StorageModel: ObservableObject {
         return try JSONSerialization.jsonObject(with: response, options: .fragmentsAllowed)
     }
 
-    /// Enable or disable the bundled launch agent.
-    func login(_ enable: Bool) {
+    /// Read the launch agent, optionally after applying the user's change.
+    func checkLoginStartup(after action: String? = nil) {
+        guard !checkingLoginStartup else { return }
+        checkingLoginStartup = true
+        loginStartupError = nil
         queue.async {
-            let task = Process()
-            let errors = Pipe()
-            task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/login-agent.sh")
-            task.arguments = [enable ? "enable" : "disable", Bundle.main.bundlePath]
-            task.standardError = errors
-            do {
-                try task.run()
-                let output = errors.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                if task.terminationStatus != 0 {
-                    DispatchQueue.main.async { self.error = String(decoding: output, as: UTF8.self) }
+            let change = action.map { action in Result { try self.runLoginCommand(action) } }
+            let check = Result { () throws -> LoginStartup in
+                guard let status = LoginStartup(rawValue: try self.runLoginCommand("check")) else {
+                    throw CocoaError(.fileReadCorruptFile)
                 }
-            } catch {
-                DispatchQueue.main.async { self.error = error.localizedDescription }
+                return status
+            }
+            DispatchQueue.main.async {
+                self.loginStartup = try? check.get()
+                self.checkingLoginStartup = false
+                if case .failure(let error) = change {
+                    self.loginStartupError = "Could not update login startup. \(error.localizedDescription)"
+                } else if case .failure(let error) = check {
+                    self.loginStartupError = "Could not check login startup. \(error.localizedDescription)"
+                }
             }
         }
+    }
+
+    /// Return the bundled launch-agent script's status or combined error output.
+    private func runLoginCommand(_ command: String) throws -> String {
+        let task = Process()
+        let output = Pipe()
+        task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/login-agent.sh")
+        switch command {
+        case "disable": task.arguments = [command, "--keep-running"]
+        case "enable": task.arguments = [command, Bundle.main.bundlePath, "--keep-running"]
+        default: task.arguments = [command, Bundle.main.bundlePath]
+        }
+        task.standardOutput = output
+        task.standardError = output
+        try task.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard task.terminationStatus == 0 else {
+            throw NSError(domain: "DropBoxMate", code: Int(task.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: message.isEmpty ? "The launch agent command failed." : message
+            ])
+        }
+        return message
     }
 }
 
@@ -1189,12 +1233,29 @@ struct DesktopView: View {
                 if model.status["battery_paused"] as? Bool == true {
                     Label("Processing paused on battery", systemImage: "battery.50")
                 }
-                Menu("Login Startup") {
-                    Button("Enable at Login") { model.login(true) }
-                    Button("Disable at Login") { model.login(false) }
+            }
+            SwiftUI.Section("Login Startup") {
+                LabeledContent("Start at login", value: model.checkingLoginStartup
+                    ? "Checking…" : model.loginStartup?.title ?? "Unavailable")
+                if let startup = model.loginStartup {
+                    if startup != .enabled {
+                        Button(startup == .repair ? "Repair Login Startup" : "Enable at Login") {
+                            model.checkLoginStartup(after: "enable")
+                        }.disabled(model.checkingLoginStartup)
+                    }
+                    if startup != .disabled {
+                        Button("Disable at Login") { model.checkLoginStartup(after: "disable") }
+                            .disabled(model.checkingLoginStartup)
+                    }
+                } else if !model.checkingLoginStartup {
+                    Button("Check Again") { model.checkLoginStartup() }
+                }
+                if let error = model.loginStartupError {
+                    Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
                 }
             }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
+                .onAppear { model.checkLoginStartup() }
         case .recovery:
             Form {
             SwiftUI.Section {
