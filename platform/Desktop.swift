@@ -1476,9 +1476,10 @@ struct DesktopView: View {
         return path
     }
 
-    /// Keep the selected relative path after confirming that a different root spelling names the same directory.
-    private func dropboxRelativePath(_ path: String, root: String) -> String? {
-        let prefix = root + "/"
+    /// Find a path within a directory while preserving the selected spelling.
+    private func relativeStoragePath(_ path: String, inside root: String) -> String? {
+        if path == root { return "" }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
         if path.hasPrefix(prefix) {
             return String(path.dropFirst(prefix.count))
         }
@@ -1486,7 +1487,7 @@ struct DesktopView: View {
         let rootURL = URL(fileURLWithPath: root, isDirectory: true)
         let sourceParts = URL(fileURLWithPath: path).pathComponents
         let rootParts = rootURL.pathComponents
-        guard sourceParts.count > rootParts.count,
+        guard sourceParts.count >= rootParts.count,
               zip(sourceParts, rootParts).allSatisfy({ $0.0.caseInsensitiveCompare($0.1) == .orderedSame })
         else { return nil }
 
@@ -1517,7 +1518,11 @@ struct DesktopView: View {
         guard !dropboxUnavailable else { model.error = dropboxReconnectMessage; return }
         let path = storagePath(url)
         let name = url.lastPathComponent
-        let relative = dropboxRelativePath(path, root: root)
+        let relative = relativeStoragePath(path, inside: root)
+        if relative == "" || (relative == nil && relativeStoragePath(root, inside: path) != nil) {
+            model.error = "Choose a file or folder inside Dropbox, or a separate local source."
+            return
+        }
         let defaults = model.status["preferences"] as? Record ?? [:]
         var value = Draft(path: path, name: name, destination: relative ?? name,
                           mode: relative == nil ? "backup" : "reference")
