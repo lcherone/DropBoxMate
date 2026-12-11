@@ -1727,6 +1727,8 @@ impl Engine {
                 }
                 Mode::Reference => "Check the registered Dropbox location.",
             },
+            Action::UpdatePolicy { .. } => "Save the reviewed storage policy.",
+            Action::ExcludePath { .. } => "Add the reviewed path to the policy exclusions.",
             Action::Preflight => {
                 "Check the local source for unsupported or offline entries without reading contents."
             }
@@ -1824,6 +1826,13 @@ impl Engine {
                     )?;
                 }
                 self.save(managed)?;
+            }
+            Action::UpdatePolicy { item } => {
+                self.apply_policy(managed, *item)?;
+            }
+            Action::ExcludePath { scan, path } => {
+                let item = self.policy_with_exclusion(managed, scan, &path)?;
+                self.apply_policy(managed, item)?;
             }
             Action::Preflight => self.preflight(managed, local()?)?,
             Action::CompressedBackup => self.compressed_backup(managed, local()?)?,
@@ -2183,7 +2192,8 @@ impl Engine {
                 Schedule::Interval { seconds, catch_up } => {
                     let floor = if catch_up { 0 } else { started };
                     let last: u64 = self.db.query_row(
-                        "SELECT COALESCE(MAX(queued),0) FROM jobs WHERE item=?1",
+                        "SELECT COALESCE(MAX(queued),0) FROM jobs WHERE item=?1
+                         AND json_extract(action,'$.kind') NOT IN ('update_policy','exclude_path')",
                         [&managed.item.id],
                         |row| row.get(0),
                     )?;
@@ -2209,10 +2219,16 @@ impl Engine {
                  WHERE candidate.state='queued' AND NOT EXISTS (
                     SELECT 1 FROM jobs AS active WHERE active.state IN ('running','paused','cancelling')
                     AND (active.item=candidate.item
-                      OR json_extract(active.action,'$.kind') NOT IN ('reconcile','incremental','verify')
+                      OR (json_extract(active.action,'$.kind') IN ('update_policy','exclude_path')
+                          AND json_extract(candidate.action,'$.kind') IN ('update_policy','exclude_path'))
+                      OR json_extract(active.action,'$.kind') NOT IN ('reconcile','incremental','verify','update_policy','exclude_path')
                       OR EXISTS(SELECT 1 FROM items WHERE id IN (active.item,candidate.item)
                                 AND json_extract(data,'$.item.mode')='linked')
-                      OR json_extract(candidate.action,'$.kind') NOT IN ('reconcile','incremental','verify')))
+                      OR json_extract(candidate.action,'$.kind') NOT IN ('reconcile','incremental','verify','update_policy','exclude_path')))
+                 AND NOT EXISTS (
+                    SELECT 1 FROM jobs AS pending WHERE pending.state='queued' AND pending.item=candidate.item
+                    AND pending.id<candidate.id
+                    AND json_extract(pending.action,'$.kind') IN ('update_policy','exclude_path'))
                  ORDER BY candidate.id LIMIT 1",
                 [],
                 |row| {
@@ -2288,27 +2304,124 @@ impl Engine {
         Ok(Value::Null)
     }
 
+    /// Build an edited policy while retaining the item's operational state.
+    fn revised_policy(&self, before: &Managed, item: Item) -> Result<Managed> {
+        ensure!(
+            before.item.id == item.id
+                && before.item.source == item.source
+                && before.item.destination == item.destination
+                && before.item.mode == item.mode,
+            "Review a storage transition before changing paths or mode"
+        );
+        let after = Managed {
+            item,
+            enabled: before.enabled,
+            source_override: before.source_override.clone(),
+            last_run: before.last_run,
+        };
+        self.validate(&after)?;
+        Ok(after)
+    }
+
+    /// Publish an item edit from the service or from the policy worker.
+    fn apply_policy(&self, before: &Managed, item: Item) -> Result<Value> {
+        let after = self.revised_policy(before, item)?;
+        self.save(&after)?;
+        if let Err(error) = self.export() {
+            self.save(before)?;
+            return Err(error);
+        }
+        Ok(json!(after))
+    }
+
+    /// Add the exact path from a completed scan to the current exclusions.
+    fn policy_with_exclusion(&self, managed: &Managed, scan: i64, path: &str) -> Result<Item> {
+        files::relative(Path::new(path))?;
+        let raw: String = self.db.query_row(
+            "SELECT data FROM job_results JOIN jobs ON jobs.id=job_results.job
+             WHERE jobs.id=?1 AND jobs.item=?2 AND jobs.state='completed'
+             AND json_extract(jobs.action,'$.kind')='preflight'",
+            params![scan, managed.item.id],
+            |row| row.get(0),
+        )?;
+        let result: Value = serde_json::from_str(&raw)?;
+        ensure!(
+            result["source"] == json!(self.paths(managed)?.0)
+                && result["issues"].as_array().is_some_and(|issues| issues
+                    .iter()
+                    .any(|issue| issue["path"] == path && issue["excludable"] == true)),
+            "Run a new source check before excluding this entry"
+        );
+        let mut item = managed.item.clone();
+        let rule = globset::escape(&path.replace('\\', "\\\\"));
+        if !item.exclusions.contains(&rule) {
+            item.exclusions.push(rule);
+        }
+        Ok(item)
+    }
+
+    /// Keep immediate saves for idle items and defer edits behind conflicting work.
+    fn submit_policy(&self, before: &Managed, item: Item, action: Action) -> Result<Value> {
+        let id = &before.item.id;
+        let busy: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE
+                (item=?1 AND state IN ('queued','running','paused','cancelling'))
+                 OR (state IN ('running','paused','cancelling') AND json_extract(action,'$.kind')
+                     IN ('unlink','unmanage','transition','convert_reference','remap_reference','update_policy','exclude_path')))",
+            [id],
+            |row| row.get(0),
+        )?;
+        if busy {
+            self.revised_policy(before, item)?;
+            let job = self.enqueue(id, &action)?;
+            return Ok(json!({"queued":true,"job":job}));
+        }
+        self.apply_policy(before, item)
+    }
+
+    /// Persist a job and return the identifier shown in Activity.
+    fn enqueue(&self, id: &str, action: &Action) -> Result<i64> {
+        self.db.execute(
+            "INSERT INTO jobs(item,action,state,queued) VALUES (?1,?2,'queued',?3)",
+            params![id, serde_json::to_string(action)?, now()],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    /// Protect in-flight item snapshots and serialize operations that publish configuration.
+    fn check_configuration_edit(&self, request: &Request) -> Result<()> {
+        let (item, replaces_configuration) = match request {
+            Request::Configure { .. } | Request::Import | Request::RecoverConfiguration { .. } => {
+                (None, true)
+            }
+            Request::Enable { id, .. } | Request::Remove { id } => (Some(id.as_str()), false),
+            Request::Add { .. } | Request::Export => (None, false),
+            _ => return Ok(()),
+        };
+        let (item_busy, configuration_busy): (bool, bool) = self.db.query_row(
+            "SELECT
+                COALESCE(MAX(CASE WHEN item=?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(MAX(CASE WHEN ?2 OR json_extract(action,'$.kind') IN
+                    ('unlink','unmanage','transition','convert_reference','remap_reference','update_policy','exclude_path')
+                    THEN 1 ELSE 0 END), 0)
+             FROM jobs WHERE state IN ('running','paused','cancelling')",
+            params![item, replaces_configuration],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        ensure!(
+            !item_busy,
+            "Wait for this item's current operation to finish before editing it."
+        );
+        ensure!(
+            !configuration_busy,
+            "Wait for the current operation to finish before changing shared configuration."
+        );
+        Ok(())
+    }
+
     /// Handle a service operation without performing long-running transfers.
     pub fn request(&mut self, request: Request) -> Result<Value> {
-        if matches!(
-            &request,
-            Request::Configure { .. }
-                | Request::Add { .. }
-                | Request::UpdateItem { .. }
-                | Request::ExcludePath { .. }
-                | Request::Enable { .. }
-                | Request::Remove { .. }
-                | Request::Export
-                | Request::Import
-                | Request::RecoverConfiguration { .. }
-        ) {
-            let active: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('running','paused','cancelling'))", [], |row| row.get(0))?;
-            ensure!(
-                !active,
-                "Wait for the active operation before editing configuration"
-            );
-        }
+        self.check_configuration_edit(&request)?;
         match request {
             Request::Status => {
                 let env = self.get::<Environment>("environment")?;
@@ -2376,50 +2489,15 @@ impl Engine {
             }
             Request::UpdateItem { item } => {
                 let before = self.item(&item.id)?;
-                ensure!(
-                    before.item.source == item.source
-                        && before.item.destination == item.destination
-                        && before.item.mode == item.mode,
-                    "Review a storage transition before changing paths or mode"
-                );
-                let after = Managed {
-                    item,
-                    enabled: before.enabled,
-                    source_override: before.source_override.clone(),
-                    last_run: before.last_run,
+                let action = Action::UpdatePolicy {
+                    item: Box::new(item.clone()),
                 };
-                self.validate(&after)?;
-                self.save(&after)?;
-                if let Err(error) = self.export() {
-                    self.save(&before)?;
-                    return Err(error);
-                }
-                Ok(json!(after))
+                self.submit_policy(&before, item, action)
             }
             Request::ExcludePath { id, scan, path } => {
-                files::relative(Path::new(&path))?;
-                let managed = self.item(&id)?;
-                let raw: String = self.db.query_row(
-                    "SELECT data FROM job_results JOIN jobs ON jobs.id=job_results.job
-                     WHERE jobs.id=?1 AND jobs.item=?2 AND jobs.state='completed'
-                     AND json_extract(jobs.action,'$.kind')='preflight'",
-                    params![scan, id],
-                    |row| row.get(0),
-                )?;
-                let result: Value = serde_json::from_str(&raw)?;
-                ensure!(
-                    result["source"] == json!(self.paths(&managed)?.0)
-                        && result["issues"].as_array().is_some_and(|issues| issues
-                            .iter()
-                            .any(|issue| issue["path"] == path && issue["excludable"] == true)),
-                    "Run a new source check before excluding this entry"
-                );
-                let mut item = managed.item;
-                let rule = globset::escape(&path.replace('\\', "\\\\"));
-                if !item.exclusions.contains(&rule) {
-                    item.exclusions.push(rule);
-                }
-                self.request(Request::UpdateItem { item })
+                let before = self.item(&id)?;
+                let item = self.policy_with_exclusion(&before, scan, &path)?;
+                self.submit_policy(&before, item, Action::ExcludePath { scan, path })
             }
             Request::Conflicts { id } => {
                 let mut statement = self
@@ -2508,11 +2586,7 @@ impl Engine {
                 if matches!(action, Action::Reconcile | Action::CompressedBackup) {
                     ensure!(item.enabled, "Item is suspended");
                 }
-                self.db.execute(
-                    "INSERT INTO jobs(item,action,state,queued) VALUES (?1,?2,'queued',?3)",
-                    params![id, serde_json::to_string(&action)?, now()],
-                )?;
-                Ok(json!(self.db.last_insert_rowid()))
+                Ok(json!(self.enqueue(&id, &action)?))
             }
             Request::Pause { paused } => {
                 self.set("paused", &paused)?;

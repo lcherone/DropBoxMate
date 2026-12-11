@@ -24,6 +24,8 @@ Unsupported links inside a source and files macOS reports as dataless can stop a
 
 Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Background Service** controls the queue and login startup. The menu bar companion provides quick actions and can start at login. Notification delivery requires macOS permission.
 
+When an item already has work in progress or queued, **Save Changes** adds the edit to Activity as a **Policy Change**. The edit applies after the earlier work for that item and before its later jobs. You can cancel a queued edit in Activity.
+
 ## Recover on another Mac
 
 Select the Dropbox directory containing your manifest. Review the definitions in the recovery wizard, import suspended, review local mappings and choose which items to restore or activate. **Settings → Machine Recovery** also accepts standalone configuration files and can export a copy.

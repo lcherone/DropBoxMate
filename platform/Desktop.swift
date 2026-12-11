@@ -172,6 +172,68 @@ struct PathEntry: Identifiable {
     let complete: (String) -> Void
 }
 
+/// A service plan awaiting explicit confirmation.
+private struct OperationReview: Identifiable {
+    let id = UUID()
+    let effects: String
+    let localLabel: String
+    let localPath: String?
+    let dropboxPath: String?
+    let estimatedSize: String?
+    let confirmsUpload: Bool
+    let queue: () -> Void
+}
+
+/// A branded review sheet with selectable paths and a separate confirmation footer.
+private struct OperationReviewSheet: View {
+    let review: OperationReview
+    let cancel: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    FormHeading(title: "Review Storage Operation", symbol: "checklist", subtitle: review.effects)
+                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
+                        if let path = review.localPath { row(review.localLabel, path, isPath: true) }
+                        if let path = review.dropboxPath { row("Dropbox", path, isPath: true) }
+                        if let size = review.estimatedSize { row("Estimated size", size, isPath: false) }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 4)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
+                    .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+                    if review.confirmsUpload {
+                        Label("Confirm that Dropbox shows the upload has completed.", systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(.orange)
+                    }
+                }.padding(24)
+            }
+            FormFooter {
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Queue Operation", action: review.queue)
+                    .buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
+            }
+        }
+        .frame(width: 590, height: 345)
+        .background(Brand.canvas(scheme))
+    }
+
+    /// Align the label and keep the full value selectable as it wraps.
+    private func row(_ label: String, _ value: String, isPath: Bool) -> some View {
+        GridRow {
+            Text(label).font(.subheadline.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
+            Text(value)
+                .font(isPath ? .system(.callout, design: .monospaced) : .callout)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(.vertical, 10)
+    }
+}
+
 /// Native navigation, item details, activity and first-run recovery.
 struct DesktopView: View {
     @StateObject var model = StorageModel()
@@ -185,6 +247,7 @@ struct DesktopView: View {
     @State private var draft: Draft?
     @State private var recovery: RecoveryDraft?
     @State private var offeredRecovery = false
+    @State private var operationReview: OperationReview?
     @State private var pathEntry: PathEntry?
     @State private var pathCompletion: (() -> Void)?
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -240,6 +303,10 @@ struct DesktopView: View {
         }
         .preferredColorScheme(preferredScheme)
         .sheet(item: $draft) { value in setup(value).preferredColorScheme(preferredScheme) }
+        .sheet(item: $operationReview) { review in
+            OperationReviewSheet(review: review) { operationReview = nil }
+                .preferredColorScheme(preferredScheme)
+        }
         .sheet(item: $recovery) { value in
             RecoveryView(draft: value, model: model) {
                 recovery = nil
@@ -434,7 +501,17 @@ struct DesktopView: View {
         }
     }
 
+    /// Find a pending policy edit so the item can show its queue status.
+    private func pendingPolicy(_ id: String) -> Record? {
+        model.jobs.first { job in
+            job["item"] as? String == id &&
+                ["queued", "running", "paused"].contains(job["state"] as? String ?? "") &&
+                ["update_policy", "exclude_path"].contains((job["action"] as? Record)?["kind"] as? String ?? "")
+        }
+    }
+
     private func itemState(_ id: String, _ row: Record) -> String {
+        if pendingPolicy(id) != nil { return "Policy change pending" }
         if row["enabled"] as? Bool == false { return "Suspended" }
         let status = row["status"] as? Record ?? [:]
         if (status["conflicts"] as? Int ?? 0) > 0 { return "Conflict" }
@@ -523,6 +600,13 @@ struct DesktopView: View {
                         }
                     }
                 }.fixedSize()
+            }
+            if pendingPolicy(id) != nil {
+                HStack {
+                    Label("Policy change pending", systemImage: "clock").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("View in Activity") { section = .activity }
+                }.font(.callout)
             }
             if canCheck {
                 sourceNotice(id, check: check, checking: checking, enabled: enabled)
@@ -657,7 +741,8 @@ struct DesktopView: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
                                 Text(name).fontWeight(.semibold)
-                                Text(action == "preflight" ? "Source Check" : action.replacingOccurrences(of: "_", with: " ").capitalized)
+                                Text(["preflight":"Source Check", "update_policy":"Policy Change", "exclude_path":"Add Exclusion"][action]
+                                     ?? action.replacingOccurrences(of: "_", with: " ").capitalized)
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 if state == "completed" {
@@ -912,6 +997,7 @@ struct DesktopView: View {
             model.send(requests, onFailure: onFailure) { result in
                 self.draft = nil
                 self.model.selected = draft.id
+                if draft.editing, (result as? Record)?["queued"] as? Bool == true { section = .activity }
                 if check, let job = result as? Int { reviewAfterCheck = (draft.id, job) }
             }
         } cancel: { draft = nil }
@@ -927,22 +1013,22 @@ struct DesktopView: View {
     private func plan(_ id: String, _ action: Record) {
         model.send([["command":"plan", "id":id, "action":action]]) { result in
             let plan = result as? Record ?? [:]
-            var message = plan["effects"] as? String ?? ""
-            if let target = action["target"] as? String {
-                message += "\n\nLocal destination: " + target
-            } else if let source = plan["source"] as? String {
-                message += "\n\nLocal: " + source
-            }
-            if let destination = plan["destination"] as? String { message += "\nDropbox: " + destination }
-            if let bytes = plan["estimated_bytes"] as? Int64 {
-                message += "\n\nEstimated logical size: " + ByteCountFormatter.string(fromByteCount:bytes, countStyle:.file)
-            }
             if plan["target_exists"] as? Bool == true {
                 model.error = "The chosen destination already exists. Choose a different local path."
                 return
             }
-            if action["kind"] as? String == "commit_archive" { message += "\n\nConfirm that Dropbox shows the upload has completed." }
-            confirm("Review Storage Operation", message, "Queue Operation") {
+            let target = action["target"] as? String
+            operationReview = OperationReview(
+                effects: plan["effects"] as? String ?? "",
+                localLabel: target == nil ? "Local source" : "Local destination",
+                localPath: target ?? plan["source"] as? String,
+                dropboxPath: plan["destination"] as? String,
+                estimatedSize: (plan["estimated_bytes"] as? Int64).map {
+                    ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                },
+                confirmsUpload: action["kind"] as? String == "commit_archive"
+            ) {
+                operationReview = nil
                 model.send([["command":"queue", "id":id, "action":action]])
             }
         }

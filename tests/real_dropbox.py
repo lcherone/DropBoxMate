@@ -303,12 +303,41 @@ def main():
             call(state_a, "pause", paused=True)
             wait(lambda: all(any(row["id"] == id_ and row["state"] == "paused" for row in call(state_a, "jobs"))
                              for id_ in paced_jobs), "active transfers did not pause")
+            # Jobs hold snapshots of their own items, while unrelated edits can be published.
+            items = {row["item"]["id"]: row["item"] for row in call(state_a, "list")}
+            edited = dict(items[identifier], name="Updated while other backups are paused")
+            assert call(state_a, "update_item", item=edited)["item"] == edited
+            assert not call(state_a, "enable", id=identifier, enabled=False)["enabled"]
+            assert call(state_a, "enable", id=identifier, enabled=True)["enabled"]
+            added = directory("added-during-backup")
+            added_id = add("added-during-backup", "backup", added)
+            manifest = call(state_a, "inspect_configuration")
+            assert any(item["id"] == added_id for item in manifest["items"])
+            assert next(item for item in manifest["items"] if item["id"] == identifier) == edited
+            later_policy = dict(items[paced[1]], name="First queued edit")
+            deferred = call(state_a, "update_item", item=later_policy)
+            assert deferred["queued"] is True
+            final_policy = dict(later_policy, name="Second queued edit")
+            deferred_second = call(state_a, "update_item", item=final_policy)
+            assert deferred_second["queued"] is True
+            followup = call(state_a, "queue", id=paced[1], action={"kind":"reconcile"})
+            queued = {row["id"]: row for row in call(state_a, "jobs")}
+            for job_id in (deferred["job"], deferred_second["job"], followup):
+                assert queued[job_id]["state"] == "queued"
+            assert next(row["item"] for row in call(state_a, "list") if row["item"]["id"] == paced[1]) == items[paced[1]]
+            assert "shared configuration" in call(state_a, "import", ok=False)
             call(state_a, "cancel", job=paced_jobs[0])
             wait(lambda: any(row["id"] == paced_jobs[0] and row["state"] == "cancelled" for row in call(state_a, "jobs")),
                  "paused transfer did not cancel")
             call(state_a, "pause", paused=False)
             wait(lambda: any(row["id"] == paced_jobs[1] and row["state"] == "completed" for row in call(state_a, "jobs")),
                  "paused transfer did not resume")
+            for job_id in (deferred["job"], deferred_second["job"], followup):
+                completed = wait(lambda: next((row for row in call(state_a, "jobs") if row["id"] == job_id
+                                               and row["state"] in ("completed", "failed")), None), f"queued job {job_id}")
+                assert completed["state"] == "completed", completed
+            assert next(item for item in call(state_a, "inspect_configuration")["items"]
+                        if item["id"] == paced[1]) == final_policy
             call(state_a, "preferences", value={"minimum_free_mib": 1_000_000_000})
             payload = directory("reserve")
             put(payload / "file", "reserve")
@@ -317,7 +346,7 @@ def main():
             call(state_a, "preferences", value={})
             job(reserve)
             assert (root / "Managed/reserve/file").read_text() == "reserve"
-            print("PASS bounded parallel operations, live pause and cancellation, transfer pacing and disk reserve", flush=True)
+            print("PASS parallel operations, independent and queued policy edits, cancellation, pacing and disk reserve", flush=True)
 
             volume = directory("volume")
             for number in range(512):

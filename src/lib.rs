@@ -102,6 +102,13 @@ pub struct Item {
 pub enum Action {
     Reconcile,
     Preflight,
+    UpdatePolicy {
+        item: Box<Item>,
+    },
+    ExcludePath {
+        scan: i64,
+        path: String,
+    },
     CompressedBackup,
     Incremental {
         paths: Vec<PathBuf>,
