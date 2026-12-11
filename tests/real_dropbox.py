@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the installed service against an isolated namespace in the real Dropbox."""
+"""Exercise the installed service against an isolated namespace in a Dropbox directory."""
 import argparse
 from contextlib import closing
 import json
@@ -19,6 +19,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("dropbox", type=Path)
+    parser.add_argument("--local-fixture", action="store_true",
+                        help="Skip Dropbox discovery when using a synthetic local directory.")
     args = parser.parse_args()
     bins = args.app.resolve() / "Contents/MacOS"
     dropbox = args.dropbox.resolve(strict=True)
@@ -98,7 +100,8 @@ def main():
                 path.write_text(content, encoding="utf-8")
 
             first = start(state_a)
-            assert Path(call(state_a, "status")["discovered"]).samefile(dropbox)
+            if not args.local_fixture:
+                assert Path(call(state_a, "status")["discovered"]).samefile(dropbox)
             assert configure(state_a)["portable_configuration"] is False
             backup = directory("backup")
             put(backup / "résumé.txt", "first")

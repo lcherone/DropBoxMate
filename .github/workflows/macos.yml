@@ -1,0 +1,106 @@
+name: macOS tests and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and package on Apple silicon
+    runs-on: macos-15
+    timeout-minutes: 20
+    outputs:
+      installer: ${{ steps.installer.outputs.name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          bundle_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' scripts/Info.plist)
+          if [[ "$TAG" != "v$version" || "$bundle_version" != "$version" ]]; then
+            printf 'Release tag %s must match Cargo version %s and app version %s.\n' "$TAG" "$version" "$bundle_version" >&2
+            exit 1
+          fi
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Build and verify the macOS disk image
+        run: |
+          test "$(uname -m)" = arm64
+          scripts/package.sh
+
+      - name: Test the packaged service with a local Dropbox fixture
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d "${RUNNER_TEMP}/dropboxmate.XXXXXX")
+          trap 'rm -rf "$fixture"' EXIT
+          mkdir -p "$fixture/Dropbox/DropBoxMate"
+          python3 -B tests/real_dropbox.py --local-fixture dist/DropBoxMate.app "$fixture/Dropbox"
+
+      - name: Name the release installer
+        if: github.ref_type == 'tag'
+        id: installer
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          name="DropBoxMate-${TAG#v}-macos-arm64.dmg"
+          cp dist/DropBoxMate.dmg "dist/$name"
+          printf 'name=%s\n' "$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: release-installer
+          path: dist/${{ steps.installer.outputs.name }}
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish the installer to GitHub Releases
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-installer
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          INSTALLER: ${{ needs.build.outputs.installer }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --json assets --jq '.assets[].name' > release-assets.txt; then
+            if grep -Fxq -- "$INSTALLER" release-assets.txt; then
+              printf 'Release %s already has %s.\n' "$TAG" "$INSTALLER"
+            else
+              gh release upload "$TAG" "$INSTALLER"
+            fi
+          else
+            gh release create "$TAG" "$INSTALLER" --verify-tag --generate-notes --title "DropBoxMate ${TAG#v}"
+          fi
