@@ -2238,7 +2238,11 @@ impl Engine {
         self.active.set(Some(job.id));
         let result = self
             .checkpoint()
-            .and_then(|()| self.item(&job.item))
+            .and_then(|()| {
+                self.db
+                    .execute("DELETE FROM job_results WHERE job=?1", [job.id])?;
+                self.item(&job.item)
+            })
             .and_then(|mut item| self.run(&mut item, serde_json::from_str(&job.action)?));
         self.active.set(None);
         let cancelled: bool = self.db.query_row(

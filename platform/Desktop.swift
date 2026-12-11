@@ -148,6 +148,7 @@ struct Draft: Identifiable {
     var deletion = "preserve"
     var retentionDays = "30"
     var exclusions = ""
+    var originalExclusions: [String] = []
     var notifications = true
     var editing = false
     var advanced = false
@@ -180,6 +181,7 @@ struct DesktopView: View {
     @State private var filter = "all"
     @State private var operationFiles: [Int: [Record]] = [:]
     @State private var copiedReport: Int?
+    @State private var reviewAfterCheck: (item: String, job: Int)?
     @State private var draft: Draft?
     @State private var recovery: RecoveryDraft?
     @State private var offeredRecovery = false
@@ -225,6 +227,17 @@ struct DesktopView: View {
         }
         .onOpenURL { url in if url.scheme == "dropboxmate", url.host == "activity" { section = .activity } }
         .onReceive(timer) { _ in model.refresh() }
+        .onReceive(model.$jobs) { jobs in
+            guard let review = reviewAfterCheck,
+                  let job = jobs.first(where: { $0["id"] as? Int == review.job }),
+                  let state = job["state"] as? String,
+                  ["completed", "failed", "cancelled", "recovery_required"].contains(state) else { return }
+            reviewAfterCheck = nil
+            if state == "completed", (job["result"] as? Record)?["count"] as? Int == 0,
+               model.selected == review.item, section == .storage {
+                plan(review.item, ["kind":"reconcile"])
+            }
+        }
         .preferredColorScheme(preferredScheme)
         .sheet(item: $draft) { value in setup(value).preferredColorScheme(preferredScheme) }
         .sheet(item: $recovery) { value in
@@ -428,7 +441,13 @@ struct DesktopView: View {
         if status["cloud_confirmed"] is NSNumber { return "Cloud confirmed by you" }
         if status["local_verified"] is NSNumber { return "Awaiting Dropbox confirmation" }
         if status["local_present"] as? Bool == false { return "Source unavailable" }
-        let state = model.jobs.first { $0["item"] as? String == id }?["state"] as? String ?? "Ready"
+        if let check = sourceCheck(id),
+           let count = (check["result"] as? Record)?["count"] as? Int, count > 0 {
+            return "Source issues"
+        }
+        let state = model.jobs.first {
+            $0["item"] as? String == id && ( $0["action"] as? Record)?["kind"] as? String != "preflight"
+        }?["state"] as? String ?? "Ready"
         return state.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
@@ -437,6 +456,9 @@ struct DesktopView: View {
         let mode = item["mode"] as? String ?? ""
         let enabled = row["enabled"] as? Bool ?? false
         let status = row["status"] as? Record ?? [:]
+        let canCheck = ["backup", "sync", "archive"].contains(mode)
+        let check = sourceCheck(id)
+        let checking = ["queued", "running", "paused", "cancelling"].contains(check?["state"] as? String ?? "")
         return VStack(alignment: .leading, spacing: 10) {
             Text(item["name"] as? String ?? "").font(.headline)
             Text("Destination: \(item["destination"] as? String ?? "")").font(.caption).foregroundStyle(.secondary)
@@ -445,7 +467,10 @@ struct DesktopView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button("Run Now") { plan(id, ["kind":"reconcile"]) }.disabled(!enabled)
+                Button("Run Now") {
+                    if canCheck { checkSource(id, runIfClear: true) }
+                    else { plan(id, ["kind":"reconcile"]) }
+                }.disabled(!enabled || (canCheck && checking))
                 Button("Verify") { plan(id, ["kind":"verify"]) }
                 Button("Restore To…") { enter("Restore to a new location", label: "Restore destination", kind: .absolute) { plan(id, ["kind":"restore", "target":$0]) } }
                 Menu("More") {
@@ -453,6 +478,9 @@ struct DesktopView: View {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
                     }
                     Button("Edit Policy…") { edit(item) }
+                    if canCheck && enabled {
+                        Button("Create Compressed Backup…") { plan(id, ["kind":"compressed_backup"]) }
+                    }
                     Button(enabled ? "Suspend" : "Activate") { model.send([["command":"enable", "id":id, "enabled":!enabled]]) }
                     Button("Map Local Path…") { enter("Map this Mac’s path", label: "Local path", kind: .absolute) { model.send([["command":"enable", "id":id, "enabled":enabled, "source_override":$0]]) } }
                     if mode == "linked" {
@@ -496,6 +524,9 @@ struct DesktopView: View {
                     }
                 }.fixedSize()
             }
+            if canCheck {
+                sourceNotice(id, check: check, checking: checking, enabled: enabled)
+            }
             ForEach(model.conflicts.indices, id: \.self) { index in
                 let path = model.conflicts[index]["path"] as? String ?? ""
                 HStack {
@@ -510,6 +541,99 @@ struct DesktopView: View {
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Find the latest completed or active source review for an item.
+    private func sourceCheck(_ id: String) -> Record? {
+        model.jobs.first {
+            $0["item"] as? String == id && ($0["action"] as? Record)?["kind"] as? String == "preflight"
+        }
+    }
+
+    /// Queue a metadata check and remember whether the user asked to run the backup.
+    private func checkSource(_ id: String, runIfClear: Bool) {
+        model.send([["command":"queue", "id":id, "action":["kind":"preflight"]]]) { result in
+            if runIfClear, let job = result as? Int { reviewAfterCheck = (id, job) }
+        }
+    }
+
+    /// Surface the latest source findings and actions on the managed item.
+    private func sourceNotice(_ id: String, check: Record?, checking: Bool, enabled: Bool) -> some View {
+        let checkID = check?["id"] as? Int
+        let result = check?["result"] as? Record
+        let issues = result?["issues"] as? [Record] ?? []
+        let count = result?["count"] as? Int
+        let blockers = result?["archive_blockers"] as? Int ?? 0
+        let failure = model.jobs.first {
+            $0["item"] as? String == id && ["reconcile", "incremental"].contains(
+                ($0["action"] as? Record)?["kind"] as? String ?? "")
+        }
+        let needsReview = failure?["state"] as? String == "failed" &&
+            (failure?["id"] as? Int ?? 0) > (checkID ?? 0)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                if checking {
+                    ProgressView().controlSize(.small).accessibilityLabel("Checking source")
+                    Text("Checking source…")
+                } else if let count, count > 0 {
+                    Label(count == 1 ? "1 source issue" : "\(count) source issues", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                } else if needsReview {
+                    Label("Last file backup failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                } else if count == 0 {
+                    Label("No unsupported or offline entries found", systemImage: "checkmark.circle").foregroundStyle(Brand.accent)
+                } else {
+                    Label("Source check", systemImage: "checklist")
+                }
+                Spacer()
+                Button(check == nil ? "Check Source" : "Check Again") { checkSource(id, runIfClear: false) }
+                    .disabled(checking)
+            }.font(.callout.weight(.semibold))
+            if let error = check?["error"] as? String, !checking {
+                Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            } else if needsReview, let error = failure?["error"] as? String {
+                Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            if let count, count > 0, let checkID {
+                ForEach(issues.indices, id: \.self) { index in
+                    let issue = issues[index]
+                    let path = issue["path"] as? String ?? ""
+                    Divider()
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(path.isEmpty ? "Source itself" : path).font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                            Text(issue["reason"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if issue["excludable"] as? Bool == true {
+                            Button("Add to Exclusions") {
+                                confirm("Exclude this entry?", "\(path) will be skipped by future backups of this item.", "Add to Exclusions") {
+                                    model.send([["command":"exclude_path", "id":id, "scan":checkID, "path":path],
+                                                ["command":"queue", "id":id, "action":["kind":"preflight"]]])
+                                }
+                            }.fixedSize()
+                        }
+                    }
+                }
+                if count > issues.count {
+                    Text("Showing \(issues.count) of \(count) issues. Check again after resolving these entries.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if blockers == 0 && enabled {
+                    Divider()
+                    Text("A compressed backup can preserve these symbolic links. It keeps your source and existing Dropbox files in place.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Create Compressed Backup…") { plan(id, ["kind":"compressed_backup"]) }
+                } else if blockers > 0 {
+                    Text("Make offline entries available or exclude unsupported entries before creating a backup.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(12)
+        .background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 9))
+        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
     }
 
     private var activity: some View {
@@ -533,7 +657,8 @@ struct DesktopView: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
                                 Text(name).fontWeight(.semibold)
-                                Text(action.replacingOccurrences(of: "_", with: " ").capitalized).foregroundStyle(.secondary)
+                                Text(action == "preflight" ? "Source Check" : action.replacingOccurrences(of: "_", with: " ").capitalized)
+                                    .foregroundStyle(.secondary)
                                 Spacer()
                                 if state == "completed" {
                                     Label("Completed", systemImage: "checkmark.circle.fill").foregroundStyle(Brand.accent)
@@ -561,6 +686,19 @@ struct DesktopView: View {
                                     Label(copiedReport == id ? "Report Copied" : "Copy Report",
                                           systemImage: copiedReport == id ? "checkmark" : "doc.on.doc")
                                 }.buttonStyle(.borderless)
+                            }
+                            if let result = job["result"] as? Record, state == "completed" {
+                                if let archive = result["archive"] as? String {
+                                    Button("Show Archive in Finder") {
+                                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: archive)])
+                                    }.buttonStyle(.borderless)
+                                }
+                                if let count = result["count"] as? Int {
+                                    Button(count == 0 ? "Source Check Passed" : "Review Source Issues (\(count))") {
+                                        model.selected = job["item"] as? String
+                                        section = .storage
+                                    }.buttonStyle(.borderless)
+                                }
                             }
                             if state == "running", let path = job["current"] as? String {
                                 Text(path).font(.caption).lineLimit(1).foregroundStyle(.secondary)
@@ -748,7 +886,8 @@ struct DesktopView: View {
         value.seconds = String(schedule["seconds"] as? Int ?? 3600)
         value.deletion = item["deletion"] as? String ?? "preserve"
         value.retentionDays = String((item["retention_seconds"] as? Int ?? 2_592_000) / 86400)
-        value.exclusions = (item["exclusions"] as? [String] ?? []).joined(separator: ",")
+        value.originalExclusions = item["exclusions"] as? [String] ?? []
+        value.exclusions = value.originalExclusions.joined(separator: ",")
         value.notifications = item["notifications"] as? Bool ?? true
         draft = value
     }
@@ -759,16 +898,21 @@ struct DesktopView: View {
             let interval = ["hourly":3600,"daily":86400,"weekly":604800][draft.schedule] ?? Int(draft.seconds) ?? 0
             let schedule: Record = ["hourly","daily","weekly","interval"].contains(draft.schedule)
                 ? ["kind":"interval", "seconds":interval, "catch_up":draft.catchUp] : ["kind":draft.schedule]
+            let exclusions = draft.exclusions == draft.originalExclusions.joined(separator: ",")
+                ? draft.originalExclusions
+                : draft.exclusions.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             let item: Record = ["id":draft.id, "name":draft.name, "source":draft.mode == "reference" ? NSNull() as Any : draft.path,
                                  "destination":draft.destination, "mode":draft.mode, "schedule":schedule, "deletion":draft.deletion,
                                  "notifications":draft.notifications,
                                  "retention_seconds":min(max(Int(draft.retentionDays) ?? 30, 1), 36500) * 86400,
-                                 "exclusions":draft.exclusions.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }]
+                                 "exclusions":exclusions]
+            let check = !draft.editing && ["backup", "sync", "archive"].contains(draft.mode)
             let requests: [Record] = draft.editing ? [["command":"update_item","item":item]] :
-                [["command":"add", "item":item], ["command":"queue", "id":draft.id, "action":["kind":"reconcile"]]]
-            model.send(requests, onFailure: onFailure) { _ in
+                [["command":"add", "item":item], ["command":"queue", "id":draft.id, "action":["kind":check ? "preflight" : "reconcile"]]]
+            model.send(requests, onFailure: onFailure) { result in
                 self.draft = nil
                 self.model.selected = draft.id
+                if check, let job = result as? Int { reviewAfterCheck = (draft.id, job) }
             }
         } cancel: { draft = nil }
     }

@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import time
 import uuid
@@ -150,6 +151,47 @@ def main():
             assert not retained_copy.exists()
             assert next((root / "Recovery" / id_retained).glob("*/deleted")).read_text() == "retained"
             print("PASS backup, exclusions, versions, timed retention, deletion policies, restore and unavailable source", flush=True)
+
+            project = directory("project")
+            put(project / ".ignore.tmp", "excluded")
+            (project / ".build").mkdir()
+            put(project / ".build" / "binary", "build output")
+            (project / ".build" / "release[old]").symlink_to("binary")
+            put(project / ".build" / "releaseo", "similarly named regular file")
+            put(project / "@source", "ordinary source")
+            (project / "empty").mkdir()
+            outside = local / "external.txt"
+            put(outside, "outside the managed directory")
+            (project / "external").symlink_to(outside)
+            project_id = add("project", "backup", project, exclusions=["*.tmp"])
+            assert "Unsupported file" in job(project_id, outcome="failed")["error"]
+            check = job(project_id, "preflight")
+            assert check["result"]["count"] == 2
+            assert check["result"]["archive_blockers"] == 0
+            assert {entry["path"] for entry in check["result"]["issues"]} == {".build/release[old]", "external"}
+            compressed = Path(job(project_id, "compressed_backup")["result"]["archive"])
+            assert compressed.is_relative_to(root) and compressed.name.endswith(".tar.gz")
+            assert not (root / "Managed/project").exists()
+            with tarfile.open(compressed, "r:gz") as archive:
+                assert archive.getmember("./project/external").issym()
+                assert archive.getmember("./project/external").linkname == str(outside)
+                assert archive.getmember("./project/.build/release[old]").linkname == "binary"
+                assert archive.getmember("./project/empty").isdir()
+                assert archive.extractfile("./project/@source").read() == b"ordinary source"
+                assert not any(name.endswith(".tmp") for name in archive.getnames())
+            os.mkfifo(project / "fifo")
+            check = job(project_id, "preflight")
+            assert check["result"]["archive_blockers"] == 1
+            assert "Unsupported file type" in job(project_id, "compressed_backup", "failed")["error"]
+            assert list(compressed.parent.glob("*.tar.gz")) == [compressed]
+            for path in (".build/release[old]", "external", "fifo"):
+                call(state_a, "exclude_path", id=project_id, scan=check["id"], path=path)
+            assert job(project_id, "preflight")["result"]["count"] == 0
+            job(project_id)
+            assert (root / "Managed/project/.build/releaseo").read_text() == "similarly named regular file"
+            assert not (root / "Managed/project/.build/release[old]").exists()
+            assert (project / "external").is_symlink()
+            print("PASS source checks, exact exclusions, compressed backups and preserved symbolic links", flush=True)
 
             sync = directory("sync")
             put(sync / "shared", "initial")

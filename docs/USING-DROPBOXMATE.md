@@ -30,6 +30,12 @@ Select the Dropbox directory containing your manifest. Review the definitions in
 
 Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed on this Mac through recovery stay suspended until you review them.
 
+## Check a source and create a compressed backup
+
+In **Managed Storage**, select a backup, sync or archive item and choose **Check Source**. **Run Now** checks the source before asking you to queue a regular run. A source check reads file metadata and reports unsupported entries it can identify, including symbolic links and offline files.
+
+**Add to Exclusions** saves an exact path in the item's policy and checks the source again. Use **Create Compressed Backup** if you want to keep symbolic links in a one-off `.tar.gz` snapshot. The snapshot keeps link paths and targets as link metadata, honors existing exclusions and goes into a separate Dropbox folder. Use **Show Archive in Finder** in Activity to locate it. Extract the archive with a tar-compatible tool to restore it. An offline file or unsupported special file must be made available or excluded before the snapshot can complete.
+
 ## Inspect a problem
 
 For a failed operation, **Activity → Copy Report** copies its status, error and policy details as plain text. Review the report before sharing it. Use **Activity** for a specific operation and **Settings → Diagnostics** for the service version, local state and device identifier. If an archive or restore cannot read an online-only file, make the relevant file available locally in Dropbox and retry from Activity.

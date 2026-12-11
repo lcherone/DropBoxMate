@@ -12,7 +12,7 @@ use std::{
     os::fd::AsRawFd,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::Duration,
 };
 use uuid::Uuid;
@@ -247,23 +247,25 @@ pub fn review_source(
         let entry = entry?;
         let path = entry.path().strip_prefix(root)?;
         if !path.as_os_str().is_empty() && excludes.is_match(path) {
-            entries.skip_current_dir();
+            if entry.file_type().is_dir() {
+                entries.skip_current_dir();
+            }
             continue;
         }
         let metadata = entry.metadata()?;
         let issue = if available(&metadata, entry.path()).is_err() {
             Some("Offline file or folder")
+        } else if path.to_str().is_none() {
+            Some("File name is not valid UTF-8")
         } else if metadata.is_symlink() {
             Some("Symbolic link")
         } else if !metadata.is_file() && !metadata.is_dir() {
             Some("Unsupported file type")
-        } else if path.to_str().is_none() {
-            Some("File name is not valid UTF-8")
         } else {
             None
         };
         visit(path, &metadata, issue)?;
-        if issue.is_some() {
+        if issue.is_some() && entry.file_type().is_dir() {
             entries.skip_current_dir();
         }
     }
