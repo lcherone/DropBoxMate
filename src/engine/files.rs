@@ -204,6 +204,29 @@ pub fn logical_size(path: &Path) -> Result<(u64, u64)> {
         })
 }
 
+/// Count eligible source files without opening their contents or excluded directories.
+pub(super) fn source_size(path: &Path, excludes: &GlobSet) -> Result<(u64, u64)> {
+    let root = checked(path)?;
+    let (mut bytes, mut count) = (0_u64, 0_u64);
+    visit_tree(&root, 0, DirectoryOrder::Native, &mut |entry| {
+        let relative = entry.strip_prefix(&root)?;
+        if !relative.as_os_str().is_empty() && excludes.is_match(relative) {
+            return Ok(false);
+        }
+        let metadata = fs::symlink_metadata(entry)?;
+        if metadata.is_dir() {
+            available(&metadata, entry)?;
+            return Ok(true);
+        }
+        if metadata.is_file() {
+            bytes = bytes.saturating_add(metadata.len());
+            count = count.saturating_add(1);
+        }
+        Ok(false)
+    })?;
+    Ok((bytes, count))
+}
+
 /// Report free bytes on the volume that would hold a destination.
 pub fn free_bytes(path: &Path) -> Result<u64> {
     let ancestor = path

@@ -1984,12 +1984,24 @@ impl Engine {
             }
             Action::Resolve { .. } => "Apply the selected resolution to the recorded conflict.",
         };
-        let estimate_from = match action {
-            Action::Restore { .. } | Action::ConvertReference { .. } => Some(destination.as_path()),
-            Action::Reconcile | Action::Transition { .. } => source.as_deref(),
+        let estimate = match action {
+            Action::Restore { .. } | Action::ConvertReference { .. } => {
+                files::logical_size(&destination).ok()
+            }
+            Action::Reconcile | Action::Transition { .. } => source.as_deref().and_then(|path| {
+                let mode = match action {
+                    Action::Transition { mode, .. } => *mode,
+                    _ => managed.item.mode,
+                };
+                if matches!(mode, Mode::Backup | Mode::Sync | Mode::Archive) {
+                    let excludes = Self::exclusions(&managed.item).ok()?;
+                    files::source_size(path, &excludes).ok()
+                } else {
+                    files::logical_size(path).ok()
+                }
+            }),
             _ => None,
         };
-        let estimate = estimate_from.and_then(|path| files::logical_size(path).ok());
         let destination = if matches!(action, Action::CompressedBackup) {
             self.compressed_folder(managed)?
         } else {
@@ -3087,6 +3099,60 @@ mod tests {
             assert!(!storage_paths_overlap(&link, &original));
             Ok(())
         })();
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Estimate eligible backup and sync source files while restoring the full managed copy.
+    #[test]
+    fn storage_review_estimates_match_the_requested_copy() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let destination = dropbox.join("namespace/Managed/backup");
+            let source = fixture.join("source");
+            fs::create_dir_all(source.join("blocked"))?;
+            fs::create_dir_all(destination.join("blocked"))?;
+            fs::write(source.join("included"), b"abc")?;
+            fs::write(source.join("blocked/excluded"), b"excluded")?;
+            fs::write(destination.join("included"), b"abcd")?;
+            fs::write(destination.join("blocked/previous"), b"retained")?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"backup", "name":"Backup", "source":source, "destination":"backup",
+                    "mode":"backup", "exclusions":["blocked"]
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            for action in [Action::Reconcile, Action::Transition { mode: Mode::Sync }] {
+                let plan = engine.plan(&managed, &action)?;
+                assert_eq!(plan["estimated_bytes"], 3);
+                assert_eq!(plan["estimated_files"], 1);
+            }
+            let plan = engine.plan(
+                &managed,
+                &Action::Restore {
+                    target: fixture.join("new"),
+                },
+            )?;
+            assert_eq!(plan["estimated_bytes"], 12);
+            assert_eq!(plan["estimated_files"], 2);
+            Ok(())
+        })();
+        drop(engine);
         fs::remove_dir_all(fixture)?;
         result
     }
