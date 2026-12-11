@@ -4,30 +4,65 @@ import UniformTypeIdentifiers
 
 typealias Record = [String: Any]
 
+/// Describes the live service connection independently of the last dashboard snapshot.
+enum ServiceConnection {
+    case starting, connected, disconnected, incompatible
+
+    var title: String {
+        switch self {
+        case .starting: return "Starting service…"
+        case .connected: return "Service connected"
+        case .disconnected: return "Service unavailable"
+        case .incompatible: return "Service update needed"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .starting: return "clock"
+        case .connected: return "checkmark.circle.fill"
+        case .disconnected, .incompatible: return "exclamationmark.circle"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .starting: return "Waiting for the DropBoxMate background service."
+        case .connected: return "The background service is ready."
+        case .disconnected: return "Try connecting to the background service again."
+        case .incompatible: return "Restart the background service from this DropBoxMate installation."
+        }
+    }
+}
+
 /// Talks to the separately running Rust storage service.
 final class StorageModel: ObservableObject {
+    @Published private(set) var connection = ServiceConnection.starting
     @Published var status: Record = [:]
     @Published var items: [Record] = []
     @Published var jobs: [Record] = []
     @Published var conflicts: [Record] = []
     @Published var error = ""
-    @Published var selected: String?
+    @Published var selected: String? {
+        didSet { if selected != oldValue { conflicts = [] } }
+    }
     private let queue = DispatchQueue(label: "local.dropboxmate.desktop", qos: .userInitiated)
     private let cleanupQueue = DispatchQueue(label: "local.dropboxmate.cleanup", qos: .userInitiated)
     private var refreshing = false
+    private var launchOnNextRefresh = false
+    private var startingUntil: DispatchTime?
+    private var nextRefresh = DispatchTime.now()
     private let bin = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS")
 
     /// Start the service and optional accessory from the application bundle.
     func start() {
-        queue.async {
-            if (try? self.call(["command":"status"])) == nil {
-                let service = Process()
-                service.executableURL = self.bin.appendingPathComponent("dropboxmate-service")
-                service.standardOutput = FileHandle.nullDevice
-                service.standardError = FileHandle.nullDevice
-                try? service.run()
-            }
+        if connection != .connected {
+            if connection != .starting { connection = .starting }
+            startingUntil = .now() + .seconds(4)
+            nextRefresh = .now()
+            launchOnNextRefresh = true
         }
+        refresh(immediately: true)
         if ProcessInfo.processInfo.environment["DROPBOXMATE_STATE_DIR"] == nil {
             let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DropBoxMateMenu.app")
             let configuration = NSWorkspace.OpenConfiguration()
@@ -36,27 +71,67 @@ final class StorageModel: ObservableObject {
         }
     }
 
-    /// Collect data without blocking interaction.
-    func refresh() {
-        guard !refreshing else { return }
+    /// Collect a complete dashboard snapshot and keep the previous one if any required read fails.
+    func refresh(immediately: Bool = false) {
+        guard !refreshing, immediately || DispatchTime.now() >= nextRefresh else { return }
         refreshing = true
         let selection = selected
+        let shouldLaunch = launchOnNextRefresh
+        launchOnNextRefresh = false
         queue.async {
-            let status = (try? self.call(["command":"status"])) as? Record ?? [:]
-            let items = (try? self.call(["command":"list"])) as? [Record] ?? []
-            let jobs = (try? self.call(["command":"jobs"])) as? [Record] ?? []
-            let conflicts = selection.flatMap { (try? self.call(["command":"conflicts", "id":$0])) as? [Record] } ?? []
+            guard let status = (try? self.call(["command":"status"])) as? Record else {
+                if shouldLaunch { self.launchService() }
+                DispatchQueue.main.async { self.finishUnavailable() }
+                return
+            }
+            guard status["protocol_version"] as? Int == 1 else {
+                DispatchQueue.main.async { self.finishUnavailable(.incompatible) }
+                return
+            }
+            guard let items = (try? self.call(["command":"list"])) as? [Record],
+                  let jobs = (try? self.call(["command":"jobs"])) as? [Record] else {
+                DispatchQueue.main.async { self.finishUnavailable() }
+                return
+            }
+            let conflicts = self.readConflicts(selection, in: items)
             DispatchQueue.main.async {
                 self.refreshing = false
-                self.status = status
-                if let serviceProtocol = status["protocol_version"] as? Int, serviceProtocol != 1, self.error.isEmpty {
-                    self.error = "The background service is from an incompatible DropBoxMate release. Restart it from this installation."
-                }
+                self.startingUntil = nil
+                self.nextRefresh = .now()
+                if self.connection != .connected { self.connection = .connected }
                 self.items = items
+                self.status = status
                 self.jobs = jobs
-                if selection == self.selected { self.conflicts = conflicts }
+                if selection == self.selected, let conflicts { self.conflicts = conflicts }
             }
         }
+    }
+
+    /// Start a bundled service only after the requested startup probe fails.
+    private func launchService() {
+        let service = Process()
+        service.executableURL = bin.appendingPathComponent("dropboxmate-service")
+        service.standardOutput = FileHandle.nullDevice
+        service.standardError = FileHandle.nullDevice
+        try? service.run()
+    }
+
+    /// Slow retry polling when the service has finished starting or is incompatible.
+    private func finishUnavailable(_ state: ServiceConnection = .disconnected) {
+        refreshing = false
+        let now = DispatchTime.now()
+        if state == .disconnected, let startingUntil, now < startingUntil { return }
+        startingUntil = nil
+        nextRefresh = now + .seconds(3)
+        if connection != state { connection = state }
+    }
+
+    /// Skip the extra request when the selected item has no reported conflicts.
+    private func readConflicts(_ selection: String?, in items: [Record]) -> [Record]? {
+        guard let selection,
+              let item = items.first(where: { ($0["item"] as? Record)?["id"] as? String == selection }),
+              ((item["status"] as? Record)?["conflicts"] as? Int ?? 0) > 0 else { return [] }
+        return (try? call(["command":"conflicts", "id":selection])) as? [Record]
     }
 
     /// Send one or more ordered requests and surface service errors.
@@ -66,12 +141,17 @@ final class StorageModel: ObservableObject {
 
     /// Surface failures inline when a form owns the request.
     func send(_ requests: [Record], onFailure: ((String) -> Void)?, then: ((Any?) -> Void)? = nil) {
+        guard connection == .connected else {
+            if let onFailure { onFailure(connection.message) }
+            else { error = connection.message }
+            return
+        }
         queue.async {
             do {
                 var value: Any?
                 for request in requests { value = try self.call(request) }
                 let response = value
-                DispatchQueue.main.async { then?(response); self.refresh() }
+                DispatchQueue.main.async { then?(response); self.refresh(immediately: true) }
             } catch {
                 DispatchQueue.main.async {
                     if let onFailure { onFailure(error.localizedDescription) }
@@ -455,9 +535,13 @@ struct DesktopView: View {
                     .padding(.horizontal, 22).padding(.vertical, 14)
                     .background(Color(nsColor: .windowBackgroundColor))
                 Divider()
+                if model.connection != .connected && (!model.status.isEmpty || section == .settings) {
+                    serviceBanner
+                }
                 switch section ?? .storage {
                 case .storage: storage
-                case .activity: activity
+                case .activity:
+                    if model.status.isEmpty { servicePage } else { activity }
                 case .settings: settings
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -466,7 +550,7 @@ struct DesktopView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .accentColor(Brand.accent)
         .tint(Brand.accent)
-        .onAppear { model.start(); model.refresh() }
+        .onAppear { model.start() }
         .onReceive(NotificationCenter.default.publisher(for: .openDropBoxMateSettings)) { _ in
             section = .settings
         }
@@ -551,27 +635,47 @@ struct DesktopView: View {
                 }
             }
             Spacer(minLength: 10)
-            Label(model.status.isEmpty ? "Service unavailable" : "Service connected",
-                  systemImage: model.status.isEmpty ? "circle" : "checkmark.circle.fill")
+            Label(model.connection.title, systemImage: model.connection.symbol)
                 .font(.caption).foregroundStyle(.secondary)
+                .help(model.connection.message)
                 .padding(.horizontal, 8).padding(.bottom, 3)
         }.padding(12).frame(width: 182, alignment: .leading)
             .frame(maxHeight: .infinity).background(Brand.canvas(scheme))
     }
 
+    /// Explain the connection while the desktop is waiting for its first snapshot.
+    private var servicePage: some View {
+        PageMessage(title: model.connection.title, symbol: model.connection.symbol, message: model.connection.message) {
+            if model.connection != .starting {
+                Button("Try Again", action: model.start).buttonStyle(BrandPrimaryButton())
+            }
+        }
+    }
+
+    /// Keep navigation and cached data visible while indicating their refresh state.
+    private var serviceBanner: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Label(model.connection.title, systemImage: model.connection.symbol)
+                    .font(.callout.weight(.semibold))
+                Text(model.status.isEmpty || model.connection == .incompatible
+                     ? model.connection.message : "Showing the last available data.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                if model.connection != .starting { Button("Try Again", action: model.start) }
+            }.padding(.horizontal, 16).padding(.vertical, 9)
+            Divider()
+        }.background(Brand.canvas(scheme))
+    }
+
     private var storage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if environment == nil {
-                if model.status.isEmpty {
-                    PageMessage(title: "Background service unavailable", symbol: "externaldrive.badge.exclamationmark",
-                                message: "Connect to the background service to manage your storage.") {
-                        Button("Try Again") { model.start(); model.refresh() }.buttonStyle(BrandPrimaryButton())
-                    }
-                } else {
-                    PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
-                                message: "Select the local folder Dropbox already syncs on this Mac.") {
-                        Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
-                    }
+            if model.status.isEmpty {
+                servicePage
+            } else if environment == nil {
+                PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
+                            message: "Select the local folder Dropbox already syncs on this Mac.") {
+                    Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty {
                 PageMessage(title: "Add your first item", symbol: "folder.badge.plus",
@@ -580,7 +684,7 @@ struct DesktopView: View {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
                             .buttonStyle(BrandPrimaryButton())
                         Button("Enter Path…", action: enterItemPath)
-                    }
+                    }.disabled(model.connection != .connected)
                 }
             } else {
                 HStack(spacing: 10) {
@@ -608,6 +712,7 @@ struct DesktopView: View {
                         Button("Enter Path…", action: enterItemPath)
                     } label: { Label("Add Item", systemImage: "plus") }
                     .menuStyle(.borderedButton)
+                    .disabled(model.connection != .connected)
                 }.padding(16).background(Brand.canvas(scheme))
                 overview.padding(.horizontal, 16).padding(.vertical, 10)
                 Divider()
@@ -635,7 +740,7 @@ struct DesktopView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
-            guard let provider = providers.first else { return false }
+            guard model.connection == .connected, let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 if let url { DispatchQueue.main.async { begin(url) } }
             }
@@ -805,7 +910,7 @@ struct DesktopView: View {
                         }
                     }
                 }.fixedSize()
-            }
+            }.disabled(model.connection != .connected)
             if pendingPolicy(id) != nil {
                 HStack {
                     Label("Policy change pending", systemImage: "clock").foregroundStyle(.secondary)
@@ -964,8 +1069,9 @@ struct DesktopView: View {
 
     private var settings: some View {
         SettingsWorkspace(original: model.status["preferences"] as? Record ?? [:],
-                          available: !model.status.isEmpty) { category in
+                          available: model.connection == .connected) { category in
             settingsActions(category)
+                .disabled(model.connection != .connected && category != .service && category != .diagnostics)
         } save: { value, onFailure, completion in
             model.send([["command":"preferences","value":value]], onFailure: onFailure) { _ in completion() }
         }
@@ -1000,6 +1106,7 @@ struct DesktopView: View {
             SwiftUI.Section {
                 let paused = model.status["paused"] as? Bool ?? false
                 Button(paused ? "Resume Queue" : "Pause Queue") { model.send([["command":"pause", "paused":!paused]]) }
+                    .disabled(model.connection != .connected)
                 if model.status["battery_paused"] as? Bool == true {
                     Label("Processing paused on battery", systemImage: "battery.50")
                 }
@@ -1069,9 +1176,9 @@ struct DesktopView: View {
 
     /// Resolve the selected path against fresh registrations before opening an existing workflow.
     private func acceptFinderSelection(_ selection: FinderSelection, status: Record) {
-        guard !status.isEmpty else { return }
+        guard model.connection == .connected, !status.isEmpty else { return }
         DispatchQueue.main.async {
-            guard desktop.finderSelection?.id == selection.id else { return }
+            guard model.connection == .connected, desktop.finderSelection?.id == selection.id else { return }
             desktop.finderSelection = nil
             guard draft == nil, operationReview == nil, sourceIssuesReview == nil, pathEntry == nil, recovery == nil else {
                 model.error = "Finish the current DropBoxMate review, then try the Finder action again."
