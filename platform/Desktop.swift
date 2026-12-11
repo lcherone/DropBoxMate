@@ -1210,7 +1210,7 @@ struct DesktopView: View {
             }
             model.send([["command": "list"]]) { response in
                 guard let rows = response as? [Record] else { return }
-                let path = finderPath(selection.url)
+                let path = storagePath(selection.url)
                 let row = rows.first { row in
                     guard let entry = row["status"] as? Record else { return false }
                     let item = row["item"] as? Record
@@ -1226,7 +1226,7 @@ struct DesktopView: View {
                         return source
                     }
                     return [localPath, entry["dropbox_path"] as? String].compactMap { $0 }.contains { value in
-                        finderPath(URL(fileURLWithPath: value)) == path
+                        storagePath(URL(fileURLWithPath: value)) == path
                     }
                 }
                 section = .storage
@@ -1258,7 +1258,7 @@ struct DesktopView: View {
     }
 
     /// Match the macOS system aliases normalised by the storage engine.
-    private func finderPath(_ url: URL) -> String {
+    private func storagePath(_ url: URL) -> String {
         let path = url.standardizedFileURL.path
         for alias in ["/tmp", "/var", "/etc"] where path == alias || path.hasPrefix(alias + "/") {
             return "/private" + path
@@ -1275,7 +1275,7 @@ struct DesktopView: View {
     /// Prepare a storage draft from the native picker, manual path or drag and drop.
     private func begin(_ url: URL) {
         guard let root = environment?["dropbox"] as? String else { section = .settings; return }
-        let path = url.standardizedFileURL.path
+        let path = storagePath(url)
         let name = url.lastPathComponent
         let inside = path.hasPrefix(root + "/")
         let defaults = model.status["preferences"] as? Record ?? [:]
