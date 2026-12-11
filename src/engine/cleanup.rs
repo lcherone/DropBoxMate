@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -224,7 +224,7 @@ impl Engine {
                                     !part.as_os_str().is_empty() && rules.is_match(part)
                                 })
                             });
-                    let (local_bytes, incomplete) = allocated_size(&path)?;
+                    let inventory = cleanup_inventory(&path)?;
                     let names: Vec<_> = if !include_names || offline(&info) {
                         Vec::new()
                     } else {
@@ -234,10 +234,10 @@ impl Engine {
                             .collect::<io::Result<_>>()?
                     };
                     visit(json!({
-                        "path": path, "identity": identity(&info), "modified": info.mtime(),
+                        "path": path, "identity": inventory.identity, "modified": info.mtime(),
                         "item": managed.map(|managed| &managed.item.name),
                         "source": source, "excluded": excluded, "names": names,
-                        "local_bytes": local_bytes, "incomplete": incomplete,
+                        "local_bytes": inventory.bytes, "incomplete": inventory.incomplete,
                         "protected": conflicts.iter().any(|conflict| conflict.starts_with(&path))
                     }))?;
                 }
@@ -264,11 +264,11 @@ impl Engine {
                                 walk.skip_current_dir();
                             }
                             if !info.is_symlink() {
-                                let (local_bytes, incomplete) = allocated_size(entry.path())?;
+                                let inventory = cleanup_inventory(entry.path())?;
                                 visit(json!({
                                     "path": entry.path(), "source": relative, "item": managed.item.name,
-                                    "modified": info.mtime(), "identity": identity(&info),
-                                    "local_bytes": local_bytes, "incomplete": incomplete,
+                                    "modified": info.mtime(), "identity": inventory.identity,
+                                    "local_bytes": inventory.bytes, "incomplete": inventory.incomplete,
                                     "excluded": true, "managed_backup": true
                                 }))?;
                             }
@@ -410,12 +410,16 @@ struct CleanupGroup {
     partial: bool,
 }
 
-/// Verify that a scanned entry still refers to the same filesystem object.
+/// Verify that a scanned entry and its descendants still match the reviewed metadata.
 fn checked_selection(path: &Path, expected: &str) -> Result<PathBuf> {
     let path = files::checked(path)?;
-    let metadata = fs::symlink_metadata(&path)?;
+    let inventory = cleanup_inventory(&path)?;
     ensure!(
-        identity(&metadata) == expected,
+        !inventory.incomplete,
+        "This entry contains online-only folders. Make them available and scan again."
+    );
+    ensure!(
+        inventory.identity == expected,
         "This entry changed. Scan again before moving it to Trash."
     );
     Ok(path)
@@ -475,32 +479,46 @@ fn is_uuid(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|name| Uuid::parse_str(name).is_ok())
 }
 
-/// Count allocated blocks and skip contents of online-only directories.
-fn allocated_size(path: &Path) -> Result<(u64, bool)> {
-    let mut walk = WalkDir::new(path).into_iter();
+/// Allocated size and metadata identity of a cleanup candidate.
+struct CleanupInventory {
+    identity: String,
+    bytes: u64,
+    incomplete: bool,
+}
+
+/// Walk one candidate without opening files or enumerating online-only folders.
+fn cleanup_inventory(path: &Path) -> Result<CleanupInventory> {
+    let mut walk = WalkDir::new(path).follow_root_links(false).into_iter();
     let mut bytes = 0_u64;
     let mut incomplete = false;
+    let mut identity = [0; blake3::OUT_LEN];
     while let Some(entry) = walk.next() {
         let entry = entry?;
         let metadata = entry.metadata()?;
-        if entry.file_type().is_dir() && offline(&metadata) {
+        let is_offline = offline(&metadata);
+        if entry.file_type().is_dir() && is_offline {
             incomplete = true;
             walk.skip_current_dir();
         }
         bytes = bytes.saturating_add(metadata.blocks().saturating_mul(512));
-    }
-    Ok((bytes, incomplete))
-}
 
-/// Identify the directory and current metadata revision.
-fn identity(metadata: &fs::Metadata) -> String {
-    format!(
-        "{}:{}:{}:{}",
-        metadata.dev(),
-        metadata.ino(),
-        metadata.ctime(),
-        metadata.ctime_nsec()
-    )
+        let mut revision = blake3::Hasher::new();
+        revision.update(&metadata.dev().to_le_bytes());
+        revision.update(&metadata.ino().to_le_bytes());
+        revision.update(&metadata.ctime().to_le_bytes());
+        revision.update(&metadata.ctime_nsec().to_le_bytes());
+        revision.update(&[u8::from(is_offline)]);
+        revision.update(entry.path().strip_prefix(path)?.as_os_str().as_bytes());
+        // Combine path-bound digests without depending on directory enumeration order.
+        for (combined, current) in identity.iter_mut().zip(revision.finalize().as_bytes()) {
+            *combined ^= current;
+        }
+    }
+    Ok(CleanupInventory {
+        identity: blake3::Hash::from_bytes(identity).to_hex().to_string(),
+        bytes,
+        incomplete,
+    })
 }
 
 /// Check whether File Provider has evicted the entry.

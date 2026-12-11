@@ -110,7 +110,11 @@ pub fn state_dir() -> PathBuf {
 /// Submit a request over the local Unix domain socket.
 pub fn call(state: &Path, request: &Request) -> Result<Value> {
     let mut stream = UnixStream::connect(state.join("service.sock"))?;
-    let timeout = if matches!(request, Request::PlanCleanup) { 600 } else { 15 };
+    let timeout = if matches!(request, Request::PlanCleanup | Request::CleanupBatch { .. }) {
+        600
+    } else {
+        15
+    };
     stream.set_read_timeout(Some(Duration::from_secs(timeout)))?;
     serde_json::to_writer(&mut stream, request)?;
     stream.write_all(b"\n")?;

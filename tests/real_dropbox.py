@@ -156,16 +156,16 @@ def main():
             print("PASS backup, exclusions, versions, timed retention, deletion policies, restore and unavailable source", flush=True)
 
             clean_source = directory("cleanup")
-            (clean_source / "target").mkdir()
-            put(clean_source / "target" / "build-output", "old")
+            (clean_source / "target/nested").mkdir(parents=True)
+            put(clean_source / "target/nested/build-output", "old")
             clean_id = add("cleanup", "backup", clean_source)
             job(clean_id)
-            put(clean_source / "target" / "build-output", "new")
+            put(clean_source / "target/nested/build-output", "new")
             job(clean_id)
             clean_dest = root / "Managed/cleanup/target"
             legacy = root / "Recovery" / clean_id / str(uuid.uuid4())
-            legacy.mkdir()
-            put(legacy / "untracked", "preserve until reviewed")
+            (legacy / "nested").mkdir(parents=True)
+            put(legacy / "nested/untracked", "preserve until reviewed")
             item = next(row["item"] for row in call(state_a, "list") if row["item"]["id"] == clean_id)
             item["exclusions"] = ["target"]
             call(state_a, "update_item", item=item)
@@ -173,7 +173,7 @@ def main():
             candidates = {Path(row["path"]): row for row in report["versions"] if row["item"] == "cleanup"}
             assert candidates[legacy]["source"] is None
             assert candidates[clean_dest]["managed_backup"]
-            assert any(row["source"] == "target/build-output" and row["excluded"] for row in candidates.values())
+            assert any(row["source"] == "target/nested/build-output" and row["excluded"] for row in candidates.values())
             assert not any(row.get("managed_backup") for row in call(state_a, "scan_cleanup", include_excluded=False)["versions"])
             row = candidates[clean_dest]
             assert call(state_a, "review_cleanup_version", path=row["path"], identity=row["identity"]) == row["path"]
@@ -191,14 +191,26 @@ def main():
             excluded = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
             assert excluded["done"] and excluded["skipped"] == 0 and len(excluded["paths"]) == 2
             assert str(clean_dest) in excluded["paths"] and str(legacy) not in excluded["paths"]
+            put(clean_dest / "nested/build-output", "edit")
+            put(legacy / "nested/added", "added after scanning")
+            assert "changed" in call(state_a, "review_cleanup_version", ok=False,
+                                     path=row["path"], identity=row["identity"])
+            edited = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
+            assert edited["done"] and edited["skipped"] == 1 and len(edited["paths"]) == 1
+            assert str(clean_dest) not in edited["paths"]
             first_batch = call(state_a, "cleanup_batch", token=plan["token"], categories=["untracked"], after=0)
             second_batch = call(state_a, "cleanup_batch", token=plan["token"],
                                 categories=["untracked"], after=first_batch["next"])
-            assert not first_batch["done"] and len(first_batch["paths"]) == 128
-            assert second_batch["done"] and len(second_batch["paths"]) == 3
+            assert not first_batch["done"] and len(first_batch["paths"]) + first_batch["skipped"] == 128
+            assert second_batch["done"] and len(second_batch["paths"]) + second_batch["skipped"] == 3
+            assert first_batch["skipped"] + second_batch["skipped"] == 1
             assert not set(first_batch["paths"]).intersection(second_batch["paths"])
             assert str(late) not in first_batch["paths"] + second_batch["paths"]
+            assert str(legacy) not in first_batch["paths"] + second_batch["paths"]
             call(state_a, "cleanup_batch", ok=False, token="stale", categories=excluded_groups, after=0)
+            report = call(state_a, "scan_cleanup", include_excluded=True)
+            row = next(row for row in report["versions"] if row["path"] == str(clean_dest))
+            plan = call(state_a, "plan_cleanup")
             item["exclusions"] = []
             call(state_a, "update_item", item=item)
             assert "exclusion" in call(state_a, "review_cleanup_version", ok=False, path=row["path"], identity=row["identity"])
