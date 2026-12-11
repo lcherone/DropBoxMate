@@ -300,6 +300,7 @@ impl Engine {
                 "local_present":paths.as_ref().and_then(|value| value.0.as_ref()).map(|path| path.exists()),
                 "dropbox_present":paths.as_ref().is_some_and(|value| value.1.exists()),
                 "dropbox_path":paths.as_ref().map(|value| &value.1),
+                "local_path":paths.as_ref().and_then(|value| value.0.as_ref()),
                 "local_verified":archive.and_then(|value|value.0),
                 "cloud_confirmed":archive.and_then(|value|value.1),
                 "verification":verification, "conflicts":conflicts, "backup_overdue":overdue,

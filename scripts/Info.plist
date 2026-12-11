@@ -17,6 +17,26 @@
     </dict></array>
     <key>CFBundleVersion</key><string>3</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
+
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key><dict><key>default</key><string>Add or Edit in DropBoxMate</string></dict>
+            <key>NSMessage</key><string>openFinderSelection</string>
+            <key>NSPortName</key><string>DropBoxMate</string>
+            <key>NSUserData</key><string>policy</string>
+            <key>NSSendFileTypes</key><array><string>public.item</string></array>
+            <key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+        </dict>
+        <dict>
+            <key>NSMenuItem</key><dict><key>default</key><string>Run in DropBoxMate</string></dict>
+            <key>NSMessage</key><string>openFinderSelection</string>
+            <key>NSPortName</key><string>DropBoxMate</string>
+            <key>NSUserData</key><string>run</string>
+            <key>NSSendFileTypes</key><array><string>public.item</string></array>
+            <key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+        </dict>
+    </array>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSDocumentsFolderUsageDescription</key><string>DropBoxMate reads the folders you select for managed storage.</string>
 </dict>

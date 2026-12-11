@@ -236,6 +236,7 @@ private struct OperationReviewSheet: View {
 
 /// Native navigation, item details, activity and first-run recovery.
 struct DesktopView: View {
+    @EnvironmentObject private var desktop: DesktopDelegate
     @StateObject var model = StorageModel()
     @State private var section: Section? = .storage
     @State private var search = ""
@@ -288,6 +289,12 @@ struct DesktopView: View {
         }
         .onOpenURL { url in if url.scheme == "dropboxmate", url.host == "activity" { section = .activity } }
         .onReceive(timer) { _ in model.refresh() }
+        .onReceive(desktop.$finderSelection) { selection in
+            if let selection { acceptFinderSelection(selection, status: model.status) }
+        }
+        .onReceive(model.$status) { status in
+            if let selection = desktop.finderSelection { acceptFinderSelection(selection, status: status) }
+        }
         .onReceive(model.$jobs) { jobs in
             guard let review = reviewAfterCheck,
                   let job = jobs.first(where: { $0["id"] as? Int == review.job }),
@@ -542,10 +549,7 @@ struct DesktopView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button("Run Now") {
-                    if canCheck { checkSource(id, runIfClear: true) }
-                    else { plan(id, ["kind":"reconcile"]) }
-                }.disabled(!enabled || (canCheck && checking))
+                Button("Run Now") { reviewRun(id, checksSource: canCheck) }.disabled(!enabled || (canCheck && checking))
                 Button("Verify") { plan(id, ["kind":"verify"]) }
                 Button("Restore To…") { enter("Restore to a new location", label: "Restore destination", kind: .absolute) { plan(id, ["kind":"restore", "target":$0]) } }
                 Menu("More") {
@@ -920,6 +924,85 @@ struct DesktopView: View {
                     conflicting: !model.items.isEmpty && model.status["configuration_changed"] as? Bool == true)
             }
         }
+    }
+
+    /// Resolve the selected path against fresh registrations before opening an existing workflow.
+    private func acceptFinderSelection(_ selection: FinderSelection, status: Record) {
+        guard !status.isEmpty else { return }
+        DispatchQueue.main.async {
+            guard desktop.finderSelection?.id == selection.id else { return }
+            desktop.finderSelection = nil
+            guard draft == nil, operationReview == nil, pathEntry == nil, recovery == nil else {
+                model.error = "Finish the current DropBoxMate review, then try the Finder action again."
+                return
+            }
+            guard status["environment"] is Record else {
+                section = .settings
+                model.error = "Choose your Dropbox folder in Settings, then try the Finder action again."
+                return
+            }
+            model.send([["command": "list"]]) { response in
+                guard let rows = response as? [Record] else { return }
+                let path = finderPath(selection.url)
+                let row = rows.first { row in
+                    guard let entry = row["status"] as? Record else { return false }
+                    let item = row["item"] as? Record
+                    let source = (row["source_override"] as? String) ?? (item?["source"] as? String)
+                    let dropbox = (status["environment"] as? Record)?["dropbox"] as? String
+                    let localPath = (entry["local_path"] as? String) ?? source.map { source in
+                        if source.hasPrefix("$HOME/") {
+                            return FileManager.default.homeDirectoryForCurrentUser.path + String(source.dropFirst(5))
+                        }
+                        if let dropbox, source.hasPrefix("$DROPBOX/") {
+                            return dropbox + String(source.dropFirst(8))
+                        }
+                        return source
+                    }
+                    return [localPath, entry["dropbox_path"] as? String].compactMap { $0 }.contains { value in
+                        finderPath(URL(fileURLWithPath: value)) == path
+                    }
+                }
+                section = .storage
+                search = ""
+                filter = "all"
+                guard let row, let item = row["item"] as? Record, let id = item["id"] as? String else {
+                    if selection.run { model.error = "Add this file or folder to DropBoxMate before running it." }
+                    else { begin(selection.url) }
+                    return
+                }
+                model.selected = id
+                if selection.run {
+                    guard row["enabled"] as? Bool == true else {
+                        model.error = "Activate this item in Managed Storage before running it."
+                        return
+                    }
+                    let checksSource = ["backup", "sync", "archive"].contains(item["mode"] as? String ?? "")
+                    if checksSource, let state = sourceCheck(id)?["state"] as? String,
+                       ["queued", "running", "paused", "cancelling"].contains(state) {
+                        model.error = "A source check is already in progress for this item."
+                    } else {
+                        reviewRun(id, checksSource: checksSource)
+                    }
+                } else {
+                    edit(item)
+                }
+            }
+        }
+    }
+
+    /// Match the macOS system aliases normalised by the storage engine.
+    private func finderPath(_ url: URL) -> String {
+        let path = url.standardizedFileURL.path
+        for alias in ["/tmp", "/var", "/etc"] where path == alias || path.hasPrefix(alias + "/") {
+            return "/private" + path
+        }
+        return path
+    }
+
+    /// Use the same source checks and confirmation from Finder and Managed Storage.
+    private func reviewRun(_ id: String, checksSource: Bool) {
+        if checksSource { checkSource(id, runIfClear: true) }
+        else { plan(id, ["kind": "reconcile"]) }
     }
 
     /// Prepare a storage draft from the native picker, manual path or drag and drop.
@@ -2101,9 +2184,34 @@ extension Notification.Name {
     static let openDropBoxMateSettings = Self("DropBoxMate.openSettings")
 }
 
-/// Activate the main window for launches from Finder or the menu bar helper.
-final class DesktopDelegate: NSObject, NSApplicationDelegate {
+/// A single Finder selection awaiting the desktop's current registrations.
+struct FinderSelection {
+    let id = UUID()
+    let url: URL
+    let run: Bool
+}
+
+/// Activate the main window and receive Finder Services requests.
+final class DesktopDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+    @Published var finderSelection: FinderSelection?
+    var openMainWindow: (() -> Void)?
+
+    /// Read a single local item from Finder and hand it to the desktop.
+    @objc func openFinderSelection(_ pasteboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard urls.count == 1, let url = urls.first, url.isFileURL else {
+            error.pointee = "Select one file or folder in Finder to use DropBoxMate."
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        openMainWindow?()
+        finderSelection = FinderSelection(url: url, run: userData == "run")
+    }
+
+    /// Register the Services provider when the application starts.
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -2112,8 +2220,13 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
 @main
 struct DropBoxMateApp: App {
     @NSApplicationDelegateAdaptor(DesktopDelegate.self) private var delegate
+    @Environment(\.openWindow) private var openWindow
     var body: some Scene {
-        Window("DropBoxMate", id: "main") { DesktopView() }
+        Window("DropBoxMate", id: "main") {
+            DesktopView()
+                .environmentObject(delegate)
+                .onAppear { delegate.openMainWindow = { openWindow(id: "main") } }
+        }
             .defaultSize(width: 920, height: 650)
             .windowStyle(.titleBar)
             .commands {

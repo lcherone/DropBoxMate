@@ -18,6 +18,14 @@ Open **Managed Storage**, add a file or folder, and review the selected policy a
 
 Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
 
+## Use DropBoxMate from Finder
+
+Right-click one file or folder and choose **Add or Edit in DropBoxMate**. Finder may list it directly in the context menu or under **Services**. A new item opens the policy setup. A registered source or its Dropbox copy opens the existing policy.
+
+Choose **Run in DropBoxMate** for a registered item. DropBoxMate opens the same review as **Run Now** in the app, including a source check where applicable.
+
+Open DropBoxMate from Applications once so macOS can discover the services. If the commands are hidden, enable them under **System Settings → Keyboard → Keyboard Shortcuts → Services**.
+
 ## Configure background work
 
 **Settings → Processing** controls concurrency, per-worker speed, the disk space reserve and battery behaviour. Two workers process independent jobs by default, with a choice of one to four. Jobs for a single item run in order, and storage-changing transitions run exclusively. Pause or cancel at a safe checkpoint.
