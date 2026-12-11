@@ -62,6 +62,19 @@ impl Managed {
     fn watches_changes(&self) -> bool {
         self.enabled && matches!(self.item.schedule, Schedule::Continuous)
     }
+
+    /// Distinguish a missing archive source from a present or inaccessible one.
+    fn missing_archive_original(&self, source: Option<&Path>) -> bool {
+        self.item.mode == Mode::Archive
+            && source.is_some_and(|source| {
+                matches!(fs::symlink_metadata(source), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            })
+    }
+
+    /// Check that Dropbox confirmation applies to the current verified archive.
+    fn confirmed_archive(&self, archive: Option<(Option<u64>, Option<u64>)>) -> bool {
+        matches!(archive, Some((Some(verified), Some(_))) if verified == self.last_run)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -320,6 +333,18 @@ impl Engine {
             .collect()
     }
 
+    /// Read the latest local verification and Dropbox confirmation for an item.
+    fn archive_status(&self, id: &str) -> Result<Option<(Option<u64>, Option<u64>)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT local_verified,cloud_confirmed FROM archive_state WHERE item=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Return stored inventory and current availability without walking watched trees.
     fn listing(&self) -> Result<Value> {
         let mut values = Vec::new();
@@ -333,14 +358,7 @@ impl Engine {
                     |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
                 )
                 .optional()?;
-            let archive = self
-                .db
-                .query_row(
-                    "SELECT local_verified,cloud_confirmed FROM archive_state WHERE item=?1",
-                    [id],
-                    |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?)),
-                )
-                .optional()?;
+            let archive = self.archive_status(id)?;
             let verification = self.db.query_row(
                 "SELECT state FROM jobs WHERE item=?1 AND json_valid(action)
                 AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
@@ -351,8 +369,13 @@ impl Engine {
                 |row| row.get(0),
             )?;
             let paths = self.paths(&managed).ok();
+            let local = paths.as_ref().and_then(|(source, _)| source.as_deref());
+            let released =
+                managed.confirmed_archive(archive) && managed.missing_archive_original(local);
             let overdue = match managed.item.schedule {
-                Schedule::Interval { seconds, .. } if managed.enabled && managed.last_run > 0 => {
+                Schedule::Interval { seconds, .. }
+                    if managed.enabled && managed.last_run > 0 && !released =>
+                {
                     now().saturating_sub(managed.last_run) > seconds.saturating_mul(2)
                 }
                 _ => false,
@@ -360,12 +383,13 @@ impl Engine {
             let mut value = json!(managed);
             value["status"] = json!({
                 "logical_bytes":stats.map(|value|value.0), "files":stats.map(|value|value.1),
-                "local_present":paths.as_ref().and_then(|value| value.0.as_ref()).map(|path| path.exists()),
+                "local_present":local.map(Path::exists),
                 "dropbox_present":paths.as_ref().is_some_and(|value| value.1.exists()),
                 "dropbox_path":paths.as_ref().map(|value| &value.1),
-                "local_path":paths.as_ref().and_then(|value| value.0.as_ref()),
+                "local_path":local,
                 "local_verified":archive.and_then(|value|value.0),
                 "cloud_confirmed":archive.and_then(|value|value.1),
+                "archive_released":released,
                 "verification":verification, "conflicts":conflicts, "backup_overdue":overdue,
             });
             values.push(value);
@@ -2272,7 +2296,7 @@ impl Engine {
                         || (managed.item.mode == Mode::Sync && overlaps(&destination, path))
                 })
                 .collect::<Vec<_>>();
-            if relevant.is_empty() {
+            if relevant.is_empty() || self.skip_absent_archive(&managed, source.as_deref())? {
                 continue;
             }
             if managed.item.mode == Mode::Sync
@@ -2425,12 +2449,35 @@ impl Engine {
         Ok(())
     }
 
-    fn auto_queue(&self, id: &str) -> Result<()> {
+    /// Leave the intentionally released original alone until the user restores a local source.
+    fn skip_absent_archive(&self, managed: &Managed, source: Option<&Path>) -> Result<bool> {
+        if !managed.missing_archive_original(source) {
+            return Ok(false);
+        }
+        if managed.confirmed_archive(self.archive_status(&managed.item.id)?) {
+            return Ok(true);
+        }
+        // The watcher can see the original move while a release is still verifying its staged copy.
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state IN ('running','paused','cancelling')
+             AND json_extract(action,'$.kind')='commit_archive')",
+            [&managed.item.id],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn auto_queue(&self, managed: &Managed) -> Result<()> {
+        if managed.item.mode == Mode::Archive
+            && let Ok((source, _)) = self.paths(managed)
+            && self.skip_absent_archive(managed, source.as_deref())?
+        {
+            return Ok(());
+        }
         let action = serde_json::to_string(&Action::Reconcile)?;
         self.db.execute("INSERT INTO jobs(item,action,state,queued)
             SELECT ?1,?2,'queued',?3 WHERE NOT EXISTS
             (SELECT 1 FROM jobs WHERE item=?1 AND state IN ('queued','running','paused','cancelling','recovery_required'))",
-            params![id,action,now()])?;
+            params![managed.item.id,action,now()])?;
         Ok(())
     }
 
@@ -2463,14 +2510,13 @@ impl Engine {
     pub fn schedule(&self, started: u64, startup: bool) -> Result<()> {
         for managed in self.items()?.into_iter().filter(Managed::runs_automatically) {
             match managed.item.schedule {
-                Schedule::Startup if startup => self.auto_queue(&managed.item.id)?,
-                Schedule::Continuous if startup => self.auto_queue(&managed.item.id)?,
+                Schedule::Startup | Schedule::Continuous if startup => self.auto_queue(&managed)?,
                 Schedule::Continuous
                     if managed.item.mode == Mode::Backup
                         && matches!(managed.item.deletion, Deletion::Retain)
                         && self.retention_due(&managed.item)? =>
                 {
-                    self.auto_queue(&managed.item.id)?;
+                    self.auto_queue(&managed)?;
                 }
                 Schedule::Interval { seconds, catch_up } => {
                     let floor = if catch_up { 0 } else { started };
@@ -2481,7 +2527,7 @@ impl Engine {
                         |row| row.get(0),
                     )?;
                     if now().saturating_sub(last.max(floor)) >= seconds {
-                        self.auto_queue(&managed.item.id)?;
+                        self.auto_queue(&managed)?;
                     }
                 }
                 _ => {}
@@ -2919,7 +2965,14 @@ impl Engine {
                 let tx = self.db.unchecked_transaction()?;
                 self.save(&managed)?;
                 if activated && managed.watches_changes() && !managed.awaiting_review {
-                    self.queue_watch(&id, Action::Reconcile)?;
+                    let source = if managed.item.mode == Mode::Archive {
+                        self.paths(&managed)?.0
+                    } else {
+                        None
+                    };
+                    if !self.skip_absent_archive(&managed, source.as_deref())? {
+                        self.queue_watch(&id, Action::Reconcile)?;
+                    }
                 }
                 self.write_device()?;
                 tx.commit()?;
@@ -3618,6 +3671,101 @@ mod tests {
         })();
         drop(engine);
         fs::remove_dir_all(state)?;
+        result
+    }
+
+    /// Quiet a confirmed release while its original is absent, then resume when it reappears.
+    #[test]
+    fn scheduled_archive_waits_for_its_released_original() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = fixture.join("original.txt");
+            fs::create_dir(&dropbox)?;
+            let archived = dropbox.join("namespace/Archives/archive.txt");
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let mut managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"archive", "name":"Archive", "source":source, "destination":"archive.txt",
+                    "mode":"archive", "schedule":{"kind":"interval","seconds":10,"catch_up":true}
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: now() - 60,
+            };
+            engine.save(&managed)?;
+
+            engine.schedule(now(), false)?;
+            let first = engine
+                .claim()?
+                .context("An unconfirmed missing source must report a failure")?;
+            let failed = first.id;
+            engine.execute(first)?;
+            assert_eq!(engine.request(Request::Jobs)?[0]["state"], "failed");
+            engine.db.execute(
+                "UPDATE jobs SET queued=?1 WHERE id=?2",
+                params![managed.last_run, failed],
+            )?;
+            let release = engine.enqueue("archive", &Action::CommitArchive { cloud_confirmed: true })?;
+            assert_eq!(engine.claim()?.context("Expected archive release")?.id, release);
+            assert!(engine.skip_absent_archive(&managed, Some(&source))?);
+            assert_eq!(engine.listing()?[0]["status"]["archive_released"], false);
+            engine.db.execute("UPDATE jobs SET state='cancelled' WHERE id=?1", [release])?;
+
+            engine.db.execute(
+                "INSERT INTO archive_state VALUES ('archive',?1,?2)",
+                params![managed.last_run, now()],
+            )?;
+            fs::create_dir_all(archived.parent().context("Expected archive parent")?)?;
+            fs::write(&archived, b"previous archive contents")?;
+            assert_eq!(engine.listing()?[0]["status"]["archive_released"], true);
+            assert_eq!(engine.listing()?[0]["status"]["backup_overdue"], false);
+            engine.schedule(now(), false)?;
+            assert!(engine.claim()?.is_none());
+
+            managed.item.schedule = Schedule::Continuous;
+            engine.save(&managed)?;
+            engine.schedule(now(), true)?;
+            engine.changed(std::slice::from_ref(&source))?;
+            assert!(engine.claim()?.is_none());
+            assert!(engine.watch_roots()?.contains(&source));
+
+            fs::write(&source, b"restored local contents")?;
+            assert_eq!(engine.listing()?[0]["status"]["archive_released"], false);
+            engine.changed(std::slice::from_ref(&source))?;
+            engine.execute(
+                engine
+                    .claim()?
+                    .context("A restored source must resume continuous work")?,
+            )?;
+            assert_eq!(engine.request(Request::Jobs)?[0]["state"], "completed");
+            assert!(engine.listing()?[0]["status"]["cloud_confirmed"].is_null());
+            assert_eq!(fs::read(&archived)?, b"restored local contents");
+            let version = fs::read_dir(engine.recovery_directory("archive")?)?
+                .next()
+                .context("Expected previous archive version")??
+                .path();
+            assert_eq!(fs::read(version.join("archive.txt"))?, b"previous archive contents");
+
+            managed.enabled = false;
+            engine.save(&managed)?;
+            engine.schedule(now(), true)?;
+            engine.changed(&[source])?;
+            assert!(engine.claim()?.is_none());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
         result
     }
 

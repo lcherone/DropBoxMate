@@ -308,7 +308,12 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
 
     /// Keep the quick action aligned with the registrations it can reconcile.
     private func isReadyToReconcile(_ row: [String: Any]) -> Bool {
-        row["enabled"] as? Bool == true && row["awaiting_review"] as? Bool != true
+        guard row["enabled"] as? Bool == true, row["awaiting_review"] as? Bool != true else { return false }
+        let status = row["status"] as? [String: Any]
+        if let released = status?["archive_released"] as? Bool { return !released }
+        let item = row["item"] as? [String: Any]
+        return item?["mode"] as? String != "archive" || status?["local_present"] as? Bool != false
+            || !(status?["cloud_confirmed"] is NSNumber)
     }
 
     @objc private func enableNotifications() {
