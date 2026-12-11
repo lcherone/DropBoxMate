@@ -1307,6 +1307,35 @@ struct DesktopView: View {
         return path
     }
 
+    /// Keep the selected relative path after confirming that a different root spelling names the same directory.
+    private func dropboxRelativePath(_ path: String, root: String) -> String? {
+        let prefix = root + "/"
+        if path.hasPrefix(prefix) {
+            return String(path.dropFirst(prefix.count))
+        }
+
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+        let sourceParts = URL(fileURLWithPath: path).pathComponents
+        let rootParts = rootURL.pathComponents
+        guard sourceParts.count > rootParts.count,
+              zip(sourceParts, rootParts).allSatisfy({ $0.0.caseInsensitiveCompare($0.1) == .orderedSame })
+        else { return nil }
+
+        let files = FileManager.default
+        var candidateRoot = URL(fileURLWithPath: "/", isDirectory: true)
+        // Inspect each component before continuing so an ancestor symlink cannot stand in for the configured root.
+        for component in sourceParts.prefix(rootParts.count).dropFirst() {
+            candidateRoot.appendPathComponent(component, isDirectory: true)
+            guard let attributes = try? files.attributesOfItem(atPath: candidateRoot.path),
+                  attributes[.type] as? FileAttributeType == .typeDirectory
+            else { return nil }
+        }
+        var relationship = FileManager.URLRelationship.other
+        guard (try? files.getRelationship(&relationship, ofDirectoryAt: rootURL, toItemAt: candidateRoot)) != nil,
+              relationship == .same else { return nil }
+        return sourceParts.dropFirst(rootParts.count).joined(separator: "/")
+    }
+
     /// Use the same source checks and confirmation from Finder and Managed Storage.
     private func reviewRun(_ id: String, checksSource: Bool) {
         if checksSource { checkSource(id, runIfClear: true) }
@@ -1318,10 +1347,10 @@ struct DesktopView: View {
         guard let root = environment?["dropbox"] as? String else { section = .settings; return }
         let path = storagePath(url)
         let name = url.lastPathComponent
-        let inside = path.hasPrefix(root + "/")
+        let relative = dropboxRelativePath(path, root: root)
         let defaults = model.status["preferences"] as? Record ?? [:]
-        var value = Draft(path: path, name: name, destination: inside ? String(path.dropFirst(root.count + 1)) : name,
-                          mode: inside ? "reference" : "backup")
+        var value = Draft(path: path, name: name, destination: relative ?? name,
+                          mode: relative == nil ? "backup" : "reference")
         value.deletion = defaults["default_deletion"] as? String ?? "preserve"
         value.retentionDays = String(defaults["default_retention_days"] as? Int ?? 30)
         value.exclusions = (defaults["default_exclusions"] as? [String] ?? []).joined(separator: ", ")
