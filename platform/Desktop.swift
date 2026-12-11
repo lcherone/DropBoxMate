@@ -207,7 +207,12 @@ final class StorageModel: ObservableObject {
     func scanCleanup(then: @escaping (Record?, String?) -> Void) {
         cleanupQueue.async {
             do {
-                let report = try self.call(["command": "plan_cleanup"]) as? Record
+                guard let report = try self.call(["command": "plan_cleanup"]) as? Record,
+                      let token = report["token"] as? String, !token.isEmpty,
+                      report["groups"] is [String: Record] else {
+                    DispatchQueue.main.async { then(nil, "The service returned an invalid cleanup preview. Scan again.") }
+                    return
+                }
                 DispatchQueue.main.async { then(report, nil) }
             } catch {
                 let message = error.localizedDescription
@@ -255,7 +260,7 @@ final class StorageModel: ObservableObject {
             } catch {
                 failure = error.localizedDescription
             }
-            let detail = failure ?? (progress.isCancelled ? "Cleanup stopped." : trashError)
+            let detail = failure ?? trashError
             DispatchQueue.main.async { [moved, skipped, failed] in then(moved, skipped, failed, detail, true) }
         }
     }
@@ -593,6 +598,7 @@ struct DesktopView: View {
     @State private var sourceIssuesCompletion: (() -> Void)?
     @State private var pathEntry: PathEntry?
     @State private var pathCompletion: (() -> Void)?
+    @State private var cleanup = CleanupState()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let names = ["backup":"Backup", "sync":"Two-way Sync", "linked":"Linked Storage", "archive":"Cloud Archive", "reference":"Dropbox Reference"]
     private var environment: Record? { model.status["environment"] as? Record }
@@ -1194,7 +1200,7 @@ struct DesktopView: View {
         SettingsWorkspace(original: model.status["preferences"] as? Record ?? [:],
                           available: model.connection == .connected) { category in
             settingsActions(category)
-                .disabled(model.connection != .connected && category != .service && category != .diagnostics)
+                .disabled(model.connection != .connected && category != .service && category != .diagnostics && category != .cleanup)
         } save: { value, onFailure, completion in
             model.send([["command":"preferences","value":value]], onFailure: onFailure) { _ in completion() }
         }
@@ -1282,7 +1288,7 @@ struct DesktopView: View {
             }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
         case .cleanup:
-            CleanupView(model: model)
+            CleanupView(model: model, cleanup: $cleanup)
         case .diagnostics:
             Form {
             SwiftUI.Section {
@@ -1898,15 +1904,21 @@ private struct ActivityDetail: View {
     }
 }
 
+/// Preserve the preview, selection and active operation while navigating the window.
+private struct CleanupState {
+    var report: Record?
+    var selected = Set<String>()
+    var running = false
+    var message: String?
+    var error: String?
+    var progress: Progress?
+}
+
 /// Review cleanup categories and move selected groups to Trash in one operation.
 private struct CleanupView: View {
     @ObservedObject var model: StorageModel
-    @State private var report: Record?
-    @State private var selected = Set<String>()
-    @State private var running = false
-    @State private var message: String?
+    @Binding var cleanup: CleanupState
     @State private var showingConfirmation = false
-    @State private var cleanupProgress: Progress?
 
     /// A group of entries governed by the same cleanup rule.
     private struct Group: Identifiable {
@@ -1927,7 +1939,7 @@ private struct CleanupView: View {
             ("history", "Other Recovery history"),
             ("protected", "Recovery copies used by conflicts")
         ]
-        let values = report?["groups"] as? [String: Record] ?? [:]
+        let values = cleanup.report?["groups"] as? [String: Record] ?? [:]
         return definitions.compactMap { id, title in
             guard let group = values[id], let count = group["count"] as? Int, count > 0 else { return nil }
             return Group(id: id, title: title, count: count, bytes: group["bytes"] as? Int64 ?? 0,
@@ -1936,73 +1948,69 @@ private struct CleanupView: View {
     }
 
     private var selectedCount: Int {
-        groups.filter { selected.contains($0.id) }.reduce(0) { $0 + $1.count }
+        groups.filter { cleanup.selected.contains($0.id) }.reduce(0) { $0 + $1.count }
     }
+
+    private var canRun: Bool { !cleanup.running && model.connection == .connected }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button(report == nil ? "Scan Cleanup" : "Scan Again", action: scan)
+                Button(cleanup.report == nil ? "Scan Cleanup" : "Scan Again", action: scan)
                     .buttonStyle(BrandPrimaryButton())
-                    .disabled(running)
-                if running { ProgressView().controlSize(.small).accessibilityLabel("Cleanup in progress") }
-                if let cleanupProgress {
-                    Button("Stop Cleanup") { cleanupProgress.cancel(); message = "Stopping cleanup…" }
-                        .disabled(cleanupProgress.isCancelled)
+                    .disabled(!canRun)
+                if cleanup.running { ProgressView().controlSize(.small).accessibilityLabel("Cleanup in progress") }
+                if let progress = cleanup.progress {
+                    Button("Stop Cleanup") {
+                        progress.cancel()
+                        cleanup.message = "Stopping cleanup…"
+                    }.disabled(progress.isCancelled)
                 }
                 Spacer()
-                if let database = report?["database"] as? Record {
+                if let database = cleanup.report?["database"] as? Record, cleanup.progress == nil {
                     Button("Compact Database") { compact() }
                         .help("Local database: \(size(database["bytes"] as? Int64 ?? 0)).")
-                        .disabled(running)
+                        .disabled(!canRun)
                 }
             }
-            if let message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
-            if report != nil {
-                if report?["skipped_offline"] as? Bool == true {
+            if let message = cleanup.message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
+            if let error = cleanup.error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let report = cleanup.report {
+                if report["skipped_offline"] as? Bool == true {
                     Label("Some online-only folders could not be scanned.", systemImage: "icloud")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Table(groups) {
-                    TableColumn("Clean") { group in
-                        if group.selectable {
-                            Toggle(group.title, isOn: Binding(
-                                get: { selected.contains(group.id) },
-                                set: { value in
-                                    if value { selected.insert(group.id) } else { selected.remove(group.id) }
-                                }
-                            )).labelsHidden().toggleStyle(.checkbox).disabled(running)
-                        }
-                    }.width(44)
-                    TableColumn("Category") { group in
-                        Text(group.title).lineLimit(2).help(group.title)
-                    }.width(min: 150)
-                    TableColumn("Entries") { group in
-                        Text(group.count, format: .number).monospacedDigit()
-                    }.width(min: 48, ideal: 58)
-                    TableColumn("On this Mac") { group in
-                        Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
-                    }.width(min: 70, ideal: 88)
-                }
-                if groups.isEmpty { Text("The scan found no cleanup entries.").foregroundStyle(.secondary) }
-                HStack {
-                    Text("\(selectedCount.formatted()) selected").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Move Selected to Trash…") { showingConfirmation = true }
-                        .disabled(running || selectedCount == 0)
+                if groups.isEmpty {
+                    Text("No cleanup entries found in the scanned folders.").foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                } else {
+                    results
+                    HStack {
+                        Text("\(selectedCount.formatted()) selected").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Move Selected to Trash…") { showingConfirmation = true }
+                            .disabled(!canRun || selectedCount == 0)
+                    }
                 }
             } else {
-                Text("Scan Recovery and Dropbox backups, then choose which groups to move to Trash.")
-                    .foregroundStyle(.secondary)
+                if cleanup.message == nil && cleanup.error == nil {
+                    Text("Scan Recovery and Dropbox backups, then choose which groups to move to Trash.")
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
             }
         }
         .padding(16)
-        .confirmationDialog("Move \(selectedCount.formatted()) entries to Trash?", isPresented: $showingConfirmation,
+        .confirmationDialog("Move \(selectedCount.formatted()) \(selectedCount == 1 ? "entry" : "entries") to Trash?",
+                            isPresented: $showingConfirmation,
                             titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive, action: clean)
         } message: {
-            if selected.contains("untracked") {
+            if cleanup.selected.contains("untracked") {
                 Text("Copies without a source record may contain the only version. Dropbox can sync the removal to other Macs.")
             } else {
                 Text("DropBoxMate will move entries that still match your exclusions to Trash. Dropbox can sync the removal to other Macs.")
@@ -2010,54 +2018,79 @@ private struct CleanupView: View {
         }
     }
 
+    /// Show the candidate groups and make protected groups read-only.
+    private var results: some View {
+        Table(groups) {
+            TableColumn("Clean") { group in
+                if group.selectable {
+                    Toggle(group.title, isOn: Binding(
+                        get: { cleanup.selected.contains(group.id) },
+                        set: { value in
+                            if value { cleanup.selected.insert(group.id) } else { cleanup.selected.remove(group.id) }
+                        }
+                    )).labelsHidden().toggleStyle(.checkbox).disabled(!canRun)
+                }
+            }.width(44)
+            TableColumn("Category") { group in
+                Text(group.title).lineLimit(2).help(group.title)
+            }.width(min: 150)
+            TableColumn("Entries") { group in
+                Text(group.count, format: .number).monospacedDigit()
+            }.width(min: 48, ideal: 58)
+            TableColumn("On this Mac") { group in
+                Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
+            }.width(min: 70, ideal: 88)
+        }
+    }
+
     /// Scan once and preselect groups that currently match exclusions.
     private func scan() {
-        running = true
-        report = nil
-        selected = []
-        message = "Scanning for cleanup candidates…"
+        guard canRun else { return }
+        cleanup = CleanupState(running: true, message: "Scanning for cleanup candidates…")
         model.scanCleanup { result, error in
-            running = false
-            report = result
-            message = error
-            selected = Set(groups.map(\.id)).intersection(["excluded_backup", "excluded_recovery"])
+            cleanup.report = result
+            cleanup.selected = Set(groups.map(\.id)).intersection(["excluded_backup", "excluded_recovery"])
+            cleanup.message = nil
+            cleanup.error = error
+            cleanup.running = false
         }
     }
 
     /// Move the reviewed groups in bounded batches and report any skipped entries.
     private func clean() {
-        guard let token = report?["token"] as? String else { return }
-        running = true
-        message = "Moving selected entries to Trash…"
+        guard canRun, selectedCount > 0, let token = cleanup.report?["token"] as? String else { return }
+        cleanup.running = true
+        cleanup.message = "Moving selected entries to Trash…"
+        cleanup.error = nil
         let progress = Progress(totalUnitCount: Int64(selectedCount))
-        cleanupProgress = progress
-        model.trashCleanup(token: token, categories: selected.sorted(), progress: progress) { moved, skipped, failed, error, finished in
+        cleanup.progress = progress
+        model.trashCleanup(token: token, categories: cleanup.selected.sorted(), progress: progress) { moved, skipped, failed, error, finished in
             if !finished {
-                message = "Moved \(moved.formatted()) to Trash…"
+                if !progress.isCancelled { cleanup.message = "Moved \(moved.formatted()) to Trash…" }
                 return
             }
-            running = false
-            cleanupProgress = nil
-            report = nil
-            selected = []
             var summary = "Moved \(moved.formatted()) to Trash."
             if skipped > 0 { summary += " Skipped \(skipped.formatted()) changed or unavailable entries." }
             if failed > 0 { summary += " Couldn’t move \(failed.formatted()) entries." }
-            if let error { summary += " \(error)" }
-            message = summary
+            if progress.isCancelled { summary += " Cleanup stopped." }
+            cleanup = CleanupState(message: summary, error: error)
         }
     }
 
     /// Compact the local database without changing job history.
     private func compact() {
-        running = true
+        guard canRun else { return }
+        cleanup.running = true
+        cleanup.message = "Compacting database…"
+        cleanup.error = nil
         model.send([["command": "compact_database"]], onFailure: { error in
-            running = false
-            message = error
+            cleanup.running = false
+            cleanup.message = nil
+            cleanup.error = error
         }) { result in
-            running = false
-            report?["database"] = result
-            message = "Database compacted."
+            cleanup.running = false
+            cleanup.report?["database"] = result
+            cleanup.message = "Database compacted."
         }
     }
 
