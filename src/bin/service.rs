@@ -219,7 +219,7 @@ fn main() -> Result<()> {
                     .collect::<BTreeMap<_, _>>();
                 // A replacement directory can appear at the same path between polls.
                 if let Err(error) =
-                    refresh_watcher(&create_watcher, &roots, &mut watched, &mut watcher)
+                    refresh_watcher(create_watcher, &roots, &mut watched, &mut watcher)
                 {
                     eprintln!("Could not refresh filesystem watches: {error}");
                 }
