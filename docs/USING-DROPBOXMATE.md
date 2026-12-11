@@ -62,7 +62,9 @@ Portable revisions use immutable snapshots. Compatible branches merge when Dropb
 
 In **Managed Storage**, select a backup, sync or archive item and choose **Check Source**. **Run Now** checks the source before asking you to queue a regular run. A source check reads file metadata and reports unsupported entries it can identify, including symbolic links and offline files.
 
-**Exclude** lets you skip the reviewed entry or an enclosing folder and then checks the source again. In **Edit Policy → Scheduling and file rules**, use comma-separated glob patterns. Enter `node_modules` to skip that root folder and its contents, or `**/node_modules` to skip dependency folders at any depth. Use **Create Compressed Backup** if you want to keep symbolic links in a one-off `.tar.gz` snapshot. The snapshot keeps link paths and targets as link metadata, honors existing exclusions and goes into a separate Dropbox folder. Use **Show Archive in Finder** in Activity to locate it. Extract the archive with a tar-compatible tool to restore it. An offline file or unsupported special file must be made available or excluded before the snapshot can complete.
+Choose **Review Issues…** to see each path and why it was flagged. Use **Exclude → This Entry…** or choose an enclosing folder from **Exclude**, then select **Add to Exclusions** to save the rule and check the source again. In **Edit Policy → Scheduling and file rules**, use comma-separated glob patterns. Enter `node_modules` to skip that root folder and its contents, or `**/node_modules` to skip dependency folders at any depth.
+
+If the source issues are symbolic links you want to keep, choose **Create Compressed Backup…** in the review. The one-off `.tar.gz` snapshot preserves link paths and targets as link metadata, honors existing exclusions and goes into a separate Dropbox folder. Make offline files available or exclude unsupported entries before creating the snapshot. In **Activity**, open the completed job and use **Show Archive in Finder** to locate the snapshot. Extract it with a tar-compatible tool to restore it.
 
 ## Review and clean up storage
 

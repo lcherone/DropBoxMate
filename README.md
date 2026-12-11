@@ -33,7 +33,7 @@
 
 Run on demand, on a schedule or continuously. Continuous backups batch filesystem changes, so active projects can stay backed up as you work. Use exclusion patterns for build output, caches or dependency folders.
 
-**Check Source** spots symbolic links and offline files before you commit to a regular run. From the results, exclude a single entry or an enclosing folder and check again. If the links belong in your backup, create a one-off compressed snapshot that preserves them.
+**Check Source** spots symbolic links and offline files before you commit to a regular run. Choose **Review Issues…** to see the affected paths, exclude an entry or folder, and check again. If the links belong in your backup, create a one-off compressed snapshot that preserves them.
 
 ![Managed Storage showing one source issue in Studio Site and a shortcut to exclude its node_modules folder](docs/assets/screenshots/source-check.webp)
 
