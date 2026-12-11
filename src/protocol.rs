@@ -17,6 +17,8 @@ use std::{
 pub enum Request {
     Status,
     ScanCleanup { include_excluded: bool },
+    PlanCleanup,
+    CleanupBatch { token: String, categories: Vec<String>, after: i64 },
     CompactDatabase,
     ReviewCleanupVersion { path: PathBuf, identity: String },
     Preferences {
@@ -108,7 +110,8 @@ pub fn state_dir() -> PathBuf {
 /// Submit a request over the local Unix domain socket.
 pub fn call(state: &Path, request: &Request) -> Result<Value> {
     let mut stream = UnixStream::connect(state.join("service.sock"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let timeout = if matches!(request, Request::PlanCleanup) { 600 } else { 15 };
+    stream.set_read_timeout(Some(Duration::from_secs(timeout)))?;
     serde_json::to_writer(&mut stream, request)?;
     stream.write_all(b"\n")?;
     let mut line = String::new();

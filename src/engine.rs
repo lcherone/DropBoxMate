@@ -2442,6 +2442,8 @@ impl Engine {
         self.check_configuration_edit(&request)?;
         match request {
             Request::ScanCleanup { include_excluded } => self.scan_cleanup(include_excluded),
+            Request::PlanCleanup => self.plan_cleanup(),
+            Request::CleanupBatch { token, categories, after } => self.cleanup_batch(&token, &categories, after),
             Request::CompactDatabase => self.compact_database(),
             Request::ReviewCleanupVersion { path, identity } => self.review_cleanup_version(&path, &identity),
             Request::Status => {

@@ -179,9 +179,32 @@ def main():
             assert call(state_a, "review_cleanup_version", path=row["path"], identity=row["identity"]) == row["path"]
             call(state_a, "review_cleanup_version", ok=False, path=row["path"], identity="stale")
             call(state_a, "review_cleanup_version", ok=False, path=str(clean_dest.parent), identity=row["identity"])
+            for _ in range(130):
+                (legacy.parent / str(uuid.uuid4())).mkdir()
+            plan = call(state_a, "plan_cleanup")
+            assert plan["groups"]["untracked"]["count"] == 131
+            assert plan["groups"]["excluded_backup"]["count"] == 1
+            assert plan["groups"]["excluded_recovery"]["count"] == 1
+            late = legacy.parent / str(uuid.uuid4())
+            late.mkdir()
+            excluded_groups = ["excluded_backup", "excluded_recovery"]
+            excluded = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
+            assert excluded["done"] and excluded["skipped"] == 0 and len(excluded["paths"]) == 2
+            assert str(clean_dest) in excluded["paths"] and str(legacy) not in excluded["paths"]
+            first_batch = call(state_a, "cleanup_batch", token=plan["token"], categories=["untracked"], after=0)
+            second_batch = call(state_a, "cleanup_batch", token=plan["token"],
+                                categories=["untracked"], after=first_batch["next"])
+            assert not first_batch["done"] and len(first_batch["paths"]) == 128
+            assert second_batch["done"] and len(second_batch["paths"]) == 3
+            assert not set(first_batch["paths"]).intersection(second_batch["paths"])
+            assert str(late) not in first_batch["paths"] + second_batch["paths"]
+            call(state_a, "cleanup_batch", ok=False, token="stale", categories=excluded_groups, after=0)
             item["exclusions"] = []
             call(state_a, "update_item", item=item)
             assert "exclusion" in call(state_a, "review_cleanup_version", ok=False, path=row["path"], identity=row["identity"])
+            changed = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
+            assert changed["paths"] == [] and changed["skipped"] == 2
+
             assert legacy.is_dir() and clean_dest.is_dir()
             assert call(state_a, "compact_database")["unused_bytes"] == 0
             assert call(state_a, "job_details", job=first_job["id"])

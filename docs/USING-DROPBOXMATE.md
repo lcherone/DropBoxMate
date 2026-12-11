@@ -48,11 +48,13 @@ In **Managed Storage**, select a backup, sync or archive item and choose **Check
 
 ## Review and clean up storage
 
-Open **Settings → Cleanup** and choose **Scan Cleanup**. Include copies without a recorded source path to review older Recovery entries and entries created by another Mac. Include copies matching an exclusion to find obsolete files and folders still in Dropbox backups, such as `target` or `dist`, and Recovery versions whose original path was recorded and now matches an exclusion. Older copies may show only their saved names.
+Open **Settings → Cleanup** and choose **Scan Cleanup**. The results table groups entries by cleanup rule and shows their count and estimated space on this Mac. The scan includes excluded leftovers in Dropbox backups, such as `target` and `dist`, and Recovery versions whose recorded source now matches an exclusion.
 
-Use **Reveal in Finder** to inspect a candidate and **Move to Trash** to remove the selected entry. Confirm that you can spare the copy. Dropbox can sync its removal to other Macs, and local disk space may remain in use until the Trash is emptied. Copies referenced by an unresolved conflict on this Mac are protected. Online-only folders can make the inventory incomplete.
+DropBoxMate preselects groups that match current exclusions. Choose **Move Selected to Trash** and confirm once to clean the selected groups. Copies without a recorded source path can be selected separately after you review the count. Older copies and copies made on another Mac can be valid backups and may be the only version. Ordinary Recovery history and copies referenced by unresolved local conflicts are kept.
 
-Expand **Local database** and choose **Compact Database** to reclaim unused pages on this Mac and keeps job history and backup state. Run it when operations are idle.
+DropBoxMate checks each batch against the preview and current policies. It skips entries that have changed, become unavailable or stopped matching their cleanup rule. Choose **Stop Cleanup** to stop moving further entries. Dropbox can sync removals to other Macs. Local space from trashed files is reclaimed when the Trash is emptied.
+
+**Compact Database** reclaims unused pages on this Mac while keeping job history and backup state. Run it when operations are idle.
 
 ## Inspect a problem
 

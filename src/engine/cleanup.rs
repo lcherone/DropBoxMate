@@ -2,9 +2,11 @@
 
 use super::{Conflict, Engine, Mode, files};
 use anyhow::{Context, Result, ensure};
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -13,9 +15,183 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 impl Engine {
-    /// List Recovery versions without opening file contents or following symbolic links.
+    /// Return individual entries for existing clients.
     pub(super) fn scan_cleanup(&self, include_excluded: bool) -> Result<Value> {
         let mut versions = Vec::new();
+        let skipped_offline = self.visit_cleanup(include_excluded, true, |entry| {
+            versions.push(entry);
+            Ok(())
+        })?;
+        versions.sort_by_key(|version| std::cmp::Reverse(version["modified"].as_i64()));
+        Ok(
+            json!({"versions": versions, "skipped_offline": skipped_offline,
+                  "database": self.cleanup_database_size()?}),
+        )
+    }
+
+    /// Summarise a scan and retain its exact candidates in a disk-backed temporary table.
+    pub(super) fn plan_cleanup(&self) -> Result<Value> {
+        self.db.execute_batch(
+            "PRAGMA temp_store=FILE;
+             CREATE TEMP TABLE IF NOT EXISTS cleanup_plan (token TEXT NOT NULL);
+             CREATE TEMP TABLE IF NOT EXISTS cleanup_entries (
+                 id INTEGER PRIMARY KEY, category TEXT NOT NULL, path TEXT NOT NULL, identity TEXT NOT NULL
+             );",
+        )?;
+        let transaction = self.db.unchecked_transaction()?;
+        transaction.execute_batch("DELETE FROM cleanup_plan; DELETE FROM cleanup_entries;")?;
+        let token = Uuid::new_v4().to_string();
+        transaction.execute("INSERT INTO cleanup_plan VALUES (?1)", [&token])?;
+        let mut groups = BTreeMap::<&str, CleanupGroup>::new();
+        let skipped_offline = {
+            let mut save = transaction
+                .prepare("INSERT INTO cleanup_entries(category,path,identity) VALUES (?1,?2,?3)")?;
+            self.visit_cleanup(true, false, |entry| {
+                let category = if entry["protected"] == true {
+                    "protected"
+                } else if entry["managed_backup"] == true {
+                    "excluded_backup"
+                } else if entry["excluded"] == true {
+                    "excluded_recovery"
+                } else if entry["source"].is_null() {
+                    "untracked"
+                } else {
+                    "history"
+                };
+                let group = groups.entry(category).or_default();
+                group.count += 1;
+                group.bytes = group
+                    .bytes
+                    .saturating_add(entry["local_bytes"].as_u64().unwrap_or_default());
+                group.partial |= entry["incomplete"] == true;
+                if matches!(
+                    category,
+                    "excluded_backup" | "excluded_recovery" | "untracked"
+                ) {
+                    save.execute(params![
+                        category,
+                        entry["path"].as_str(),
+                        entry["identity"].as_str()
+                    ])?;
+                }
+                Ok(())
+            })?
+        };
+        transaction.commit()?;
+        Ok(
+            json!({"token": token, "groups": groups, "skipped_offline": skipped_offline,
+                  "database": self.cleanup_database_size()?}),
+        )
+    }
+
+    /// Return a bounded batch from the reviewed plan and skip entries that are no longer eligible.
+    pub(super) fn cleanup_batch(
+        &self,
+        token: &str,
+        categories: &[String],
+        after: i64,
+    ) -> Result<Value> {
+        self.ensure_cleanup_idle()?;
+        let current = self
+            .db
+            .query_row("SELECT token FROM cleanup_plan", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .unwrap_or(None);
+        ensure!(
+            current.as_deref() == Some(token),
+            "Scan Cleanup again before moving files to Trash."
+        );
+        ensure!(
+            !categories.is_empty()
+                && categories.iter().all(|category| matches!(
+                    category.as_str(),
+                    "excluded_backup" | "excluded_recovery" | "untracked"
+                )),
+            "Choose a cleanup category."
+        );
+        let selection = serde_json::to_string(categories)?;
+        let mut statement = self.db.prepare(
+            "SELECT id, category, path, identity FROM cleanup_entries
+             WHERE id > ?1 AND category IN (SELECT value FROM json_each(?2))
+             ORDER BY id LIMIT 128",
+        )?;
+        let mut paths = Vec::new();
+        let mut next = after;
+        let mut skipped = 0;
+        let mut count = 0;
+        let rules = self.cleanup_backup_rules()?;
+        let root = self.cleanup_root()?;
+        let conflicts = self.cleanup_conflicts()?;
+        let items = self.items()?;
+        let mut recovery_sources = self
+            .db
+            .prepare("SELECT source FROM recovery_sources WHERE version=?1")?;
+        for row in statement.query_map(params![after, selection], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })? {
+            let (id, category, path, identity) = row?;
+            next = id;
+            count += 1;
+            let candidate = Path::new(&path);
+            let mut validate = || -> Result<PathBuf> {
+                let checked = checked_selection(candidate, &identity)?;
+                if category == "excluded_backup" {
+                    ensure!(
+                        matches_backup_exclusion(&checked, &rules),
+                        "The backup exclusion changed."
+                    );
+                } else {
+                    let relative = checked.strip_prefix(&root)?;
+                    ensure!(
+                        valid_recovery(relative)
+                            && !conflicts.iter().any(|entry| entry.starts_with(&checked)),
+                        "The Recovery copy is no longer eligible."
+                    );
+                    let source: Option<String> = recovery_sources
+                        .query_row([&path], |row| row.get(0))
+                        .optional()?;
+                    if category == "untracked" {
+                        ensure!(
+                            source.is_none(),
+                            "The Recovery copy now has a recorded source."
+                        );
+                    } else {
+                        let id = relative.iter().next().context("Missing Recovery item")?;
+                        let item = items
+                            .iter()
+                            .find(|item| id == item.item.id.as_str())
+                            .context("Missing managed item")?;
+                        let source = source.context("Missing original source")?;
+                        ensure!(
+                            matches_exclusion(Path::new(&source), &Self::exclusions(&item.item)?),
+                            "The Recovery exclusion changed."
+                        );
+                    }
+                }
+                Ok(checked)
+            };
+            match validate() {
+                Ok(path) => paths.push(path),
+                Err(_) => skipped += 1,
+            }
+        }
+        Ok(json!({"paths": paths, "skipped": skipped, "next": next, "done": count < 128}))
+    }
+
+    /// Visit Recovery and excluded backup entries without retaining each result in memory.
+    fn visit_cleanup(
+        &self,
+        include_excluded: bool,
+        include_names: bool,
+        mut visit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<bool> {
         let mut skipped_offline = false;
         if self.get::<super::Environment>("environment")?.is_some() {
             let root = self.cleanup_root()?;
@@ -25,6 +201,7 @@ impl Engine {
                 .db
                 .prepare("SELECT source FROM recovery_sources WHERE version=?1")?;
             for item in directories(&root, &mut skipped_offline)? {
+                let item = item?;
                 let managed = items
                     .iter()
                     .find(|managed| item.file_name() == managed.item.id.as_str());
@@ -32,6 +209,7 @@ impl Engine {
                     .map(|managed| Self::exclusions(&managed.item))
                     .transpose()?;
                 for version in directories(&item.path(), &mut skipped_offline)? {
+                    let version = version?;
                     let path = version.path();
                     let info = version.metadata()?;
                     let source: Option<String> = query
@@ -47,7 +225,7 @@ impl Engine {
                                 })
                             });
                     let (local_bytes, incomplete) = allocated_size(&path)?;
-                    let names: Vec<_> = if offline(&info) {
+                    let names: Vec<_> = if !include_names || offline(&info) {
                         Vec::new()
                     } else {
                         fs::read_dir(&path)?
@@ -55,13 +233,13 @@ impl Engine {
                             .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
                             .collect::<io::Result<_>>()?
                     };
-                    versions.push(json!({
+                    visit(json!({
                         "path": path, "identity": identity(&info), "modified": info.mtime(),
                         "item": managed.map(|managed| &managed.item.name),
                         "source": source, "excluded": excluded, "names": names,
                         "local_bytes": local_bytes, "incomplete": incomplete,
                         "protected": conflicts.iter().any(|conflict| conflict.starts_with(&path))
-                    }));
+                    }))?;
                 }
             }
             if include_excluded {
@@ -87,12 +265,12 @@ impl Engine {
                             }
                             if !info.is_symlink() {
                                 let (local_bytes, incomplete) = allocated_size(entry.path())?;
-                                versions.push(json!({
+                                visit(json!({
                                     "path": entry.path(), "source": relative, "item": managed.item.name,
                                     "modified": info.mtime(), "identity": identity(&info),
                                     "local_bytes": local_bytes, "incomplete": incomplete,
                                     "excluded": true, "managed_backup": true
-                                }));
+                                }))?;
                             }
                         } else if info.is_dir() && offline(&info) {
                             skipped_offline = true;
@@ -102,10 +280,7 @@ impl Engine {
                 }
             }
         }
-        versions.sort_by_key(|version| std::cmp::Reverse(version["modified"].as_i64()));
-        Ok(
-            json!({"versions": versions, "skipped_offline": skipped_offline, "database": self.cleanup_database_size()?}),
-        )
+        Ok(skipped_offline)
     }
 
     /// Record the original relative path for newly preserved backup copies.
@@ -134,50 +309,35 @@ impl Engine {
         reviewed_identity: &str,
     ) -> Result<Value> {
         self.ensure_cleanup_idle()?;
-        let path = files::checked(path)?;
-        let root = self.cleanup_root()?;
-        let metadata = fs::symlink_metadata(&path)?;
-        ensure!(
-            identity(&metadata) == reviewed_identity,
-            "This entry changed. Scan again before moving it to Trash."
-        );
-        if let Ok(relative) = path.strip_prefix(root) {
+        let path = checked_selection(path, reviewed_identity)?;
+        if let Ok(relative) = path.strip_prefix(self.cleanup_root()?) {
             ensure!(
-                metadata.is_dir() && relative.iter().count() == 2 && relative.iter().all(is_uuid),
+                fs::symlink_metadata(&path)?.is_dir() && valid_recovery(relative),
                 "Select an individual Recovery version."
             );
             ensure!(
                 !self
                     .cleanup_conflicts()?
                     .iter()
-                    .any(|conflict| conflict.starts_with(&path)),
+                    .any(|entry| entry.starts_with(&path)),
                 "Resolve the conflict before removing its Recovery copy."
             );
         } else {
-            let mut eligible = false;
-            for managed in self
-                .items()?
-                .iter()
-                .filter(|managed| managed.item.mode == Mode::Backup)
-            {
-                let (_, destination) = self.paths(managed)?;
-                if let Ok(relative) = path.strip_prefix(destination) {
-                    let rules = Self::exclusions(&managed.item)?;
-                    eligible = !relative.as_os_str().is_empty()
-                        && relative
-                            .ancestors()
-                            .any(|part| !part.as_os_str().is_empty() && rules.is_match(part));
-                    if eligible {
-                        break;
-                    }
-                }
-            }
             ensure!(
-                eligible,
+                matches_backup_exclusion(&path, &self.cleanup_backup_rules()?),
                 "This entry no longer matches an exclusion on a backup item."
             );
         }
         Ok(json!(path))
+    }
+
+    /// Resolve the current destinations and rules for backups that can be cleaned up.
+    fn cleanup_backup_rules(&self) -> Result<Vec<(PathBuf, globset::GlobSet)>> {
+        self.items()?
+            .iter()
+            .filter(|entry| entry.item.mode == Mode::Backup && !entry.item.exclusions.is_empty())
+            .map(|entry| Ok((self.paths(entry)?.1, Self::exclusions(&entry.item)?)))
+            .collect()
     }
 
     /// Compact unused pages while no operation is using the database.
@@ -242,25 +402,71 @@ impl Engine {
     }
 }
 
-/// List Recovery directories and treat missing or evicted parents as empty.
-fn directories(path: &Path, skipped_offline: &mut bool) -> Result<Vec<fs::DirEntry>> {
-    if fs::symlink_metadata(path).is_ok_and(|metadata| offline(&metadata)) {
+/// Totals for a single cleanup category.
+#[derive(Default, Serialize)]
+struct CleanupGroup {
+    count: usize,
+    bytes: u64,
+    partial: bool,
+}
+
+/// Verify that a scanned entry still refers to the same filesystem object.
+fn checked_selection(path: &Path, expected: &str) -> Result<PathBuf> {
+    let path = files::checked(path)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    ensure!(
+        identity(&metadata) == expected,
+        "This entry changed. Scan again before moving it to Trash."
+    );
+    Ok(path)
+}
+
+/// Match a path or one of its nonempty ancestors against policy exclusions.
+fn matches_exclusion(path: &Path, rules: &globset::GlobSet) -> bool {
+    path.ancestors()
+        .any(|part| !part.as_os_str().is_empty() && rules.is_match(part))
+}
+
+/// Limit Dropbox cleanup to a current backup destination and its exclusions.
+fn matches_backup_exclusion(path: &Path, rules: &[(PathBuf, globset::GlobSet)]) -> bool {
+    rules.iter().any(|(root, rules)| {
+        path.strip_prefix(root)
+            .is_ok_and(|relative| matches_exclusion(relative, rules))
+    })
+}
+
+/// Recognise a version directory directly under a Recovery item.
+fn valid_recovery(relative: &Path) -> bool {
+    relative.iter().count() == 2 && relative.iter().all(is_uuid)
+}
+
+/// Stream Recovery directories and skip missing or evicted parents.
+fn directories(
+    path: &Path,
+    skipped_offline: &mut bool,
+) -> Result<impl Iterator<Item = io::Result<fs::DirEntry>> + use<>> {
+    let entries = if fs::symlink_metadata(path).is_ok_and(|metadata| offline(&metadata)) {
         *skipped_offline = true;
-        return Ok(Vec::new());
-    }
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut directories = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && is_uuid(&entry.file_name()) {
-            directories.push(entry);
+        None
+    } else {
+        match fs::read_dir(path) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
         }
-    }
-    Ok(directories)
+    };
+    Ok(entries
+        .into_iter()
+        .flatten()
+        .filter_map(|result| match result {
+            Ok(entry) if is_uuid(&entry.file_name()) => match entry.file_type() {
+                Ok(kind) if kind.is_dir() => Some(Ok(entry)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            },
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }))
 }
 
 /// Check the directory naming scheme used for managed Recovery.

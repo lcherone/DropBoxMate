@@ -13,6 +13,7 @@ final class StorageModel: ObservableObject {
     @Published var error = ""
     @Published var selected: String?
     private let queue = DispatchQueue(label: "local.dropboxmate.desktop", qos: .userInitiated)
+    private let cleanupQueue = DispatchQueue(label: "local.dropboxmate.cleanup", qos: .userInitiated)
     private var refreshing = false
     private let bin = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS")
 
@@ -77,6 +78,63 @@ final class StorageModel: ObservableObject {
                     else { self.error = error.localizedDescription }
                 }
             }
+        }
+    }
+
+    /// Build a cleanup preview without blocking normal service status updates.
+    func scanCleanup(then: @escaping (Record?, String?) -> Void) {
+        cleanupQueue.async {
+            do {
+                let report = try self.call(["command": "plan_cleanup"]) as? Record
+                DispatchQueue.main.async { then(report, nil) }
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async { then(nil, message) }
+            }
+        }
+    }
+
+    /// Validate and move one batch at a time off the desktop thread.
+    func trashCleanup(token: String, categories: [String], progress: Progress,
+                      then: @escaping (Int, Int, Int, String?, Bool) -> Void) {
+        cleanupQueue.async {
+            var after = 0
+            var moved = 0
+            var skipped = 0
+            var failed = 0
+            var failure: String?
+            var trashError: String?
+            do {
+                while !progress.isCancelled {
+                    let result = try self.call(["command": "cleanup_batch", "token": token,
+                                                "categories": categories, "after": after])
+                    guard let batch = result as? Record, let paths = batch["paths"] as? [String],
+                          let next = batch["next"] as? Int, let done = batch["done"] as? Bool,
+                          (done || next > after) else {
+                        throw NSError(domain: "DropBoxMate", code: 1, userInfo: [
+                            NSLocalizedDescriptionKey: "The service returned an invalid cleanup batch. Scan again."
+                        ])
+                    }
+                    skipped += batch["skipped"] as? Int ?? 0
+                    for path in paths {
+                        if progress.isCancelled { break }
+                        do {
+                            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+                            moved += 1
+                        } catch {
+                            failed += 1
+                            if trashError == nil { trashError = error.localizedDescription }
+                        }
+                    }
+                    after = next
+                    if done { break }
+                    DispatchQueue.main.async { [moved, skipped, failed] in then(moved, skipped, failed, nil, false) }
+                }
+            } catch {
+                failure = error.localizedDescription
+            }
+            let detail = failure ?? (progress.isCancelled ? "Cleanup stopped." : trashError)
+            DispatchQueue.main.async { [moved, skipped, failed] in then(moved, skipped, failed, detail, true) }
         }
     }
 
@@ -1435,182 +1493,172 @@ private struct ActivityDetail: View {
     }
 }
 
-/// Review Recovery versions and reclaim unused local database pages.
+/// Review cleanup categories and move selected groups to Trash in one operation.
 private struct CleanupView: View {
     @ObservedObject var model: StorageModel
     @State private var report: Record?
-    @State private var includeUnknown = true
-    @State private var includeExcluded = false
-    @State private var search = ""
+    @State private var selected = Set<String>()
     @State private var running = false
     @State private var message: String?
-    @State private var selected: Record?
     @State private var showingConfirmation = false
+    @State private var cleanupProgress: Progress?
 
-    private var versions: [Record] { report?["versions"] as? [Record] ?? [] }
-
-    /// A stable row keyed by the path returned by the scan.
-    private struct Row: Identifiable {
+    /// A group of entries governed by the same cleanup rule.
+    private struct Group: Identifiable {
         let id: String
-        let version: Record
+        let title: String
+        let count: Int
+        let bytes: Int64
+        let partial: Bool
+
+        var selectable: Bool { id != "history" && id != "protected" }
     }
 
-    private var filtered: [Row] {
-        versions.filter { version in
-            if version["source"] as? String == nil && !includeUnknown { return false }
-            if version["excluded"] as? Bool == true && !includeExcluded { return false }
-            let searchable = [version["item"] as? String, version["source"] as? String,
-                              (version["names"] as? [String])?.joined(separator: " ")]
-            return search.isEmpty || searchable.compactMap { $0 }.joined(separator: " ").localizedCaseInsensitiveContains(search)
-        }.compactMap { version in
-            guard let path = version["path"] as? String else { return nil }
-            return Row(id: path, version: version)
-        }.sorted { left, right in
-            let leftSize = left.version["local_bytes"] as? Int64 ?? 0
-            let rightSize = right.version["local_bytes"] as? Int64 ?? 0
-            return leftSize == rightSize ? left.id < right.id : leftSize > rightSize
+    private var groups: [Group] {
+        let definitions = [
+            ("excluded_backup", "Excluded files in Dropbox backups"),
+            ("excluded_recovery", "Recovery copies matching exclusions"),
+            ("untracked", "Recovery copies without a source record"),
+            ("history", "Other Recovery history"),
+            ("protected", "Recovery copies used by conflicts")
+        ]
+        let values = report?["groups"] as? [String: Record] ?? [:]
+        return definitions.compactMap { id, title in
+            guard let group = values[id], let count = group["count"] as? Int, count > 0 else { return nil }
+            return Group(id: id, title: title, count: count, bytes: group["bytes"] as? Int64 ?? 0,
+                         partial: group["partial"] as? Bool ?? false)
         }
+    }
+
+    private var selectedCount: Int {
+        groups.filter { selected.contains($0.id) }.reduce(0) { $0 + $1.count }
     }
 
     var body: some View {
-        Form {
-            SwiftUI.Section("Scan options") {
-                Toggle("Include Recovery copies without a recorded source path", isOn: $includeUnknown)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Button(report == nil ? "Scan Cleanup" : "Scan Again", action: scan)
+                    .buttonStyle(BrandPrimaryButton())
                     .disabled(running)
-                Toggle("Include files and folders that match exclusions", isOn: $includeExcluded)
-                    .disabled(running)
-                    .onChange(of: includeExcluded) { _ in report = nil; message = nil }
-                Button("Scan Cleanup", action: scan).disabled(running)
-                if running { ProgressView().controlSize(.small) }
-                if let message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
+                if running { ProgressView().controlSize(.small).accessibilityLabel("Cleanup in progress") }
+                if let cleanupProgress {
+                    Button("Stop Cleanup") { cleanupProgress.cancel(); message = "Stopping cleanup…" }
+                        .disabled(cleanupProgress.isCancelled)
+                }
+                Spacer()
+                if let database = report?["database"] as? Record {
+                    Button("Compact Database") { compact() }
+                        .help("Local database: \(size(database["bytes"] as? Int64 ?? 0)).")
+                        .disabled(running)
+                }
             }
-            if let report {
-                SwiftUI.Section {
-                    DisclosureGroup("Local database") {
-                        if let database = report["database"] as? Record {
-                            LabeledContent("Database and write-ahead log", value: size(database["bytes"]))
-                            LabeledContent("Unused database pages", value: size(database["unused_bytes"]))
+            if let message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
+            if report != nil {
+                if report?["skipped_offline"] as? Bool == true {
+                    Label("Some online-only folders could not be scanned.", systemImage: "icloud")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Table(groups) {
+                    TableColumn("Clean") { group in
+                        if group.selectable {
+                            Toggle(group.title, isOn: Binding(
+                                get: { selected.contains(group.id) },
+                                set: { value in
+                                    if value { selected.insert(group.id) } else { selected.remove(group.id) }
+                                }
+                            )).labelsHidden().toggleStyle(.checkbox).disabled(running)
                         }
-                        Button("Compact Database") {
-                            send(["command": "compact_database"]) { result in
-                                self.report?["database"] = result
-                                message = "Database compacted."
-                            }
-                        }.disabled(running)
-                    }
+                    }.width(44)
+                    TableColumn("Category") { group in
+                        Text(group.title).lineLimit(2).help(group.title)
+                    }.width(min: 150)
+                    TableColumn("Entries") { group in
+                        Text(group.count, format: .number).monospacedDigit()
+                    }.width(min: 48, ideal: 58)
+                    TableColumn("On this Mac") { group in
+                        Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
+                    }.width(min: 70, ideal: 88)
                 }
-                SwiftUI.Section("Cleanup results") {
-                    if report["skipped_offline"] as? Bool == true {
-                        Text("Some online-only folders could not be listed.").foregroundStyle(.secondary)
-                    }
-                    Text("Older copies and copies from other Macs can have no recorded source path. Review each copy before removing it.")
-                        .foregroundStyle(.secondary)
-                    TextField("Search cleanup results", text: $search)
-                    let results = filtered
-                    Text("\(results.count) of \(versions.count) entries · Largest first")
-                        .foregroundStyle(.secondary)
-                    if results.isEmpty {
-                        Text("No entries match these options.").foregroundStyle(.secondary)
-                    }
-                    ForEach(results) { row in
-                        versionRow(row.version, path: row.id)
-                    }
+                if groups.isEmpty { Text("The scan found no cleanup entries.").foregroundStyle(.secondary) }
+                HStack {
+                    Text("\(selectedCount.formatted()) selected").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Move Selected to Trash…") { showingConfirmation = true }
+                        .disabled(running || selectedCount == 0)
                 }
+            } else {
+                Text("Scan Recovery and Dropbox backups, then choose which groups to move to Trash.")
+                    .foregroundStyle(.secondary)
+                Spacer()
             }
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .confirmationDialog("Move selected entry to Trash?", isPresented: $showingConfirmation,
+        .padding(16)
+        .confirmationDialog("Move \(selectedCount.formatted()) entries to Trash?", isPresented: $showingConfirmation,
                             titleVisibility: .visible) {
-            Button("Move to Trash", role: .destructive) {
-                if let selected { trash(selected) }
-            }
+            Button("Move to Trash", role: .destructive, action: clean)
         } message: {
-            Text("“\(selected.map(entryName) ?? "Selected entry")” may be the only copy. Removing it from Dropbox can also remove it from other Macs. Space is reclaimed when the Trash is emptied.")
+            if selected.contains("untracked") {
+                Text("Copies without a source record may contain the only version. Dropbox can sync the removal to other Macs.")
+            } else {
+                Text("DropBoxMate will move entries that still match your exclusions to Trash. Dropbox can sync the removal to other Macs.")
+            }
         }
     }
 
-    /// Show the source, local size and actions for a single Recovery copy.
-    private func versionRow(_ version: Record, path: String) -> some View {
-        let protected = version["protected"] as? Bool == true
-        return VStack(alignment: .leading, spacing: 5) {
-            Text(entryName(version)).lineLimit(2)
-                .fontWeight(.semibold)
-            HStack {
-                Text(version["item"] as? String ?? "Item unavailable on this Mac")
-                Text(version["managed_backup"] as? Bool == true ? "Dropbox backup" : "Recovery")
-                Text(size(version["local_bytes"]) + " on this Mac")
-                if let modified = version["modified"] as? Double {
-                    Text(Date(timeIntervalSince1970: modified), format: .dateTime.year().month().day())
-                }
-            }.font(.caption).foregroundStyle(.secondary)
-            if version["incomplete"] as? Bool == true {
-                Text("Size is partial because descendants are online-only.").font(.caption)
-            }
-            if version["excluded"] as? Bool == true {
-                Label("Matches a current exclusion", systemImage: "line.3.horizontal.decrease").font(.caption)
-            }
-            HStack {
-                Button("Reveal in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                }
-                if protected {
-                    Label("Used by an unresolved conflict", systemImage: "lock").font(.caption)
-                } else {
-                    Button("Move to Trash…") {
-                        selected = version
-                        showingConfirmation = true
-                    }.disabled(running)
-                }
-            }.buttonStyle(.bordered)
-        }
-    }
-
-    /// Display the original name when available, otherwise show the saved names.
-    private func entryName(_ version: Record) -> String {
-        if let source = version["source"] as? String { return source }
-        let names = (version["names"] as? [String] ?? []).joined(separator: ", ")
-        return names.isEmpty ? "Recovery copy" : names
-    }
-
-    /// Request a fresh inventory without changing Recovery files.
+    /// Scan once and preselect groups that currently match exclusions.
     private func scan() {
-        send(["command": "scan_cleanup", "include_excluded": includeExcluded]) { result in
-            report = result as? Record
-        }
-    }
-
-    /// Validate the selection again before using macOS Trash.
-    private func trash(_ version: Record) {
-        guard let path = version["path"] as? String, let identity = version["identity"] as? String else { return }
-        send(["command": "review_cleanup_version", "path": path, "identity": identity]) { result in
-            guard let reviewed = result as? String else { return }
-            do {
-                try FileManager.default.trashItem(at: URL(fileURLWithPath: reviewed), resultingItemURL: nil)
-                report?["versions"] = versions.filter { $0["path"] as? String != reviewed }
-                message = "Entry moved to Trash."
-            } catch {
-                message = error.localizedDescription
-            }
-        }
-    }
-
-    /// Track a cleanup request and present its errors inside the page.
-    private func send(_ request: Record, then: @escaping (Any?) -> Void) {
         running = true
-        message = nil
-        model.send([request], onFailure: { error in
+        report = nil
+        selected = []
+        message = "Scanning for cleanup candidates…"
+        model.scanCleanup { result, error in
+            running = false
+            report = result
+            message = error
+            selected = Set(groups.map(\.id)).intersection(["excluded_backup", "excluded_recovery"])
+        }
+    }
+
+    /// Move the reviewed groups in bounded batches and report any skipped entries.
+    private func clean() {
+        guard let token = report?["token"] as? String else { return }
+        running = true
+        message = "Moving selected entries to Trash…"
+        let progress = Progress(totalUnitCount: Int64(selectedCount))
+        cleanupProgress = progress
+        model.trashCleanup(token: token, categories: selected.sorted(), progress: progress) { moved, skipped, failed, error, finished in
+            if !finished {
+                message = "Moved \(moved.formatted()) to Trash…"
+                return
+            }
+            running = false
+            cleanupProgress = nil
+            report = nil
+            selected = []
+            var summary = "Moved \(moved.formatted()) to Trash."
+            if skipped > 0 { summary += " Skipped \(skipped.formatted()) changed or unavailable entries." }
+            if failed > 0 { summary += " Couldn’t move \(failed.formatted()) entries." }
+            if let error { summary += " \(error)" }
+            message = summary
+        }
+    }
+
+    /// Compact the local database without changing job history.
+    private func compact() {
+        running = true
+        model.send([["command": "compact_database"]], onFailure: { error in
             running = false
             message = error
         }) { result in
             running = false
-            then(result)
+            report?["database"] = result
+            message = "Database compacted."
         }
     }
 
-    /// Format allocated storage and database byte counts.
-    private func size(_ value: Any?) -> String {
-        ByteCountFormatter.string(fromByteCount: value as? Int64 ?? 0, countStyle: .file)
+    /// Format the space allocated on this Mac.
+    private func size(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
 

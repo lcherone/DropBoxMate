@@ -21,7 +21,11 @@ use std::{
 };
 
 /// Read and dispatch one bounded request.
-fn serve(engine: &mut Engine, mut stream: UnixStream) -> Result<()> {
+fn serve(
+    engine: &mut Engine,
+    mut stream: UnixStream,
+    cleanup: &mpsc::SyncSender<(Request, UnixStream)>,
+) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
@@ -30,9 +34,23 @@ fn serve(engine: &mut Engine, mut stream: UnixStream) -> Result<()> {
         .take(1_048_577)
         .read_line(&mut line)?;
     ensure!(line.len() <= 1_048_576, "Command exceeds size limit");
-    let result = serde_json::from_str::<Request>(&line)
-        .map_err(Into::into)
-        .and_then(|request| engine.request(request));
+    match serde_json::from_str::<Request>(&line) {
+        Ok(request @ (Request::PlanCleanup | Request::CleanupBatch { .. })) => {
+            match cleanup.try_send((request, stream)) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full((_, mut stream))) =>
+                    write_response(&mut stream, Err(anyhow::anyhow!("Cleanup is busy. Try again after the scan finishes."))),
+                Err(TrySendError::Disconnected((_, mut stream))) =>
+                    write_response(&mut stream, Err(anyhow::anyhow!("Cleanup is unavailable. Restart DropBoxMate to try again."))),
+            }
+        }
+        Ok(request) => write_response(&mut stream, engine.request(request)),
+        Err(error) => write_response(&mut stream, Err(error.into())),
+    }
+}
+
+/// Send the structured result to the requesting client.
+fn write_response(stream: &mut UnixStream, result: Result<serde_json::Value>) -> Result<()> {
     let response = match result {
         Ok(data) => Response {
             data: Some(data),
@@ -67,6 +85,15 @@ fn main() -> Result<()> {
         fs::remove_file(&socket)?;
     }
     let mut engine = Engine::open(&state)?;
+    let (cleanup, cleanup_requests) = mpsc::sync_channel::<(Request, UnixStream)>(1);
+    let mut cleanup_engine = Engine::worker(&state)?;
+    thread::spawn(move || {
+        while let Ok((request, mut stream)) = cleanup_requests.recv() {
+            if let Err(error) = write_response(&mut stream, cleanup_engine.request(request)) {
+                eprintln!("{error:#}");
+            }
+        }
+    });
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
@@ -108,7 +135,7 @@ fn main() -> Result<()> {
     let mut next_configuration_review = Instant::now();
     loop {
         while let Ok((stream, _)) = listener.accept() {
-            if let Err(error) = serve(&mut engine, stream) {
+            if let Err(error) = serve(&mut engine, stream, &cleanup) {
                 eprintln!("{error:#}");
             }
         }
