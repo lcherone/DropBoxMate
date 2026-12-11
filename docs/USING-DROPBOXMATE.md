@@ -8,9 +8,11 @@ Open **Settings** from the sidebar or press **Command–Comma**. Under **Storage
 
 ## Pick a policy
 
-Open **Managed Storage**, add a file or folder, and review the selected policy and destination before queuing work. Open **Activity** to check progress or inspect file transfers.
+Open **Managed Storage** and use **Choose File or Folder…** or **Enter Path…**. Both options move under **Add Item** after you add your first item. You can also drop a file or folder onto the page.
 
-- **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. A timed retention period is applied during reconciliation.
+Select a policy, then choose **Review Policy** to check the destination and what DropBoxMate will do. **Confirm and Queue** registers the item. For **Backup**, **Two-way Sync** and **Cloud Archive**, DropBoxMate checks the source before offering to queue the first run. Open **Activity** to check progress or inspect file transfers.
+
+- **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. Continuous backups check expired retention even when the source has no new changes. Other schedules check retention when a backup runs.
 - **Two-way Sync** reconciles changes from either location. When both versions change independently, review the conflict and choose a version, preserve both, or resolve it manually.
 - **Linked Storage** verifies a managed copy, then links the original path to it. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
 - **Cloud Archive** verifies the mounted copy and keeps the original until you confirm the upload in Dropbox. After upload, use Dropbox in Finder to make an archive online-only if desired.
@@ -50,9 +52,9 @@ In **Managed Storage**, select a backup, sync or archive item and choose **Check
 
 Open **Settings → Cleanup** and choose **Scan Cleanup**. The results table groups entries by cleanup rule and shows their count and estimated space on this Mac. The scan includes excluded leftovers in Dropbox backups, such as `target` and `dist`, and Recovery versions whose recorded source now matches an exclusion.
 
-DropBoxMate preselects groups that match current exclusions. Choose **Move Selected to Trash** and confirm once to clean the selected groups. Copies without a recorded source path can be selected separately after you review the count. Older copies and copies made on another Mac can be valid backups and may be the only version. Ordinary Recovery history and copies referenced by unresolved local conflicts are kept.
+DropBoxMate preselects groups that match current exclusions. Choose **Move Selected to Trash…** and confirm once to clean the selected groups. Copies without a recorded source path can be selected separately after you review the count. Older copies and copies made on another Mac can be valid backups and may be the only version. Ordinary Recovery history and copies referenced by unresolved local conflicts are kept.
 
-DropBoxMate checks each batch against the preview and current policies. It skips entries that have changed, become unavailable or stopped matching their cleanup rule. Choose **Stop Cleanup** to stop moving further entries. Dropbox can sync removals to other Macs. Local space from trashed files is reclaimed when the Trash is emptied.
+Before moving each batch, DropBoxMate checks entries against the preview and current policies. The check includes file and folder metadata inside selected folders. DropBoxMate skips an entry if it detects a change, cannot check the entry completely or finds the cleanup rule no longer applies. Choose **Stop Cleanup** during a run to stop moving further entries. After the run, choose **Scan Cleanup** to review what remains. Dropbox can sync removals to other Macs. Local space from trashed files is reclaimed when the Trash is emptied.
 
 **Compact Database** reclaims unused pages on this Mac while keeping job history and backup state. Run it when operations are idle.
 
