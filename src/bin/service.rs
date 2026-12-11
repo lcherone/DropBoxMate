@@ -12,7 +12,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
@@ -82,6 +82,35 @@ fn write_response(stream: &mut UnixStream, result: Result<serde_json::Value>) ->
     Ok(())
 }
 
+type WatchRoots = BTreeMap<PathBuf, (u64, u64)>;
+
+/// Replace registrations as a batch, keeping the previous stream until the new one starts.
+fn refresh_watcher<W: Watcher>(
+    create: impl FnOnce() -> notify::Result<W>,
+    roots: &WatchRoots,
+    watched: &mut WatchRoots,
+    watcher: &mut W,
+) -> notify::Result<()> {
+    if roots == watched {
+        return Ok(());
+    }
+    let mut replacement = create()?;
+    let mut registrations = replacement.paths_mut();
+    let active = roots
+        .iter()
+        .filter(|(path, _)| registrations.add(path, RecursiveMode::Recursive).is_ok())
+        .map(|(path, identity)| (path.clone(), *identity))
+        .collect::<WatchRoots>();
+    if active == *watched {
+        return Ok(());
+    }
+    // A single-path unwatch in FSEvents can remove case-distinct siblings.
+    registrations.commit()?;
+    *watcher = replacement;
+    *watched = active;
+    Ok(())
+}
+
 /// Run the singleton background service.
 fn main() -> Result<()> {
     let state = state_dir();
@@ -114,12 +143,16 @@ fn main() -> Result<()> {
     listener.set_nonblocking(true)?;
     let (tx, rx) = mpsc::sync_channel(512);
     let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = overflow.clone();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if matches!(tx.try_send(event), Err(TrySendError::Full(_))) {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    })?;
+    let create_watcher = || {
+        let tx = tx.clone();
+        let flag = overflow.clone();
+        notify::recommended_watcher(move |event: notify::Result<Event>| {
+            if matches!(tx.try_send(event), Err(TrySendError::Full(_))) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    };
+    let mut watcher = create_watcher()?;
     let mut schedule_floor = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     engine.schedule(schedule_floor, true)?;
     let (complete, completed) = mpsc::sync_channel(4);
@@ -142,7 +175,7 @@ fn main() -> Result<()> {
         workers.push(dispatch);
         idle.insert(index);
     }
-    let mut watched = BTreeSet::new();
+    let mut watched = WatchRoots::new();
     let mut watch_coverage = BTreeMap::new();
     let mut events = BTreeSet::<PathBuf>::new();
     let mut next_watch = Instant::now();
@@ -157,55 +190,58 @@ fn main() -> Result<()> {
         }
         if Instant::now() >= next_watch {
             if Instant::now().saturating_duration_since(next_watch) > Duration::from_secs(5) {
-                events.extend(watched.iter().cloned());
+                events.extend(watched.keys().cloned());
                 schedule_floor = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             }
             if let Err(error) = engine.schedule(schedule_floor, false) {
                 eprintln!("{error:#}");
             }
             if let Ok(paths) = engine.watch_roots() {
+                let mut roots = BTreeMap::new();
                 let paths = paths
                     .into_iter()
                     .filter_map(|path| {
                         let metadata = path.metadata().ok();
-                        let watch = if metadata.as_ref().is_some_and(|entry| entry.is_dir()) {
-                            path.clone()
+                        let present = metadata.is_some();
+                        let (watch, root) = if metadata.as_ref().is_some_and(|entry| entry.is_dir())
+                        {
+                            (path.clone(), metadata)
                         } else {
-                            path.parent()?.to_path_buf()
+                            let watch = path.parent()?.to_path_buf();
+                            let root = watch.metadata().ok();
+                            (watch, root)
                         };
-                        Some((path, (watch, metadata.is_some())))
+                        if let Some(root) = root {
+                            roots.insert(watch.clone(), (root.dev(), root.ino()));
+                        }
+                        Some((path, (watch, present)))
                     })
                     .collect::<BTreeMap<_, _>>();
-                let roots = paths
-                    .values()
-                    .map(|(watch, _)| watch.clone())
-                    .collect::<BTreeSet<_>>();
-                for path in watched.difference(&roots) {
-                    let _ = watcher.unwatch(path);
+                // A replacement directory can appear at the same path between polls.
+                if let Err(error) =
+                    refresh_watcher(&create_watcher, &roots, &mut watched, &mut watcher)
+                {
+                    eprintln!("Could not refresh filesystem watches: {error}");
                 }
-                let mut active = watched
-                    .intersection(&roots)
-                    .cloned()
-                    .collect::<BTreeSet<_>>();
-                for path in roots.difference(&watched) {
-                    if watcher.watch(path, RecursiveMode::Recursive).is_ok() {
-                        active.insert(path.clone());
-                    }
-                }
-                watched = active;
                 watch_coverage.retain(|path, _| paths.contains_key(path));
                 for (path, (watch, present)) in paths {
                     // A sync destination may not exist until its first reconciliation.
                     if !present && !watch_coverage.contains_key(&path) {
                         continue;
                     }
-                    let covered = present && watched.contains(&watch);
-                    if watch_coverage.insert(path.clone(), covered) == Some(false) && covered {
+                    let covered = watched
+                        .get(&watch)
+                        .copied()
+                        .filter(|identity| present && roots.get(&watch) == Some(identity));
+                    let previous = watch_coverage.insert(path.clone(), covered);
+                    if covered.is_some() && previous.is_some_and(|identity| identity != covered) {
                         events.insert(path);
                     }
                 }
             } else {
-                watch_coverage.values_mut().for_each(|covered| *covered = false);
+                watch_coverage
+                    .values_mut()
+                    .for_each(|covered| *covered = None);
             }
             next_watch = Instant::now() + Duration::from_secs(2);
         }
@@ -221,12 +257,12 @@ fn main() -> Result<()> {
                             .is_some_and(|name| name.to_string_lossy().starts_with(".dropboxmate-"))
                     }));
                 }
-                _ => events.extend(watched.iter().cloned()),
+                _ => events.extend(watched.keys().cloned()),
             }
             last_event = Instant::now();
         }
         if overflow.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            events.extend(watched.iter().cloned());
+            events.extend(watched.keys().cloned());
         }
         if !events.is_empty()
             && (last_event.elapsed() > Duration::from_millis(650)
