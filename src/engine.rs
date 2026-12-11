@@ -45,8 +45,22 @@ struct Manifest {
 struct Managed {
     item: Item,
     enabled: bool,
+    #[serde(default)]
+    awaiting_review: bool,
     source_override: Option<PathBuf>,
     last_run: u64,
+}
+
+impl Managed {
+    /// Allow timer and filesystem triggers only after explicit first-run approval.
+    fn runs_automatically(&self) -> bool {
+        self.enabled && !self.awaiting_review
+    }
+
+    /// Arm the watch before dispatching any first run.
+    fn watches_changes(&self) -> bool {
+        self.enabled && matches!(self.item.schedule, Schedule::Continuous)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -708,6 +722,7 @@ impl Engine {
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
+                awaiting_review: existing.get(&item.id).is_some_and(|row| row.awaiting_review),
                 source_override: None,
                 last_run: 0,
             };
@@ -816,6 +831,7 @@ impl Engine {
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
+                awaiting_review: false,
                 source_override,
                 last_run: 0,
             };
@@ -979,6 +995,7 @@ impl Engine {
             let data = serde_json::to_string(&Managed {
                 item,
                 enabled: false,
+                awaiting_review: false,
                 source_override: None,
                 last_run: 0,
             })?;
@@ -1271,7 +1288,7 @@ impl Engine {
         paths: Vec<PathBuf>,
     ) -> Result<()> {
         ensure!(
-            managed.item.mode == Mode::Backup && managed.enabled,
+            managed.item.mode == Mode::Backup && managed.runs_automatically(),
             "Incremental jobs require an active backup"
         );
         files::checked(source)?;
@@ -1848,6 +1865,10 @@ impl Engine {
         match action {
             Action::Reconcile => {
                 ensure!(managed.enabled, "Item is suspended");
+                if managed.awaiting_review {
+                    managed.awaiting_review = false;
+                    self.save(managed)?;
+                }
                 match managed.item.mode {
                     Mode::Backup | Mode::Archive => self.backup(managed, local()?, &destination)?,
                     Mode::Sync => self.sync(managed, local()?, &destination)?,
@@ -1977,6 +1998,7 @@ impl Engine {
                 let mut proposal = Managed {
                     item: managed.item.clone(),
                     enabled: managed.enabled,
+                    awaiting_review: managed.awaiting_review,
                     source_override: managed.source_override.clone(),
                     last_run: managed.last_run,
                 };
@@ -2112,7 +2134,7 @@ impl Engine {
         for managed in self
             .items()?
             .into_iter()
-            .filter(|item| item.enabled && matches!(item.item.schedule, Schedule::Continuous))
+            .filter(|item| item.watches_changes() && !item.awaiting_review)
         {
             let Ok((source, destination)) = self.paths(&managed) else {
                 continue;
@@ -2164,7 +2186,7 @@ impl Engine {
         for managed in self
             .items()?
             .into_iter()
-            .filter(|item| item.enabled && matches!(item.item.schedule, Schedule::Continuous))
+            .filter(Managed::watches_changes)
         {
             let Ok((source, destination)) = self.paths(&managed) else {
                 continue;
@@ -2256,7 +2278,7 @@ impl Engine {
 
     /// Queue startup, interval and continuous retention jobs at their appropriate times.
     pub fn schedule(&self, started: u64, startup: bool) -> Result<()> {
-        for managed in self.items()?.into_iter().filter(|item| item.enabled) {
+        for managed in self.items()?.into_iter().filter(Managed::runs_automatically) {
             match managed.item.schedule {
                 Schedule::Startup if startup => self.auto_queue(&managed.item.id)?,
                 Schedule::Continuous if startup => self.auto_queue(&managed.item.id)?,
@@ -2394,6 +2416,7 @@ impl Engine {
         let after = Managed {
             item,
             enabled: before.enabled,
+            awaiting_review: before.awaiting_review,
             source_override: before.source_override.clone(),
             last_run: before.last_run,
         };
@@ -2533,7 +2556,8 @@ impl Engine {
                     .and_then(|head| self.divergent_revisions(head).ok())
                     .unwrap_or_default();
                 Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"device":self.device,"environment":env,
+                    json!({"version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"first_run_review":true,
+                    "device":self.device,"environment":env,
                     "discovered":crate::storage::Provider::Dropbox.discover(),"free_bytes":files::free_bytes(&self.state).ok(),"paused":self.get::<bool>("paused")?.unwrap_or(false),
                     "portable_configuration":manifest.is_some(), "recovery_folders":true,
                     "dropbox_available":env.as_ref().map(|environment| environment.dropbox.is_dir()),
@@ -2645,7 +2669,7 @@ impl Engine {
                     .execute("DELETE FROM settings WHERE key='revision'", [])?;
                 self.request(Request::Status)
             }
-            Request::Add { mut item } => {
+            Request::Add { mut item, review_first } => {
                 ensure!(self.item(&item.id).is_err(), "Item already exists");
                 if let (Some(source), Some(home)) = (item.source.as_mut(), std::env::var_os("HOME"))
                 {
@@ -2656,16 +2680,18 @@ impl Engine {
                 let managed = Managed {
                     item,
                     enabled: true,
+                    awaiting_review: review_first == Some(true),
                     source_override: None,
                     last_run: 0,
                 };
                 self.validate(&managed)?;
+                let tx = self.db.unchecked_transaction()?;
                 self.save(&managed)?;
-                if let Err(error) = self.export() {
-                    self.db
-                        .execute("DELETE FROM items WHERE id=?1", [&managed.item.id])?;
-                    return Err(error);
+                if managed.watches_changes() && review_first == Some(false) {
+                    self.queue_watch(&managed.item.id, Action::Reconcile)?;
                 }
+                self.export()?;
+                tx.commit()?;
                 Ok(json!(managed))
             }
             Request::Enable {
@@ -2674,21 +2700,33 @@ impl Engine {
                 source_override,
             } => {
                 let mut managed = self.item(&id)?;
+                let activated = enabled && !managed.enabled;
                 managed.enabled = enabled;
                 if source_override.is_some() {
                     managed.source_override = source_override;
                 }
                 self.validate(&managed)?;
+                let tx = self.db.unchecked_transaction()?;
                 self.save(&managed)?;
+                if activated && managed.watches_changes() && !managed.awaiting_review {
+                    self.queue_watch(&id, Action::Reconcile)?;
+                }
                 self.write_device()?;
+                tx.commit()?;
                 Ok(json!(managed))
             }
             Request::Remove { id } => self.unregister(&id),
             Request::Plan { id, action } => self.plan(&self.item(&id)?, &action),
-            Request::Queue { id, action } => {
+            Request::Queue { id, action, first_run_confirmed } => {
                 let item = self.item(&id)?;
                 if matches!(action, Action::Reconcile | Action::CompressedBackup) {
                     ensure!(item.enabled, "Item is suspended");
+                }
+                if matches!(action, Action::Reconcile) {
+                    ensure!(
+                        !item.awaiting_review || first_run_confirmed,
+                        "Review and confirm this item's first run in DropBoxMate using Run Now."
+                    );
                 }
                 Ok(json!(self.enqueue(&id, &action)?))
             }
@@ -2775,6 +2813,7 @@ mod tests {
                         "mode":"sync", "schedule":{"kind":"continuous"}
                     }))?,
                     enabled: true,
+                    awaiting_review: false,
                     source_override: None,
                     last_run: 0,
                 })?;
@@ -2816,6 +2855,7 @@ mod tests {
                     "deletion":"retain", "retention_seconds":60
                 }))?,
                 enabled: true,
+                awaiting_review: false,
                 source_override: None,
                 last_run: 0,
             };
@@ -2860,6 +2900,7 @@ mod tests {
                     "schedule":{"kind":"continuous"}, "deletion":"retain", "retention_seconds":60
                 }))?,
                 enabled: true,
+                awaiting_review: false,
                 source_override: None,
                 last_run: 0,
             };

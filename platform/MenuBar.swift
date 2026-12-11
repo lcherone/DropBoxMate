@@ -213,7 +213,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
     @objc private func reconcile() {
         worker.async { [weak self] in
             guard let self, let rows = self.call(["command": "list"]) as? [[String: Any]] else { return }
-            for row in rows where row["enabled"] as? Bool == true {
+            for row in rows where row["enabled"] as? Bool == true && row["awaiting_review"] as? Bool != true {
                 if let item = row["item"] as? [String: Any], let id = item["id"] as? String {
                     _ = self.call(["command": "queue", "id": id, "action": ["kind": "reconcile"]])
                 }

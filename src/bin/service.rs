@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use dropboxmate::{
+    Action,
     engine::{Engine, Work},
     protocol::{Request, Response, state_dir},
 };
@@ -25,6 +26,7 @@ fn serve(
     engine: &mut Engine,
     mut stream: UnixStream,
     cleanup: &mpsc::SyncSender<(Request, UnixStream)>,
+    next_watch: &mut Instant,
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -44,7 +46,20 @@ fn serve(
                     write_response(&mut stream, Err(anyhow::anyhow!("Cleanup is unavailable. Restart DropBoxMate to try again."))),
             }
         }
-        Ok(request) => write_response(&mut stream, engine.request(request)),
+        Ok(request) => {
+            let changes_watches = matches!(
+                request,
+                Request::Add { .. }
+                    | Request::Enable { .. }
+                    | Request::Queue { action: Action::Reconcile, .. }
+            );
+            let result = engine.request(request);
+            if changes_watches && result.is_ok() {
+                // Arm local watches before dispatching a new item's first copy.
+                *next_watch = (*next_watch).min(Instant::now());
+            }
+            write_response(&mut stream, result)
+        }
         Err(error) => write_response(&mut stream, Err(error.into())),
     }
 }
@@ -135,7 +150,7 @@ fn main() -> Result<()> {
     let mut next_configuration_review = Instant::now();
     loop {
         while let Ok((stream, _)) = listener.accept() {
-            if let Err(error) = serve(&mut engine, stream, &cleanup) {
+            if let Err(error) = serve(&mut engine, stream, &cleanup, &mut next_watch) {
                 eprintln!("{error:#}");
             }
         }

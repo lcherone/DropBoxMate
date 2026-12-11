@@ -71,19 +71,21 @@ def main():
                 """Select the existing Dropbox directory and the test namespace."""
                 return call(state, "configure", dropbox=str(dropbox), namespace=str(namespace))
 
-            def add(name, mode, source=None, destination=None, deletion="preserve", schedule=None, exclusions=(), retention_seconds=None):
+            def add(name, mode, source=None, destination=None, deletion="preserve", schedule=None,
+                    exclusions=(), retention_seconds=None, review_first=None):
                 """Register a fixture item using the normal client protocol."""
                 item = dict(id=str(uuid.uuid4()), name=name, source=str(source) if source else None,
                             destination=str(destination or name), mode=mode, deletion=deletion,
                             schedule=schedule or {"kind": "manual"}, exclusions=list(exclusions), retention_seconds=retention_seconds)
-                call(state_a, "add", item=item)
+                options = {"review_first": review_first} if review_first is not None else {}
+                call(state_a, "add", item=item, **options)
                 return item["id"]
 
             def job(id_, kind="reconcile", outcome="completed", **fields):
                 """Plan, queue and await a durable job."""
                 action = {"kind": kind, **fields}
                 assert call(state_a, "plan", id=id_, action=action)["effects"]
-                number = call(state_a, "queue", id=id_, action=action)
+                number = call(state_a, "queue", id=id_, action=action, first_run_confirmed=(kind == "reconcile"))
                 row = wait(lambda: next((row for row in call(state_a, "jobs") if row["id"] == number
                                         and row["state"] not in ("queued", "running")), None), f"job {number}")
                 assert row["state"] == outcome, row
@@ -100,6 +102,7 @@ def main():
                 path.write_text(content, encoding="utf-8")
 
             first = start(state_a)
+            assert call(state_a, "status")["first_run_review"] is True
             if not args.local_fixture:
                 assert Path(call(state_a, "status")["discovered"]).samefile(dropbox)
             assert configure(state_a)["portable_configuration"] is False
@@ -484,7 +487,25 @@ def main():
 
             watch = directory("watch")
             put(watch / "first", "watch")
-            add("watch", "backup", watch, schedule={"kind": "continuous"})
+            watch_id = add("watch", "backup", watch, schedule={"kind": "continuous"}, review_first=False)
+            wait(lambda: any(row["item"] == watch_id and row["state"] == "completed" for row in call(state_a, "jobs")),
+                 "continuous registration did not copy the existing source")
+            assert (root / "Managed/watch/first").read_text() == "watch"
+            put(watch / "first", "edited after the first copy")
+            wait(lambda: (root / "Managed/watch/first").read_text() == "edited after the first copy",
+                 "continuous registration missed an immediate source edit")
+            wait(lambda: not any(row["item"] == watch_id and row["state"] in ("queued", "running")
+                                 for row in call(state_a, "jobs")), "watch change did not settle")
+            assert not call(state_a, "enable", id=watch_id, enabled=False)["enabled"]
+            time.sleep(2.5)
+            put(watch / "while-suspended", "catch up on activation")
+            call(state_a, "pause", paused=True)
+            assert call(state_a, "enable", id=watch_id, enabled=True)["enabled"]
+            assert call(state_a, "enable", id=watch_id, enabled=True)["enabled"]
+            activation = [row for row in call(state_a, "jobs") if row["item"] == watch_id and row["state"] == "queued"]
+            assert len(activation) == 1 and activation[0]["action"]["kind"] == "reconcile"
+            call(state_a, "pause", paused=False)
+            wait(lambda: (root / "Managed/watch/while-suspended").is_file(), "continuous activation did not catch up")
             time.sleep(3)
             put(watch / "change", "watcher")
             wait(lambda: (root / "Managed/watch/change").exists(), "filesystem watcher did not copy")
@@ -492,11 +513,23 @@ def main():
             wait(lambda: (root / "Managed/watch/change").read_text() == "incremental watcher",
                  "watcher did not reconcile the modified file")
             assert any(row["action"]["kind"] == "incremental" for row in call(state_a, "jobs"))
+            legacy_source = directory("legacy-continuous")
+            put(legacy_source / "existing", "older client")
+            legacy_id = add("legacy-continuous", "backup", legacy_source, schedule={"kind": "continuous"})
+            assert not any(row["item"] == legacy_id for row in call(state_a, "jobs"))
+            job(legacy_id, "preflight")
+            assert not (root / "Managed/legacy-continuous").exists()
+            legacy_job = call(state_a, "queue", id=legacy_id, action={"kind": "reconcile"})
+            wait(lambda: any(row["id"] == legacy_job and row["state"] == "completed" for row in call(state_a, "jobs")),
+                 "continuous item registered by an older client did not run after review")
+            assert (root / "Managed/legacy-continuous/existing").read_text() == "older client"
             quiet_source = directory("quiet-retention")
             put(quiet_source / "deleted", "continuous retention")
             quiet_id = add("quiet-retention", "backup", quiet_source, deletion="retain",
-                           retention_seconds=5, schedule={"kind": "continuous"})
-            initial = job(quiet_id)["id"]
+                           retention_seconds=5, schedule={"kind": "continuous"}, review_first=False)
+            initial = wait(lambda: next((row["id"] for row in call(state_a, "jobs")
+                                        if row["item"] == quiet_id and row["state"] == "completed"), None),
+                           "continuous retention backup did not start")
             quiet_copy = root / "Managed/quiet-retention/deleted"
             time.sleep(3)
             (quiet_source / "deleted").unlink()
@@ -505,6 +538,19 @@ def main():
             assert quiet_copy.is_file()
             wait(lambda: not quiet_copy.exists(), "quiet continuous backup did not expire the retained copy")
             assert next((root / "Recovery" / quiet_id).glob("*/deleted")).read_text() == "continuous retention"
+            pending = directory("first-review")
+            put(pending / "original", "initial source")
+            mapped = directory("first-review-mapped")
+            put(mapped / "file", "reviewed source")
+            pending_id = add("first-review", "backup", pending, schedule={"kind": "continuous"}, review_first=True)
+            checked = job(pending_id, "preflight")
+            assert checked["result"]["count"] == 0
+            saved = next(row for row in call(state_a, "list") if row["item"]["id"] == pending_id)
+            assert saved["awaiting_review"]
+            assert call(state_a, "update_item", item=dict(saved["item"], name="Awaiting first approval"))["awaiting_review"]
+            assert call(state_a, "enable", id=pending_id, enabled=False)["awaiting_review"]
+            assert call(state_a, "enable", id=pending_id, enabled=True, source_override=str(mapped))["awaiting_review"]
+            put(mapped / "after-check", "also needs first approval")
             periodic = directory("periodic")
             put(periodic / "file", "timer")
             add("periodic", "backup", periodic, schedule={"kind": "interval", "seconds": 2, "catch_up": True})
@@ -524,11 +570,22 @@ def main():
                 db.commit()
             start(state_a)
             assert next(row for row in call(state_a, "jobs") if row["id"] == cancelled)["state"] == "recovery_required"
+            assert [row["action"]["kind"] for row in call(state_a, "jobs") if row["item"] == pending_id] == ["preflight"]
+            assert not (root / "Managed/first-review").exists()
+            first_run = {"kind": "reconcile"}
+            assert "Run Now" in call(state_a, "queue", id=pending_id, action=first_run, ok=False)
+            first_review = call(state_a, "queue", id=pending_id, action=first_run, first_run_confirmed=True)
+            call(state_a, "cancel", job=first_review)
+            assert next(row for row in call(state_a, "list") if row["item"]["id"] == pending_id)["awaiting_review"]
             call(state_a, "retry", job=cancelled)
             call(state_a, "pause", paused=False)
             wait(lambda: (root / "Managed/startup/file").exists(), "startup backup did not run")
             wait(lambda: next(row for row in call(state_a, "jobs") if row["id"] == cancelled)["state"] == "completed", "retried job did not complete")
-            print("PASS filesystem watcher, quiet continuous retention, interval and startup schedules, pause, cancellation and crash recovery", flush=True)
+            job(pending_id)
+            assert (root / "Managed/first-review/file").read_text() == "reviewed source"
+            assert (root / "Managed/first-review/after-check").read_text() == "also needs first approval"
+            assert not next(row for row in call(state_a, "list") if row["item"]["id"] == pending_id)["awaiting_review"]
+            print("PASS continuous registration, activation, first approval and retention, interval and startup schedules, pause and crash recovery", flush=True)
 
             start(state_b)
             assert configure(state_b)["portable_configuration"]

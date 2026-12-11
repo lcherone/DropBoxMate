@@ -1321,8 +1321,14 @@ struct DesktopView: View {
                                  "retention_seconds":min(max(Int(draft.retentionDays) ?? 30, 1), 36500) * 86400,
                                  "exclusions":exclusions]
             let check = !draft.editing && ["backup", "sync", "archive"].contains(draft.mode)
+            if check && draft.schedule != "manual" && model.status["first_run_review"] as? Bool != true {
+                onFailure("Restart the DropBoxMate background service from this installation, then try again.")
+                return
+            }
             let requests: [Record] = draft.editing ? [["command":"update_item","item":item]] :
-                [["command":"add", "item":item], ["command":"queue", "id":draft.id, "action":["kind":check ? "preflight" : "reconcile"]]]
+                [["command":"add", "item":item, "review_first":true],
+                 ["command":"queue", "id":draft.id, "action":["kind":check ? "preflight" : "reconcile"],
+                  "first_run_confirmed":!check]]
             model.send(requests, onFailure: onFailure) { result in
                 self.draft = nil
                 self.model.selected = draft.id
@@ -1358,7 +1364,8 @@ struct DesktopView: View {
                 confirmsUpload: action["kind"] as? String == "commit_archive"
             ) {
                 operationReview = nil
-                model.send([["command":"queue", "id":id, "action":action]])
+                model.send([["command":"queue", "id":id, "action":action,
+                             "first_run_confirmed":action["kind"] as? String == "reconcile"]])
             }
         }
     }
