@@ -2399,6 +2399,11 @@ impl Engine {
         }))
     }
 
+    /// Return the configured Dropbox root for monitoring changes to its directory entry.
+    pub fn configured_dropbox(&self) -> Result<Option<PathBuf>> {
+        Ok(self.get::<Environment>("environment")?.map(|env| env.dropbox))
+    }
+
     /// Return the tree roots required by continuous policies with valid paths.
     pub fn watch_roots(&self) -> Result<BTreeSet<PathBuf>> {
         let mut monitored = self.items()?.into_iter().filter(Managed::watches_changes).peekable();

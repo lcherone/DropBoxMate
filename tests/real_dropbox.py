@@ -590,6 +590,19 @@ def main():
             put(swap_copy, "edited after quick replacement")
             wait(lambda: (swap_source / "file").read_text() == "edited after quick replacement",
                  "replaced Dropbox directory did not retain its watch")
+            same_provider = local / "same-provider-away"
+            previous_inode = swap_copy.parent.stat().st_ino
+            temporary_dropbox.rename(same_provider)
+            try:
+                put(same_provider / swap_relative, "edited while the same Dropbox tree was detached")
+            finally:
+                same_provider.rename(temporary_dropbox)
+            assert swap_copy.parent.stat().st_ino == previous_inode
+            wait(lambda: (swap_source / "file").read_text() == "edited while the same Dropbox tree was detached",
+                 "same-inode Dropbox directory did not catch up")
+            put(swap_copy, "edited after reattaching the same Dropbox tree")
+            wait(lambda: (swap_source / "file").read_text() == "edited after reattaching the same Dropbox tree",
+                 "same-inode Dropbox directory did not retain its watch")
             provider_service.terminate()
             provider_service.wait(timeout=5)
             legacy_source = directory("legacy-continuous")
