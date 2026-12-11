@@ -17,6 +17,7 @@ struct RecoveryVersion: Identifiable {
 
     var id: URL { url }
     var name: String { url.lastPathComponent }
+    var savedSecond: Double { saved.timeIntervalSince1970.rounded(.down) }
 }
 
 /// Read version names and timestamps without following aliases or opening file contents.
@@ -171,12 +172,15 @@ struct RecoveryHistorySheet: View {
                                     .lineLimit(1).help(row.name)
                             }
                             TableColumn("Saved") { row in
-                                let exact = row.saved.formatted(.dateTime.year().month(.abbreviated).day().hour().minute()
-                                    .second().secondFraction(.fractional(3)))
-                                Text(row.saved, format: .dateTime.year().month(.abbreviated).day().hour().minute().second())
+                                let date = Date.FormatStyle.dateTime.year().month(.abbreviated).day().hour().minute().second()
+                                let exact = row.saved.formatted(date.secondFraction(.fractional(3)))
+                                let sharesSecond = rows.contains {
+                                    $0.id != row.id && $0.name == row.name && $0.savedSecond == row.savedSecond
+                                }
+                                Text(sharesSecond ? exact : row.saved.formatted(date))
                                     .foregroundStyle(.secondary)
                                     .help(exact).accessibilityLabel(exact)
-                            }.width(min: 140, ideal: 165)
+                            }.width(min: 152, ideal: 180)
                         }
                     }
                     if scan.limited || scan.skipped {
