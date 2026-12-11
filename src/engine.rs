@@ -1352,6 +1352,7 @@ impl Engine {
         );
         files::checked(source)?;
         let exclude = Self::exclusions(&managed.item)?;
+        let mut checkpoint = self.periodic_checkpoint();
         let mut entries = Inventory::new();
         for relative in paths {
             files::relative(&relative)?;
@@ -1364,13 +1365,13 @@ impl Engine {
             }
             files::checked(&from)?;
             files::require_destination_spelling(destination, &relative)?;
-            entries.insert(relative, files::hash(&from)?);
+            entries.insert(relative, files::hash_with_checkpoint(&from, &mut checkpoint)?);
         }
         let mut current = Inventory::new();
         for (relative, hash) in &entries {
             let target = files::checked(&destination.join(relative))?;
             if target.exists() {
-                let previous = files::hash(&target)?;
+                let previous = files::hash_with_checkpoint(&target, &mut checkpoint)?;
                 if &previous != hash {
                     self.recover_backup_entry(&managed.item.id, destination, relative, &previous)?;
                 }
