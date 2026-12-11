@@ -294,7 +294,7 @@ pub(super) fn visit_metadata_tree(
     order: DirectoryOrder,
     mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<bool>,
 ) -> Result<()> {
-    visit_metadata_entry(path, 0, order, &mut visit)
+    visit_metadata_entry(path, 0, order, &|_| Ok(true), &mut visit)
 }
 
 /// Descend after the visitor agrees to enumerate the directory.
@@ -302,9 +302,13 @@ fn visit_metadata_entry(
     path: &Path,
     depth: usize,
     order: DirectoryOrder,
+    include: &impl Fn(&Path) -> Result<bool>,
     visit: &mut impl FnMut(&Path, &fs::Metadata) -> Result<bool>,
 ) -> Result<()> {
     const MAX_OPEN_DIRECTORIES: usize = 10;
+    if !include(path)? {
+        return Ok(());
+    }
     let metadata = fs::symlink_metadata(path)?;
     if !visit(path, &metadata)? || !metadata.is_dir() {
         return Ok(());
@@ -312,7 +316,7 @@ fn visit_metadata_entry(
     let children = fs::read_dir(path).with_context(|| format!("Could not read {}", path.display()))?;
     if order == DirectoryOrder::Native && depth + 1 < MAX_OPEN_DIRECTORIES {
         for child in children {
-            visit_metadata_entry(&child?.path(), depth + 1, order, visit)?;
+            visit_metadata_entry(&child?.path(), depth + 1, order, include, visit)?;
         }
     } else {
         // Close deep directory streams before descending to cap open handles.
@@ -323,7 +327,7 @@ fn visit_metadata_entry(
             children.sort_unstable();
         }
         for child in children {
-            visit_metadata_entry(&child, depth + 1, order, visit)?;
+            visit_metadata_entry(&child, depth + 1, order, include, visit)?;
         }
     }
     Ok(())
@@ -336,25 +340,32 @@ pub fn review_source(
     mut visit: impl FnMut(&Path, &fs::Metadata, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     checked(root)?;
-    visit_metadata_tree(root, DirectoryOrder::ByName, |entry, metadata| {
+    let include = |entry: &Path| {
         let path = entry.strip_prefix(root)?;
-        if !path.as_os_str().is_empty() && excludes.is_match(path) {
-            return Ok(false);
-        }
-        let issue = if available(metadata, entry).is_err() {
-            Some("Offline file or folder")
-        } else if path.to_str().is_none() {
-            Some("File name is not valid UTF-8")
-        } else if metadata.is_symlink() {
-            Some("Symbolic link")
-        } else if !metadata.is_file() && !metadata.is_dir() {
-            Some("Unsupported file type")
-        } else {
-            None
-        };
-        visit(path, metadata, issue)?;
-        Ok(issue.is_none())
-    })
+        Ok(path.as_os_str().is_empty() || !excludes.is_match(path))
+    };
+    visit_metadata_entry(
+        root,
+        0,
+        DirectoryOrder::ByName,
+        &include,
+        &mut |entry, metadata| {
+            let path = entry.strip_prefix(root)?;
+            let issue = if available(metadata, entry).is_err() {
+                Some("Offline file or folder")
+            } else if path.to_str().is_none() {
+                Some("File name is not valid UTF-8")
+            } else if metadata.is_symlink() {
+                Some("Symbolic link")
+            } else if !metadata.is_file() && !metadata.is_dir() {
+                Some("Unsupported file type")
+            } else {
+                None
+            };
+            visit(path, metadata, issue)?;
+            Ok(issue.is_none())
+        },
+    )
 }
 
 /// Create a gzip-compressed tar from the reviewed entries, preserving links as links.
@@ -770,6 +781,33 @@ mod tests {
             Ok(())
         })();
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    /// Ignore an excluded directory that disappears after its parent was enumerated.
+    #[test]
+    fn source_review_ignores_removed_exclusion() -> Result<()> {
+        use globset::{Glob, GlobSetBuilder};
+
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let volatile = root.join("volatile");
+        fs::create_dir_all(&volatile)?;
+        fs::write(root.join("alpha"), "included")?;
+        let result = (|| {
+            let excludes = GlobSetBuilder::new().add(Glob::new("volatile")?).build()?;
+            let mut visited = Vec::new();
+            review_source(&root, &excludes, |path, _, issue| {
+                assert!(issue.is_none());
+                if path == Path::new("alpha") {
+                    fs::remove_dir(&volatile)?;
+                }
+                visited.push(path.to_owned());
+                Ok(())
+            })?;
+            assert_eq!(visited, ["", "alpha"].map(PathBuf::from));
+            Ok(())
+        })();
         fs::remove_dir_all(root)?;
         result
     }
