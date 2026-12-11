@@ -47,12 +47,12 @@ The background service can keep working after you close the window. Use the menu
 
 ## Watch a backup
 
-Pick a folder, choose **Backup**, and review the destination and rules before queuing the job.
+Pick a folder and choose **Backup**. Select **Review Policy**, then **Add and Check Source**. When the check passes, choose **Queue Operation** and look for **Completed** in **Activity**.
 
 <details>
-<summary>Play the backup walkthrough from an earlier build</summary>
+<summary>Play the backup walkthrough</summary>
 
-![Recorded DropBoxMate walkthrough showing policy selection, review and the completed job in Activity](docs/assets/demos/backup-walkthrough.gif)
+![DropBoxMate showing Backup selection, both confirmations and the completed backup in Activity](docs/assets/demos/backup-walkthrough.gif)
 
 </details>
 
