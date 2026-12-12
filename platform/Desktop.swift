@@ -1554,8 +1554,9 @@ struct DesktopView: View {
                             }
                         }
                     }
-                    if let bytes = model.status["free_bytes"] as? Int64 {
-                        LabeledContent("Free local space", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                    if let bytes = model.status["dropbox_free_bytes"] as? Int64, !dropboxUnavailable {
+                        LabeledContent("Free space on Dropbox volume",
+                                       value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                     }
                     if model.items.isEmpty {
                         if environment == nil, let root = model.status["discovered"] as? String {
