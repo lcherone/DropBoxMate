@@ -151,6 +151,12 @@ struct RecoveryContents {
 
 /// Browse previous copies and reveal them in Finder without changing stored files.
 struct RecoveryHistorySheet: View {
+    /// Copies with the same name that need a more precise timestamp in the table.
+    private struct SaveSecond: Hashable {
+        let name: String
+        let second: Double
+    }
+
     let history: RecoveryHistory
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
@@ -168,6 +174,9 @@ struct RecoveryHistorySheet: View {
 
     var body: some View {
         let rows = matches
+        let date = Date.FormatStyle.dateTime.year().month(.abbreviated).day().hour().minute().second()
+        let exactDate = date.secondFraction(.fractional(3))
+        let repeated = Self.repeatedSaveLabels(rows, format: exactDate)
         VStack(spacing: 0) {
             FormHeading(title: "Recovery Versions", symbol: "clock.arrow.circlepath", subtitle: history.name)
                 .padding(20)
@@ -201,15 +210,20 @@ struct RecoveryHistorySheet: View {
                                     .lineLimit(1).help(row.name)
                             }
                             TableColumn("Saved") { row in
-                                let date = Date.FormatStyle.dateTime.year().month(.abbreviated).day().hour().minute().second()
-                                let exact = row.saved.formatted(date.secondFraction(.fractional(3)))
-                                let sharesSecond = rows.contains {
-                                    $0.id != row.id && $0.name == row.name && $0.savedSecond == row.savedSecond
+                                let label = repeated[row.id]
+                                let exact = label?.time ?? row.saved.formatted(exactDate)
+                                let detail = label?.copy.map { "\(exact), \($0)" } ?? exact
+                                HStack(spacing: 8) {
+                                    Text(label?.time ?? row.saved.formatted(date)).lineLimit(1)
+                                    if let copy = label?.copy {
+                                        Text(copy).font(.caption).fixedSize()
+                                    }
                                 }
-                                Text(sharesSecond ? exact : row.saved.formatted(date))
-                                    .foregroundStyle(.secondary)
-                                    .help(exact).accessibilityLabel(exact)
-                            }.width(min: 152, ideal: 180)
+                                .foregroundStyle(.secondary)
+                                .help(detail)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(detail)
+                            }.width(min: 210, ideal: 235)
                         }
                         if let notice {
                             Text(notice)
@@ -249,6 +263,24 @@ struct RecoveryHistorySheet: View {
         .frame(width: 620, height: 440)
         .background(Brand.canvas(scheme))
         .task(id: refresh, load)
+    }
+
+    /// Index same-name versions by saved second and label any copies that still share a displayed time.
+    private static func repeatedSaveLabels(
+        _ rows: [RecoveryVersion], format: Date.FormatStyle
+    ) -> [URL: (time: String, copy: String?)] {
+        let groups = Dictionary(grouping: rows) { SaveSecond(name: $0.name, second: $0.savedSecond) }
+        var labels: [URL: (time: String, copy: String?)] = [:]
+        for group in groups.values where group.count > 1 {
+            let times = Dictionary(grouping: group) { $0.saved.formatted(format) }
+            for (time, copies) in times {
+                for (offset, copy) in copies.enumerated() {
+                    let position = copies.count > 1 ? "Copy \(offset + 1) of \(copies.count)" : nil
+                    labels[copy.id] = (time, position)
+                }
+            }
+        }
+        return labels
     }
 
     /// Explain why the list cannot confirm what is in the entire Recovery folder.
