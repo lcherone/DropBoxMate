@@ -2527,7 +2527,17 @@ impl Engine {
                 "An earlier archive is retained for recovery"
             );
             let entries = self.scan(source, &excludes)?;
-            ensure!(remote == entries, "Archive differs from original");
+            if remote != entries {
+                ensure!(
+                    !remote.keys().any(|path| !entries.contains_key(path)),
+                    "The Dropbox archive contains additional files or folders. Release requires \
+                     the same entries in both locations. Review the Dropbox contents before retrying."
+                );
+                anyhow::bail!(
+                    "The Dropbox archive differs from the original. Archive it again and \
+                     confirm the upload before retrying."
+                );
+            }
             self.checkpoint()?;
             self.db.execute(
                 "INSERT OR REPLACE INTO archive_release VALUES (?1,?2)",

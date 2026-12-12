@@ -768,6 +768,20 @@ def main():
             assert (partial_copy / "included").read_text() == "archived bytes"
             assert not (partial_copy / "omitted").exists()
 
+            retained_archive = directory("archive-with-retained-files")
+            put(retained_archive / "current", "current source")
+            put(retained_archive / "earlier", "preserved archive entry")
+            retained_archive_id = add("archive-with-retained-files", "archive", retained_archive)
+            job(retained_archive_id)
+            (retained_archive / "earlier").unlink()
+            job(retained_archive_id)
+            job(retained_archive_id, "verify")
+            refused = job(retained_archive_id, "commit_archive", "failed", cloud_confirmed=True)
+            assert "additional files or folders" in refused["error"]
+            assert (retained_archive / "current").read_text() == "current source"
+            retained_copy = root / "Archives/archive-with-retained-files"
+            assert (retained_copy / "earlier").read_text() == "preserved archive entry"
+
             reference_path = root / "reference.txt"
             put(reference_path, "Dropbox only")
             id_ref = add("reference", "reference", destination=namespace / "reference.txt")
