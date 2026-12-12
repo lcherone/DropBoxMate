@@ -41,7 +41,11 @@ fn serve(
         .read_line(&mut line)?;
     ensure!(line.len() <= 1_048_576, "Command exceeds size limit");
     match serde_json::from_str::<Request>(&line) {
-        Ok(request @ (Request::PlanCleanup | Request::CleanupBatch { .. })) => {
+        Ok(
+            request @ (Request::PlanCleanup
+            | Request::CleanupPreview { .. }
+            | Request::CleanupBatch { .. }),
+        ) => {
             match cleanup.try_send((request, stream)) {
                 Ok(()) => Ok(()),
                 Err(TrySendError::Full((_, mut stream))) =>

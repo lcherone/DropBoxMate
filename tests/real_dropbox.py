@@ -194,17 +194,42 @@ def main():
             for _ in range(130):
                 (legacy.parent / str(uuid.uuid4())).mkdir()
             plan = call(state_a, "plan_cleanup")
+            assert plan["preview_available"]
             assert plan["groups"]["untracked"]["count"] == 131
             assert plan["groups"]["excluded_backup"]["count"] == 1
             assert plan["groups"]["excluded_recovery"]["count"] == 1
             late = legacy.parent / str(uuid.uuid4())
             late.mkdir()
+            preview = call(state_a, "cleanup_preview", token=plan["token"],
+                           category="excluded_backup", after=0)
+            assert preview["paths"] == [str(clean_dest)] and preview["done"]
+            earlier = next(str(path) for path, entry in candidates.items()
+                           if entry["source"] == "target/nested/build-output")
+            preview = call(state_a, "cleanup_preview", token=plan["token"],
+                           category="excluded_recovery", after=0)
+            assert preview["paths"] == [earlier] and preview["done"]
+            previewed = []
+            cursor = 0
+            for count in (64, 64, 3):
+                page = call(state_a, "cleanup_preview", token=plan["token"],
+                            category="untracked", after=cursor)
+                assert len(page["paths"]) == count and page["next"] > cursor
+                assert page["done"] == (count == 3)
+                previewed.extend(page["paths"])
+                cursor = page["next"]
+            assert len(set(previewed)) == 131 and str(legacy) in previewed
+            assert str(late) not in previewed and str(clean_dest) not in previewed and earlier not in previewed
+            assert "Choose a cleanup category" in call(
+                state_a, "cleanup_preview", ok=False, token=plan["token"], category="history", after=0)
             excluded_groups = ["excluded_backup", "excluded_recovery"]
             excluded = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
             assert excluded["done"] and excluded["skipped"] == 0 and len(excluded["paths"]) == 2
             assert str(clean_dest) in excluded["paths"] and str(legacy) not in excluded["paths"]
             put(clean_dest / "nested/build-output", "edit")
             put(legacy / "nested/added", "added after scanning")
+            preview = call(state_a, "cleanup_preview", token=plan["token"],
+                           category="excluded_backup", after=0)
+            assert preview["paths"] == [str(clean_dest)], "preview must remain the scan's exact list"
             assert "changed" in call(state_a, "review_cleanup_version", ok=False,
                                      path=row["path"], identity=row["identity"])
             edited = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
@@ -222,7 +247,10 @@ def main():
             call(state_a, "cleanup_batch", ok=False, token="stale", categories=excluded_groups, after=0)
             report = call(state_a, "scan_cleanup", include_excluded=True)
             row = next(row for row in report["versions"] if row["path"] == str(clean_dest))
+            old_token = plan["token"]
             plan = call(state_a, "plan_cleanup")
+            assert "Scan Cleanup again before reviewing items" in call(
+                state_a, "cleanup_preview", ok=False, token=old_token, category="untracked", after=0)
             item["exclusions"] = []
             call(state_a, "update_item", item=item)
             assert "exclusion" in call(state_a, "review_cleanup_version", ok=False, path=row["path"], identity=row["identity"])

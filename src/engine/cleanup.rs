@@ -13,6 +13,9 @@ use std::{
 };
 use uuid::Uuid;
 
+const TRASH_CATEGORIES: [&str; 3] = ["excluded_backup", "excluded_recovery", "untracked"];
+const PREVIEW_PAGE_SIZE: usize = 64;
+
 impl Engine {
     /// Return the existing history folder for Finder without creating or enumerating it.
     pub(super) fn existing_recovery_folder(&self, id: &str) -> Result<Value> {
@@ -44,7 +47,8 @@ impl Engine {
              CREATE TEMP TABLE IF NOT EXISTS cleanup_plan (token TEXT NOT NULL);
              CREATE TEMP TABLE IF NOT EXISTS cleanup_entries (
                  id INTEGER PRIMARY KEY, category TEXT NOT NULL, path TEXT NOT NULL, identity TEXT NOT NULL
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS temp.cleanup_entries_by_category ON cleanup_entries(category,id);",
         )?;
         let transaction = self.db.unchecked_transaction()?;
         transaction.execute_batch("DELETE FROM cleanup_plan; DELETE FROM cleanup_entries;")?;
@@ -72,10 +76,7 @@ impl Engine {
                     .bytes
                     .saturating_add(entry["local_bytes"].as_u64().unwrap_or_default());
                 group.partial |= entry["incomplete"] == true;
-                if matches!(
-                    category,
-                    "excluded_backup" | "excluded_recovery" | "untracked"
-                ) {
+                if TRASH_CATEGORIES.contains(&category) {
                     save.execute(params![
                         category,
                         entry["path"].as_str(),
@@ -87,9 +88,43 @@ impl Engine {
         };
         transaction.commit()?;
         Ok(
-            json!({"token": token, "groups": groups, "skipped_offline": skipped_offline,
+            json!({"token": token, "preview_available": true, "groups": groups, "skipped_offline": skipped_offline,
                   "database": self.cleanup_database_size()?}),
         )
+    }
+
+    /// Return the current plan token, if this cleanup worker has completed a scan.
+    fn cleanup_plan_token(&self) -> Option<String> {
+        self.db
+            .query_row("SELECT token FROM cleanup_plan", [], |row| row.get(0))
+            .optional()
+            .unwrap_or(None)
+    }
+
+    /// Page over the scan's recorded paths without rechecking or opening files.
+    pub(super) fn cleanup_preview(&self, token: &str, category: &str, after: i64) -> Result<Value> {
+        ensure!(
+            self.cleanup_plan_token().as_deref() == Some(token),
+            "Scan Cleanup again before reviewing items."
+        );
+        ensure!(
+            TRASH_CATEGORIES.contains(&category),
+            "Choose a cleanup category."
+        );
+        ensure!(after >= 0, "Choose a valid Cleanup page.");
+        let mut statement = self.db.prepare(
+            "SELECT id,path FROM cleanup_entries WHERE category=?1 AND id>?2 ORDER BY id LIMIT ?3",
+        )?;
+        let mut rows = statement.query(params![category, after, PREVIEW_PAGE_SIZE + 1])?;
+        let mut paths = Vec::<String>::with_capacity(PREVIEW_PAGE_SIZE);
+        let mut next = after;
+        while paths.len() < PREVIEW_PAGE_SIZE {
+            let Some(row) = rows.next()? else { break };
+            next = row.get(0)?;
+            paths.push(row.get(1)?);
+        }
+        let done = paths.len() < PREVIEW_PAGE_SIZE || rows.next()?.is_none();
+        Ok(json!({"paths": paths, "next": next, "done": done}))
     }
 
     /// Return a bounded batch from the reviewed plan and skip entries that are no longer eligible.
@@ -100,28 +135,21 @@ impl Engine {
         after: i64,
     ) -> Result<Value> {
         self.ensure_cleanup_idle()?;
-        let current = self
-            .db
-            .query_row("SELECT token FROM cleanup_plan", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()
-            .unwrap_or(None);
         ensure!(
-            current.as_deref() == Some(token),
+            self.cleanup_plan_token().as_deref() == Some(token),
             "Scan Cleanup again before moving files to Trash."
         );
         ensure!(
             !categories.is_empty()
-                && categories.iter().all(|category| matches!(
-                    category.as_str(),
-                    "excluded_backup" | "excluded_recovery" | "untracked"
-                )),
+                && categories
+                    .iter()
+                    .all(|category| TRASH_CATEGORIES.contains(&category.as_str())),
             "Choose a cleanup category."
         );
         let selection = serde_json::to_string(categories)?;
+        // Keep the existing row-id traversal for batches spanning multiple categories.
         let mut statement = self.db.prepare(
-            "SELECT id, category, path, identity FROM cleanup_entries
+            "SELECT id, category, path, identity FROM cleanup_entries NOT INDEXED
              WHERE id > ?1 AND category IN (SELECT value FROM json_each(?2))
              ORDER BY id LIMIT 128",
         )?;
@@ -541,6 +569,44 @@ fn existing_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    /// Page over one exact full group without borrowing adjacent categories or reopening its paths.
+    #[test]
+    fn cleanup_preview_is_scoped_to_the_active_plan() -> Result<()> {
+        let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let engine = Engine::open(&temp)?;
+        let result = (|| -> Result<()> {
+            assert!(engine.cleanup_preview("absent", "untracked", 0).is_err());
+            let plan = engine.plan_cleanup()?;
+            let token = plan["token"].as_str().context("Expected plan token")?;
+            let paths = (0..PREVIEW_PAGE_SIZE)
+                .map(|index| format!("/missing/preview-{index}"))
+                .collect::<Vec<_>>();
+            for path in &paths {
+                engine.db.execute(
+                    "INSERT INTO cleanup_entries(category,path,identity)
+                     VALUES ('untracked',?1,'snapshot'),('excluded_backup',?2,'snapshot')",
+                    params![path, "/missing/other-category"],
+                )?;
+            }
+            let page = engine.cleanup_preview(token, "untracked", 0)?;
+            assert_eq!(page["paths"], json!(paths));
+            assert_eq!(page["done"], true);
+            let after = page["next"].as_i64().context("Expected page cursor")?;
+            assert_eq!(
+                engine.cleanup_preview(token, "untracked", after)?,
+                json!({"paths": [], "next": after, "done": true})
+            );
+            assert!(engine.cleanup_preview(token, "protected", 0).is_err());
+            assert!(engine.cleanup_preview(token, "untracked", -1).is_err());
+            engine.plan_cleanup()?;
+            assert!(engine.cleanup_preview(token, "untracked", 0).is_err());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(temp)?;
+        result
+    }
 
     /// A pruned directory may disappear before enumeration, and aliases must stay untraversed.
     #[test]
