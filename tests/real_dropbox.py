@@ -653,6 +653,9 @@ def main():
             assert saved_occupant.read_text() == "unregistered Dropbox file"
             new_archive.mkdir()
             job(new_linked_id, "transition", mode="archive")
+            archive_row = next(row for row in call(state_a, "list") if row["item"]["id"] == new_linked_id)
+            assert archive_row["status"]["local_verified"] == archive_row["last_run"]
+            assert archive_row["status"]["cloud_confirmed"] is None
             assert not new_linked.is_symlink()
             assert (new_linked / "file").read_text() == "transition bytes"
             assert (root / "Managed/new-transition/file").read_text() == "transition bytes"
@@ -689,6 +692,8 @@ def main():
             assert Path(plan["destination"]) == root / "Managed/archive"
             job(id_archive, "transition", mode="backup")
             assert (archive / "record").read_text() == "changed"
+            backup_status = next(row["status"] for row in call(state_a, "list") if row["item"]["id"] == id_archive)
+            assert backup_status["local_verified"] is None and backup_status["cloud_confirmed"] is None
             partial = directory("partial-archive")
             put(partial / "included", "archived bytes")
             put(partial / "omitted", "local-only bytes")
@@ -735,6 +740,14 @@ def main():
             call(state_a, "remove", id=id_ref)
             assert reference_path.read_text() == "Dropbox only"
             assert second_reference.read_text() == "remapped"
+            ref_archive = add("reference-archive", "reference", destination=namespace / reference_path.name)
+            archive_source = local / "archive-from-reference.txt"
+            job(ref_archive, "convert_reference", mode="archive", target=str(archive_source),
+                destination=archive_source.name)
+            archive_row = next(row for row in call(state_a, "list") if row["item"]["id"] == ref_archive)
+            assert archive_row["status"]["local_verified"] == archive_row["last_run"]
+            assert archive_row["status"]["cloud_confirmed"] is None
+            assert archive_source.read_text() == reference_path.read_text() == "Dropbox only"
             print("PASS cloud-confirmation guard, archive recovery, reference and unmanage", flush=True)
 
             if os.geteuid() != 0:

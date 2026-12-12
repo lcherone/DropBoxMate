@@ -433,8 +433,12 @@ impl Engine {
             let managed: Managed = serde_json::from_str(&raw)?;
             let logical_bytes: Option<u64> = row.get(1)?;
             let files: Option<u64> = row.get(2)?;
-            let local_verified: Option<u64> = row.get(3)?;
-            let cloud_confirmed: Option<u64> = row.get(4)?;
+            let (local_verified, cloud_confirmed): (Option<u64>, Option<u64>) =
+                if managed.item.mode == Mode::Archive {
+                    (row.get(3)?, row.get(4)?)
+                } else {
+                    (None, None)
+                };
             let verification: Option<String> = row.get(5)?;
             let conflicts: u64 = row.get(6)?;
             let paths = self.paths(&managed).ok();
@@ -478,6 +482,22 @@ impl Engine {
             "INSERT OR REPLACE INTO items VALUES (?1,?2)",
             params![managed.item.id, serde_json::to_string(managed)?],
         )?;
+        Ok(())
+    }
+
+    /// Record successful reconciliation and its current local archive verification together.
+    fn save_reconciliation(&self, managed: &mut Managed) -> Result<()> {
+        managed.last_run = now();
+        if managed.item.mode != Mode::Archive {
+            return self.save(managed);
+        }
+        let transaction = self.db.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO archive_state VALUES (?1,?2,NULL)",
+            params![managed.item.id, managed.last_run],
+        )?;
+        self.save(managed)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -2731,20 +2751,13 @@ impl Engine {
                         ensure!(destination.exists(), "Dropbox location is unavailable")
                     }
                 }
-                managed.last_run = now();
                 if let Ok((bytes, files)) = files::logical_size(&destination) {
                     self.db.execute(
                         "INSERT OR REPLACE INTO item_stats VALUES (?1,?2,?3)",
                         params![managed.item.id, bytes, files],
                     )?;
                 }
-                if managed.item.mode == Mode::Archive {
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO archive_state VALUES (?1,?2,NULL)",
-                        params![managed.item.id, now()],
-                    )?;
-                }
-                self.save(managed)?;
+                self.save_reconciliation(managed)?;
             }
             Action::UpdatePolicy { item } => {
                 self.apply_policy(managed, *item)?;
@@ -2858,8 +2871,7 @@ impl Engine {
                     }
                     Mode::Reference => unreachable!(),
                 }
-                proposal.last_run = now();
-                self.save(&proposal)?;
+                self.save_reconciliation(&mut proposal)?;
                 self.export()?;
             }
             Action::RemapReference { destination } => {
@@ -2896,8 +2908,7 @@ impl Engine {
                     Mode::Linked => self.link(managed, &source, &managed_destination)?,
                     Mode::Reference => unreachable!(),
                 }
-                managed.last_run = now();
-                self.save(managed)?;
+                self.save_reconciliation(managed)?;
                 self.export()?;
             }
             Action::Resolve { path, choice } => {
