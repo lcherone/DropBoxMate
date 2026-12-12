@@ -17,15 +17,14 @@ enum Brand {
             : NSColor(srgbRed: 133/255, green: 67/255, blue: 0, alpha: 1)
     })
 
-    /// Use a softer surface around forms while keeping native text contrast.
+    /// Use a neutral secondary surface behind navigation and forms.
     static func canvas(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(red: 21/255, green: 35/255, blue: 31/255)
-            : Color(red: 241/255, green: 245/255, blue: 241/255)
+        scheme == .dark ? Color(white: 37/255) : Color(white: 245/255)
     }
 
     /// Set the field border according to appearance.
     static func border(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? .white.opacity(0.15) : Color(red: 215/255, green: 226/255, blue: 218/255)
+        scheme == .dark ? .white.opacity(0.15) : Color(white: 217/255)
     }
 }
 

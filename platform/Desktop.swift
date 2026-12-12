@@ -727,7 +727,6 @@ struct DesktopView: View {
                     .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 22).padding(.vertical, 14)
-                    .background(Color(nsColor: .windowBackgroundColor))
                 Divider()
                 if model.connection != .connected && (!model.status.isEmpty || section == .settings) {
                     serviceBanner
@@ -741,7 +740,7 @@ struct DesktopView: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(minWidth: 760, minHeight: 520)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color(nsColor: .textBackgroundColor))
         .accentColor(Brand.accent)
         .tint(Brand.accent)
         .onAppear { model.start() }
@@ -1020,9 +1019,9 @@ struct DesktopView: View {
             HStack(spacing: 10) {
                 if let detected {
                     Button("Use Detected Folder") { connectDropbox(detected) }.buttonStyle(BrandPrimaryButton())
-                    Button("Choose Folder…") { choose(folder: true, then: connectDropbox) }
+                    Button("Choose Folder…", action: chooseDropboxForSetup)
                 } else {
-                    Button("Choose Dropbox Folder…") { choose(folder: true, then: connectDropbox) }
+                    Button("Choose Dropbox Folder…", action: chooseDropboxForSetup)
                         .buttonStyle(BrandPrimaryButton())
                 }
                 if connectingDropbox {
@@ -1031,16 +1030,22 @@ struct DesktopView: View {
             }.disabled(model.connection != .connected || connectingDropbox)
         } detail: {
             if let detected {
-                Label(detected.path, systemImage: "folder")
+                let path = (detected.path as NSString).abbreviatingWithTildeInPath
+                Label(path, systemImage: "folder")
                     .font(.callout).foregroundStyle(.secondary)
                     .lineLimit(2).truncationMode(.middle).help(detected.path)
-                    .accessibilityLabel("Detected Dropbox folder: \(detected.path)")
+                    .accessibilityLabel("Detected Dropbox folder: \(path)")
             }
             if let onboardingError {
                 Label(onboardingError, systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(Brand.warning).textSelection(.enabled)
             }
         }
+    }
+
+    /// Open a folder picker that names the Dropbox connection action.
+    private func chooseDropboxForSetup() {
+        choose(folder: true, prompt: "Connect", then: connectDropbox)
     }
 
     /// Keep setup feedback beside the folder picker until the service accepts the path.
@@ -1524,35 +1529,50 @@ struct DesktopView: View {
         switch category {
         case .storage:
             Form {
-            SwiftUI.Section("Dropbox") {
-                if let root = environment?["dropbox"] as? String {
-                    LabeledContent("Local folder", value: root).textSelection(.enabled)
-                    if dropboxUnavailable {
-                        Label("Dropbox folder unavailable", systemImage: "exclamationmark.icloud")
-                        Text(dropboxReconnectMessage).font(.callout).foregroundStyle(.secondary)
+                SwiftUI.Section("Dropbox") {
+                    if let root = environment?["dropbox"] as? String {
+                        LabeledContent("Local folder") {
+                            Text((root as NSString).abbreviatingWithTildeInPath)
+                                .textSelection(.enabled).multilineTextAlignment(.trailing).help(root)
+                        }
+                        if dropboxUnavailable {
+                            Label("Dropbox folder unavailable", systemImage: "exclamationmark.icloud")
+                                .foregroundStyle(Brand.warning)
+                            Text(dropboxReconnectMessage).font(.callout).foregroundStyle(.secondary)
+                        } else {
+                            Button("Show Dropbox Folder in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: root)])
+                            }
+                        }
+                    }
+                    if let bytes = model.status["free_bytes"] as? Int64 {
+                        LabeledContent("Free local space", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                    }
+                    if model.items.isEmpty {
+                        if environment == nil, let root = model.status["discovered"] as? String {
+                            Button("Use Detected Dropbox") { configure(URL(fileURLWithPath: root)) }
+                                .buttonStyle(BrandPrimaryButton())
+                        }
+                        Button(environment == nil ? "Choose Dropbox Folder…" : "Change Dropbox Folder…") {
+                            choose(folder: true, prompt: "Choose") { configure($0) }
+                        }
                     }
                 }
-                if let bytes = model.status["free_bytes"] as? Int64 {
-                    LabeledContent("Free local space", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                }
-                if environment == nil, let root = model.status["discovered"] as? String {
-                    Button("Use Detected Dropbox") { configure(URL(fileURLWithPath: root)) }.buttonStyle(BrandPrimaryButton())
-                }
-                Button("Choose Folder…") { choose(folder: true) { configure($0) } }
-                    .disabled(!model.items.isEmpty)
                 if let root = environment?["dropbox"] as? String, let namespace = environment?["namespace"] as? String {
-                    LabeledContent("Managed directory", value: namespace)
-                    Button("Change Managed Directory…") {
-                        enter("Change managed directory", label: "Dropbox-relative directory", kind: .relative) { value in
-                            model.send([["command":"configure","dropbox":root,"namespace":value]])
+                    SwiftUI.Section("Managed Directory") {
+                        LabeledContent("Location inside Dropbox", value: namespace).textSelection(.enabled)
+                        if model.items.isEmpty {
+                            Button("Change Managed Directory…") {
+                                enter("Change managed directory", label: "Dropbox-relative directory", kind: .relative) { value in
+                                    model.send([["command":"configure", "dropbox":root, "namespace":value]])
+                                }
+                            }.disabled(dropboxUnavailable)
+                        } else {
+                            Text("Unmanage all items before changing the Dropbox folder or managed directory.")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
-                    }.disabled(!model.items.isEmpty || dropboxUnavailable)
+                    }
                 }
-                if !model.items.isEmpty {
-                    Text("The Dropbox folder and managed directory are fixed while this Mac has managed items.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
         case .service:
             Form {
@@ -1870,7 +1890,8 @@ struct DesktopView: View {
 
     /// Configure the namespace after selecting the local Dropbox directory.
     private func configure(_ url: URL, onFailure: ((String) -> Void)? = nil, then: (() -> Void)? = nil) {
-        let namespace = ProcessInfo.processInfo.environment["DROPBOXMATE_TEST_NAMESPACE"] ?? "DropBoxMate"
+        let namespace = environment?["namespace"] as? String
+            ?? ProcessInfo.processInfo.environment["DROPBOXMATE_TEST_NAMESPACE"] ?? "DropBoxMate"
         model.send([["command":"configure", "dropbox":url.path, "namespace":namespace]], onFailure: onFailure) { _ in
             then?()
         }
@@ -1913,8 +1934,10 @@ struct DesktopView: View {
         }
     }
 
-    private func choose(folder: Bool, then: @escaping (URL) -> Void) {
+    /// Present the system picker for a single local file or folder.
+    private func choose(folder: Bool, prompt: String? = nil, then: @escaping (URL) -> Void) {
         let dialog = NSOpenPanel()
+        if let prompt { dialog.prompt = prompt }
         dialog.canChooseFiles = !folder
         dialog.canChooseDirectories = true
         dialog.allowsMultipleSelection = false
@@ -3025,11 +3048,15 @@ private struct SettingsWorkspace<Actions: View>: View {
                         }
                     }
                 }.padding(10)
-            }.frame(width: 176).accessibilityLabel("Settings sections")
+            }
+            .frame(width: 184).background(Brand.canvas(scheme))
+            .accessibilityLabel("Settings sections")
             Divider()
             VStack(spacing: 0) {
-                FormHeading(title: category.rawValue, symbol: category.symbol, subtitle: "")
-                    .padding(20)
+                Label(category.rawValue, systemImage: category.symbol)
+                    .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.vertical, 15)
                 Divider()
                 if category.editsPreferences {
                     ScrollView {
@@ -3063,7 +3090,7 @@ private struct SettingsWorkspace<Actions: View>: View {
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.background(Brand.canvas(scheme))
+        }
     }
 
     private var processing: some View {
