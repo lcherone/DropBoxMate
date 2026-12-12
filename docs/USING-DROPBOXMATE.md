@@ -85,11 +85,11 @@ Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your 
 - **Recovery copies without a source record** are versions this Mac cannot match to an original path. They may include older copies or copies made on another Mac, and some may be the only remaining version.
 - **Other Recovery history** is kept. **Recovery copies used by conflicts** are protected while the conflict is unresolved.
 
-Choose **Review Entries…** beside a selectable group to see the paths recorded by the scan. Enter part of a path and choose **Search** to find a specific entry. Search matches letter case. If this could be your only backup, [restore a copy](#restore-a-local-copy) before cleaning it up. DropBoxMate preselects groups that match current exclusions. Review the checkboxes and the combined local size estimate, then choose **Move Selected to Trash…** to confirm.
+Choose **Review Entries…** beside a selectable group to see the paths recorded by the scan. Enter part of a path and choose **Search** to find a specific entry. Search matches letter case. If an entry could be your only copy, use its reviewed path to find it in Finder and copy it to a safe location before cleaning up. DropBoxMate preselects groups that match current exclusions. Review the checkboxes and the combined local size estimate, then choose **Move Selected to Trash…** to confirm.
 
 Before moving each batch, DropBoxMate checks entries against the preview and current policies. The check includes file and folder metadata inside selected folders. DropBoxMate skips an entry if it detects a change, cannot check the entry completely or finds the cleanup rule no longer applies. Choose **Stop Cleanup** during a run to stop moving further entries. After the run, choose **Scan Cleanup** to review what remains. Dropbox can sync removals to other Macs. Emptying the Trash may free space on this Mac. The amount freed can differ from the estimate.
 
-The scan reports backup folders it skipped because their managed paths contain symbolic links. DropBoxMate leaves those folders for you to inspect in Finder and continues checking the other backups.
+The scan reports how many backup folders it skipped because their managed paths contain symbolic links. DropBoxMate continues checking the other backups.
 
 **Compact Database** reclaims unused pages on this Mac while keeping job history and backup state. Run it when operations are idle.
 

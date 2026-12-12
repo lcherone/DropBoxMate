@@ -49,7 +49,7 @@ The background service can keep working after you close the window. Manage the q
 
 Use **Restore To…** to write a verified local copy at a new location. For an earlier version, use **More → Browse Recovery…**, search by filename and reveal the copy in Finder. [Restore guide](docs/USING-DROPBOXMATE.md#restore-a-local-copy)
 
-Use **Settings → Cleanup** to see excluded backup copies and Recovery versions. Review what each group contains and its estimated local space use before choosing what to move to Trash. [Cleanup guide](docs/USING-DROPBOXMATE.md#review-and-clean-up-storage)
+Use **Settings → Cleanup** to see excluded backup copies and Recovery versions. Review what each group contains, find specific paths, and check the estimated local size before choosing what to move to Trash. [Cleanup guide](docs/USING-DROPBOXMATE.md#review-and-clean-up-storage)
 
 ## Watch a backup
 
