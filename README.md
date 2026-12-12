@@ -5,7 +5,7 @@
 <h1 align="center">Back up, sync and archive Mac folders with Dropbox</h1>
 
 <p align="center">
-  Choose how each file or folder is managed. Keep active projects at their original paths, review sync conflicts, and free local space after Dropbox uploads a verified archive.
+  Choose how each file or folder is managed. Keep active projects at their original paths, review sync conflicts, and reclaim space after you confirm an archive’s Dropbox upload.
 </p>
 
 <p align="center"><strong>macOS 13 or later · Apple silicon download · Uses the Dropbox desktop app</strong></p>
