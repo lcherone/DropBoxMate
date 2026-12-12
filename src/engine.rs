@@ -1618,6 +1618,22 @@ impl Engine {
             .transpose()?)
     }
 
+    /// Load conflicts once so reconciliation includes records without a live inventory entry.
+    fn recorded_sync_conflicts(&self, id: &str) -> Result<BTreeMap<PathBuf, Conflict>> {
+        let mut query = self
+            .db
+            .prepare("SELECT path,data FROM conflicts WHERE item=?1")?;
+        query
+            .query_map([id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .map(|row| {
+                let (path, data) = row?;
+                Ok((PathBuf::from(path), serde_json::from_str(&data)?))
+            })
+            .collect()
+    }
+
     fn sync(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
@@ -1628,15 +1644,18 @@ impl Engine {
             !remote.is_empty() || baseline.is_empty(),
             "Dropbox destination is unavailable"
         );
+        let conflicts = self.recorded_sync_conflicts(id)?;
         let keys: BTreeSet<_> = local
             .keys()
             .chain(remote.keys())
             .chain(baseline.keys())
+            .chain(conflicts.keys())
             .collect();
         let mut next = baseline.clone();
         let mut prune = Vec::new();
         let mut blocked = BTreeSet::<PathBuf>::new();
         let mut copied = Vec::new();
+        let mut resolved = Vec::new();
         for key in keys {
             if key
                 .ancestors()
@@ -1646,12 +1665,14 @@ impl Engine {
                 continue;
             }
             self.checkpoint()?;
+            let path = key.to_str().context("Unsupported file name")?;
             let (left, right, old) = (local.get(key), remote.get(key), baseline.get(key));
             let a = Self::entry(source, key);
             let b = Self::entry(destination, key);
             let folder = left.is_some_and(|value| value == "directory")
                 || right.is_some_and(|value| value == "directory");
-            if let Some(recorded) = self.sync_conflict(id, key)? {
+            let recorded = conflicts.get(key);
+            if let Some(recorded) = recorded {
                 let matches =
                     left == right && (!folder || subtree(&local, key).eq(subtree(&remote, key)));
                 if !matches {
@@ -1667,10 +1688,9 @@ impl Engine {
                 } else {
                     next.remove(key);
                 }
-                self.db.execute(
-                    "DELETE FROM conflicts WHERE item=?1 AND path=?2",
-                    params![id, key.to_str()],
-                )?;
+                if recorded.is_some() {
+                    resolved.push(path);
+                }
             } else if (left != old && right != old)
                 || (left.is_some()
                     && right.is_some()
@@ -1690,7 +1710,7 @@ impl Engine {
                 };
                 self.db.execute(
                     "INSERT INTO conflicts VALUES (?1,?2,?3)",
-                    params![id, key.to_str(), serde_json::to_string(&conflict)?],
+                    params![id, path, serde_json::to_string(&conflict)?],
                 )?;
             } else {
                 let (from, to, root, digest) = if left != old {
@@ -1727,7 +1747,16 @@ impl Engine {
                 next.remove(&key);
             }
         }
+        let transaction = self.db.unchecked_transaction()?;
         self.baseline(id, &next)?;
+        if !resolved.is_empty() {
+            let mut remove =
+                transaction.prepare("DELETE FROM conflicts WHERE item=?1 AND path=?2")?;
+            for path in resolved {
+                remove.execute(params![id, path])?;
+            }
+        }
+        transaction.commit()?;
         self.record_sync_echoes(id, source, destination, copied);
         Ok(())
     }
@@ -1842,9 +1871,15 @@ impl Engine {
         }
         let transaction = self.db.unchecked_transaction()?;
         self.baseline(id, &inventory)?;
+        let path = path.to_str().context("Unsupported file name")?;
+        let descendants = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}/")
+        };
         transaction.execute(
-            "DELETE FROM conflicts WHERE item=?1 AND path=?2",
-            params![id, path.to_str().context("Unsupported file name")?],
+            "DELETE FROM conflicts WHERE item=?1 AND (path=?2 OR substr(path,1,length(?3))=?3)",
+            params![id, path, descendants],
         )?;
         transaction.commit()?;
         Ok(())

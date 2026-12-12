@@ -458,6 +458,41 @@ def main():
             assert (local_shape / "excluded-link").is_symlink()
             assert not (remote_shape / "excluded-link").is_symlink()
 
+            for name, manual in (("stale-shape", True), ("removed-shape", False)):
+                local_parent = sync / name
+                remote_parent = sync_remote.with_name(name)
+                local_parent.mkdir()
+                put(local_parent / "included", "shared child")
+                job(id_sync)
+                put(local_parent / "conflict", "local child")
+                put(remote_parent / "conflict", "Dropbox child")
+                job(id_sync)
+                recorded, = call(state_a, "conflicts", id=id_sync)
+                assert recorded["path"] == f"{name}/conflict"
+                preserved = Path(recorded["versions"]["preserved"])
+
+                shutil.rmtree(local_parent)
+                if manual:
+                    put(local_parent, "matching replacement")
+                    sibling = f"{name}-sibling"
+                    put(sync / sibling, "local sibling")
+                    put(sync_remote.with_name(sibling), "Dropbox sibling")
+                    job(id_sync)
+                    assert {conflict["path"] for conflict in call(state_a, "conflicts", id=id_sync)} == {
+                        name, f"{name}/conflict", sibling,
+                    }
+                    shutil.rmtree(remote_parent)
+                    put(remote_parent, "matching replacement")
+                    job(id_sync, "resolve", path=name, choice="manual")
+                    sibling_conflict, = call(state_a, "conflicts", id=id_sync)
+                    assert sibling_conflict["path"] == sibling
+                    put(sync_remote.with_name(sibling), "local sibling")
+                else:
+                    shutil.rmtree(remote_parent)
+                job(id_sync)
+                assert not call(state_a, "conflicts", id=id_sync)
+                assert preserved.read_text() == "Dropbox child"
+
             sync_remote.unlink()
             (sync / "dir").mkdir()
             put(sync / "dir/nested", "nested")
