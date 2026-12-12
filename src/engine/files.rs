@@ -715,6 +715,7 @@ pub fn compress(
     stage: &Path,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    let started = super::now();
     let parent = root.parent().context("Source has no parent directory")?;
     let name = root.file_name().context("Source has no file name")?;
     let list = stage.with_extension("entries");
@@ -732,6 +733,19 @@ pub fn compress(
                 root.join(path).display()
             );
         }
+        let observed = fingerprint(metadata);
+        if observed.coarse_change_since(|| started) {
+            let source = if path.as_os_str().is_empty() {
+                root.to_owned()
+            } else {
+                root.join(path)
+            };
+            bail!(
+                "{} changed too recently to verify this compressed backup on this volume. \
+                 Wait a moment and retry.",
+                source.display()
+            );
+        }
         let member = Path::new(".").join(name);
         let member = if path.as_os_str().is_empty() {
             member
@@ -740,7 +754,7 @@ pub fn compress(
         };
         entries.write_all(member.as_os_str().as_bytes())?;
         entries.write_all(b"\0")?;
-        before.insert(path.to_owned(), fingerprint(metadata));
+        before.insert(path.to_owned(), observed);
         Ok(())
     })?;
     drop(entries);
