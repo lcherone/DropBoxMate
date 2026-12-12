@@ -3028,7 +3028,8 @@ impl Engine {
                 (managed.item.mode == Mode::Sync).then_some(destination.as_path());
             let disk_source = source.and_then(files::path_with_disk_spelling);
             let disk_destination = sync_destination.and_then(files::path_with_disk_spelling);
-            let exclusions = Self::exclusions(&managed.item)?;
+            // Let an item's worker report invalid saved rules without interrupting other watches.
+            let exclusions = Self::exclusions(&managed.item).unwrap_or_default();
             let relevant = paths
                 .iter()
                 .filter(|path| {
@@ -4358,6 +4359,13 @@ mod tests {
                 last_run: 0,
             };
             engine.save(&managed)?;
+
+            let mut invalid = managed.clone();
+            invalid.item.id = "invalid".into();
+            invalid.item.source = Some(fixture.join("invalid-source"));
+            invalid.item.destination = "invalid-destination".into();
+            invalid.item.exclusions = vec!["[".into()];
+            engine.save(&invalid)?;
 
             let excluded_local = source.join("temporary/subfolder/deleted.txt");
             let excluded_remote = destination.join("draft.scratch");
