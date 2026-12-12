@@ -384,14 +384,37 @@ pub fn scan(root: &Path, excludes: &GlobSet) -> Result<BTreeMap<PathBuf, String>
 pub fn scan_with_checkpoint(
     root: &Path,
     excludes: &GlobSet,
+    checkpoint: impl FnMut() -> Result<()>,
+) -> Result<BTreeMap<PathBuf, String>> {
+    scan_scoped_with_checkpoint(root, Path::new(""), excludes, checkpoint)
+}
+
+/// Inventory a subtree while applying exclusion patterns from the managed root.
+pub(super) fn scan_scoped_with_checkpoint(
+    root: &Path,
+    prefix: &Path,
+    excludes: &GlobSet,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<BTreeMap<PathBuf, String>> {
     checked(root)?;
     let mut entries = BTreeMap::new();
+    if prefix
+        .ancestors()
+        .any(|path| !path.as_os_str().is_empty() && excludes.is_match(path))
+    {
+        return Ok(entries);
+    }
     visit_tree(root, 0, DirectoryOrder::Native, &mut |entry| {
         let relative = entry.strip_prefix(root)?;
-        if !relative.as_os_str().is_empty() && excludes.is_match(relative) {
-            return Ok(false);
+        if !relative.as_os_str().is_empty() {
+            let excluded = if prefix.as_os_str().is_empty() {
+                excludes.is_match(relative)
+            } else {
+                excludes.is_match(prefix.join(relative))
+            };
+            if excluded {
+                return Ok(false);
+            }
         }
         checkpoint()?;
         let metadata = fs::symlink_metadata(entry)?;

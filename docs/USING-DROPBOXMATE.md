@@ -19,12 +19,21 @@ Use **Review Policy** to check the destination and what DropBoxMate will do. For
 If setup confirms the item was registered and asks you to check **Activity**, look for its first operation there. If no operation was queued, select the item in **Managed Storage** and choose **Run Now**.
 
 - **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. Continuous backups check expired retention even when the source has no new changes. Other schedules check retention when a backup runs.
-- **Two-way Sync** reconciles changes from either location. When both versions change independently, review the conflict and choose a version, preserve both, or resolve it manually.
+- **Two-way Sync** reconciles changes from either location. Deleting a tracked file in one location also removes the unchanged file in the other and saves a copy in Recovery. When both versions change independently, [review the conflict](#resolve-a-two-way-sync-conflict) and choose what to keep.
 - **Linked Storage** verifies a managed copy, then links the original path to it. Clear any exclusion patterns under **Scheduling and file rules** so the managed copy includes every file. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
 - **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Archive policies with exclusions keep the original. After release, **Verify** and **Restore To…** remain available, and automatic runs wait for the local source to reappear. Use the Dropbox controls in Finder to make the archive online-only if desired.
 - **Dropbox Reference** registers an existing Dropbox location. Use **Restore To** to write a verified local copy at a new path.
 
 Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
+
+## Resolve a Two-way Sync conflict
+
+In **Managed Storage**, select the item marked **Conflict**. Find the affected path in the item details and open **Resolve**.
+
+- For conflicting files, **Use Local** or **Use Dropbox** keeps the chosen version at the original path in both locations. When both files exist, **Keep Both** syncs the local version at the original path and leaves the recorded Dropbox version in Recovery. Use **More → Browse Recovery…** to find it.
+- For conflicts involving a folder, first make the affected path match in your original location and the Dropbox copy. Copy or merge the files you want to keep, then choose **Resolve → Resolved Manually** if the conflict is still listed. DropBoxMate checks the files and folders covered by the item’s rules before clearing the conflict.
+
+Review the operation, then choose **Queue Operation** and check the result in **Activity**. If manual resolution fails because the two locations still differ, finish matching them, then open the failed operation and choose **Retry Job**.
 
 ## Use DropBoxMate from Finder
 
@@ -40,7 +49,9 @@ Open DropBoxMate from Applications once so macOS can discover the services. If t
 
 Pending preference edits stay in the current window while you switch pages. Choose **Save Preferences** to apply them or **Revert** to restore the saved values.
 
-Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Settings → Background Service** shows whether login startup is on. Turning it off leaves the current service running. If it needs repair after you move the app, choose **Repair Login Startup** to register the current copy. The menu bar companion provides quick actions and can start at login. Notification delivery requires macOS permission.
+Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Settings → Background Service** shows whether login startup is on. Turning it off leaves the current service running. If it needs repair after you move the app, choose **Repair Login Startup** to register the current copy. The menu bar companion provides quick actions and can start at login.
+
+Choose **Notification Permission…** from the DropBoxMate menu bar icon to check or request macOS permission. The command is **Enable Notifications…** in version 0.4.1. Use **Settings → Notifications → Send operation notifications** in DropBoxMate to control operation alerts.
 
 When an item already has work in progress or queued, **Save Changes** adds the edit to Activity as a **Policy Change**. The edit applies after the earlier work for that item and before its later jobs. You can cancel a queued edit in Activity.
 
@@ -80,6 +91,8 @@ If the source issues are symbolic links you want to keep, choose **Create Compre
 
 Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your files in place. Each result explains what the group contains and shows its count and estimated space on this Mac. An entry can be a file or a folder.
 
+**Review Entries…** and path search were added after version 0.4.1. If you installed that release, follow its [Cleanup instructions](https://github.com/lcherone/DropBoxMate/blob/v0.4.1/docs/USING-DROPBOXMATE.md#review-and-clean-up-storage).
+
 ![Cleanup settings showing what each category contains, which ones are protected, and the selected entries' estimated local size](assets/screenshots/cleanup-review.webp)
 
 - **Excluded files in Dropbox backups** are backup copies that now match an exclusion, such as `target` or `dist`. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy.
@@ -93,7 +106,7 @@ Before moving each batch, DropBoxMate checks entries against the preview and cur
 
 The scan reports how many backup folders it skipped because their managed paths contain symbolic links. DropBoxMate continues checking the other backups.
 
-**Compact Database** reclaims unused pages on this Mac while keeping job history and backup state. Run it when operations are idle.
+When operations are idle, scan Cleanup and choose **Compact Database** above the results. It reclaims unused space in the local database while keeping job history and backup state.
 
 ## Inspect a problem
 

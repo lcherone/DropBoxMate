@@ -161,10 +161,16 @@ struct RecoveryHistorySheet: View {
                 if let scanError {
                     message("Couldn’t read Recovery", detail: scanError)
                 } else if let scan {
-                    if scan.versions.isEmpty {
-                        message("No previous copies found", detail: "")
-                    } else if rows.isEmpty {
-                        message("No matching filenames", detail: "Try another search.")
+                    let notice = scanNotice(scan)
+                    if rows.isEmpty {
+                        if let notice {
+                            message(scan.versions.isEmpty ? "Recovery scan incomplete" : "No matches in scanned versions",
+                                    detail: notice)
+                        } else if scan.versions.isEmpty {
+                            message("No previous copies found", detail: "")
+                        } else {
+                            message("No matching filenames", detail: "Try another search.")
+                        }
                     } else {
                         Table(rows, selection: $selection) {
                             TableColumn("Name") { row in
@@ -182,12 +188,11 @@ struct RecoveryHistorySheet: View {
                                     .help(exact).accessibilityLabel(exact)
                             }.width(min: 152, ideal: 180)
                         }
-                    }
-                    if scan.limited || scan.skipped {
-                        Text(scan.limited ? "This list shows part of the Recovery folder. Open it in Finder to browse the rest."
-                             : "Some version folders were unavailable. Open Recovery in Finder to check them.")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                        if let notice {
+                            Text(notice)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                        }
                     }
                 } else {
                     ProgressView().accessibilityLabel("Reading Recovery versions")
@@ -223,10 +228,21 @@ struct RecoveryHistorySheet: View {
         .task(id: refresh, load)
     }
 
+    /// Explain why the list cannot confirm what is in the entire Recovery folder.
+    private func scanNotice(_ scan: RecoveryContents) -> String? {
+        if scan.limited {
+            return "The scan reached its limit. Open the Recovery folder in Finder to browse all versions."
+        }
+        if scan.skipped {
+            return "Some Recovery folders or copies couldn’t be read. Open the Recovery folder in Finder to check them."
+        }
+        return nil
+    }
+
     /// Present an empty or failed scan state in the list area.
     private func message(_ title: String, detail: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.headline)
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             if !detail.isEmpty { Text(detail).foregroundStyle(.secondary) }
         }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }

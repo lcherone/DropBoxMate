@@ -84,6 +84,22 @@ struct Conflict {
     preserved: PathBuf,
 }
 
+impl Conflict {
+    /// Identify a disagreement involving a folder and a file or a missing entry.
+    fn is_structural(&self) -> bool {
+        self.local.as_deref() == Some("directory") || self.dropbox.as_deref() == Some("directory")
+    }
+
+    /// Require manual reconciliation when a choice would replace or remove a folder.
+    fn check_resolution(&self, choice: &Resolution) -> Result<()> {
+        ensure!(
+            !self.is_structural() || matches!(choice, Resolution::Manual),
+            "This conflict involves a folder. Make both locations match, then choose Resolved Manually."
+        );
+        Ok(())
+    }
+}
+
 type Inventory = BTreeMap<PathBuf, String>;
 
 const DEFAULT_RETENTION_SECONDS: u64 = 30 * 86_400;
@@ -125,6 +141,17 @@ fn now() -> u64 {
 /// Compare paths by exact components.
 fn paths_overlap_exact(first: &Path, second: &Path) -> bool {
     first.starts_with(second) || second.starts_with(first)
+}
+
+/// Restrict a sorted inventory to the selected relative path and its descendants.
+fn subtree<'a>(
+    inventory: &'a Inventory,
+    path: &'a Path,
+) -> impl Iterator<Item = (&'a PathBuf, &'a String)> {
+    use std::ops::Bound::{Included, Unbounded};
+    inventory
+        .range::<Path, _>((Included(path), Unbounded))
+        .take_while(move |(entry, _)| entry.starts_with(path))
 }
 
 fn overlaps(first: &Path, second: &Path) -> bool {
@@ -1128,9 +1155,24 @@ impl Engine {
 
     /// Scan a destination when it exists, or start with an empty inventory.
     fn scan_optional(&self, path: &Path, exclude: &GlobSet) -> Result<Inventory> {
+        self.scan_optional_scoped(path, Path::new(""), exclude)
+    }
+
+    /// Scan an optional subtree using exclusion paths relative to the managed item.
+    fn scan_optional_scoped(
+        &self,
+        path: &Path,
+        prefix: &Path,
+        exclude: &GlobSet,
+    ) -> Result<Inventory> {
         files::checked(path)?;
         match fs::symlink_metadata(path) {
-            Ok(_) => self.scan(path, exclude),
+            Ok(_) => files::scan_scoped_with_checkpoint(
+                path,
+                prefix,
+                exclude,
+                self.periodic_checkpoint(),
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Inventory::new()),
             Err(error) => Err(error.into()),
         }
@@ -1489,6 +1531,21 @@ impl Engine {
         }
     }
 
+    /// Load the versions recorded when a sync conflict was first detected.
+    fn sync_conflict(&self, id: &str, path: &Path) -> Result<Option<Conflict>> {
+        let recorded: Option<String> = self
+            .db
+            .query_row(
+                "SELECT data FROM conflicts WHERE item=?1 AND path=?2",
+                params![id, path.to_str().context("Unsupported file name")?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(recorded
+            .map(|data| serde_json::from_str(&data))
+            .transpose()?)
+    }
+
     fn sync(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
@@ -1520,14 +1577,18 @@ impl Engine {
             let (left, right, old) = (local.get(key), remote.get(key), baseline.get(key));
             let a = Self::entry(source, key);
             let b = Self::entry(destination, key);
-            let recorded: Option<String> = self
-                .db
-                .query_row(
-                    "SELECT data FROM conflicts WHERE item=?1 AND path=?2",
-                    params![id, key.to_str().context("Unsupported file name")?],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let folder = left.is_some_and(|value| value == "directory")
+                || right.is_some_and(|value| value == "directory");
+            if let Some(recorded) = self.sync_conflict(id, key)? {
+                let matches =
+                    left == right && (!folder || subtree(&local, key).eq(subtree(&remote, key)));
+                if !matches {
+                    if folder || recorded.is_structural() {
+                        blocked.insert(key.clone());
+                    }
+                    continue;
+                }
+            }
             if left == right {
                 if let Some(value) = left {
                     next.insert(key.clone(), value.clone());
@@ -1538,22 +1599,13 @@ impl Engine {
                     "DELETE FROM conflicts WHERE item=?1 AND path=?2",
                     params![id, key.to_str()],
                 )?;
-            } else if recorded.is_some() {
-                if left.is_some_and(|value| value == "directory")
-                    || right.is_some_and(|value| value == "directory")
-                {
-                    blocked.insert(key.clone());
-                }
-                continue;
             } else if (left != old && right != old)
                 || (left.is_some()
                     && right.is_some()
                     && left.is_some_and(|value| value == "directory")
                         != right.is_some_and(|value| value == "directory"))
             {
-                if left.is_some_and(|value| value == "directory")
-                    || right.is_some_and(|value| value == "directory")
-                {
+                if folder {
                     blocked.insert(key.clone());
                 }
                 let digest = right.or(left).context("Missing conflicting file")?;
@@ -1653,6 +1705,76 @@ impl Engine {
             self.recover_entry(id, to, old)?;
             self.remove_verified_file(to, old, "File changed before deletion")?;
         }
+        Ok(())
+    }
+
+    /// Resolve a recorded conflict and update its baseline together with its removal.
+    fn resolve_conflict(
+        &self,
+        managed: &Managed,
+        source: &Path,
+        destination: &Path,
+        path: &Path,
+        choice: &Resolution,
+    ) -> Result<()> {
+        if !path.as_os_str().is_empty() {
+            files::relative(path)?;
+        }
+        let id = &managed.item.id;
+        let conflict = self
+            .sync_conflict(id, path)?
+            .context("This sync conflict is no longer recorded.")?;
+        conflict.check_resolution(choice)?;
+        let first = Self::entry(source, path);
+        let second = Self::entry(destination, path);
+        let mut inventory = self.inventory(id)?;
+        inventory.retain(|entry, _| !entry.starts_with(path));
+        if matches!(choice, Resolution::Manual) {
+            let excludes = Self::exclusions(&managed.item)?;
+            let left = self.scan_optional_scoped(&first, path, &excludes)?;
+            let right = self.scan_optional_scoped(&second, path, &excludes)?;
+            ensure!(
+                left == right,
+                "Make the tracked content match in both locations before clearing the conflict."
+            );
+            self.checkpoint()?;
+            inventory.extend(
+                left.into_iter()
+                    .map(|(relative, digest)| (Self::entry(path, &relative), digest)),
+            );
+        } else {
+            let digest = |path: &Path| -> Result<Option<String>> {
+                Ok(self
+                    .scan_optional(path, &GlobSet::empty())?
+                    .remove(Path::new("")))
+            };
+            let (left, right) = (digest(&first)?, digest(&second)?);
+            ensure!(
+                left == conflict.local && right == conflict.dropbox,
+                "A conflicting file changed; reconcile manually"
+            );
+            let next = match choice {
+                Resolution::Local | Resolution::Both => {
+                    self.sync_entry(id, &first, &second, left.as_ref(), right.as_ref())?;
+                    left
+                }
+                Resolution::Dropbox => {
+                    self.sync_entry(id, &second, &first, right.as_ref(), left.as_ref())?;
+                    right
+                }
+                Resolution::Manual => unreachable!(),
+            };
+            if let Some(value) = next {
+                inventory.insert(path.to_owned(), value);
+            }
+        }
+        let transaction = self.db.unchecked_transaction()?;
+        self.baseline(id, &inventory)?;
+        transaction.execute(
+            "DELETE FROM conflicts WHERE item=?1 AND path=?2",
+            params![id, path.to_str().context("Unsupported file name")?],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -2043,7 +2165,17 @@ impl Engine {
             Action::RemapReference { .. } => {
                 "Point this reference at a different existing Dropbox location. Keep both locations in place."
             }
-            Action::Resolve { .. } => "Apply the selected resolution to the recorded conflict.",
+            Action::Resolve { path, choice } => {
+                let conflict = self
+                    .sync_conflict(&managed.item.id, path)?
+                    .context("This sync conflict is no longer recorded.")?;
+                conflict.check_resolution(choice)?;
+                if matches!(choice, Resolution::Manual) {
+                    "Confirm the tracked content matches in both locations and clear the conflict."
+                } else {
+                    "Apply the selected resolution to the recorded conflict."
+                }
+            }
         };
         let estimate = match action {
             Action::Restore { .. } | Action::ConvertReference { .. } => {
@@ -2299,54 +2431,7 @@ impl Engine {
                 self.export()?;
             }
             Action::Resolve { path, choice } => {
-                if !path.as_os_str().is_empty() {
-                    files::relative(&path)?;
-                }
-                let key = path.to_str().context("Unsupported file name")?;
-                let id = &managed.item.id;
-                let raw: String = self.db.query_row(
-                    "SELECT data FROM conflicts WHERE item=?1 AND path=?2",
-                    params![id, key],
-                    |row| row.get(0),
-                )?;
-                let conflict: Conflict = serde_json::from_str(&raw)?;
-                let first = Self::entry(local()?, &path);
-                let second = Self::entry(&destination, &path);
-                let digest = |path: &Path| -> Result<Option<String>> {
-                    Ok(self.scan_optional(path, &GlobSet::empty())?.remove(Path::new("")))
-                };
-                let (left, right) = (digest(&first)?, digest(&second)?);
-                if matches!(choice, Resolution::Manual) {
-                    ensure!(
-                        left == right,
-                        "Finish resolving both versions before clearing the conflict"
-                    );
-                } else {
-                    ensure!(
-                        left == conflict.local && right == conflict.dropbox,
-                        "A conflicting file changed; reconcile manually"
-                    );
-                    match choice {
-                        Resolution::Local | Resolution::Both => {
-                            self.sync_entry(id, &first, &second, left.as_ref(), right.as_ref())?
-                        }
-                        Resolution::Dropbox => {
-                            self.sync_entry(id, &second, &first, right.as_ref(), left.as_ref())?
-                        }
-                        Resolution::Manual => unreachable!(),
-                    }
-                }
-                let mut inventory = self.inventory(id)?;
-                if let Some(value) = digest(&first)? {
-                    inventory.insert(path.clone(), value);
-                } else {
-                    inventory.remove(&path);
-                }
-                self.baseline(id, &inventory)?;
-                self.db.execute(
-                    "DELETE FROM conflicts WHERE item=?1 AND path=?2",
-                    params![id, key],
-                )?;
+                self.resolve_conflict(managed, local()?, &destination, &path, &choice)?;
             }
         }
         Ok(())

@@ -14,6 +14,8 @@ scripts/package.sh
 
 Open `dist/DropBoxMate.dmg` and drag the app to Applications. For a local app bundle without the disk image, use `scripts/package.sh --app-only`. The default signature is ad hoc.
 
+Set `CARGO_TARGET_DIR` to reuse a Rust build directory. The app bundle and disk image still go in this checkout’s `dist/` directory. Packaging builds the Rust helpers and Swift app for the same Mac architecture.
+
 For external distribution, set `DROPBOXMATE_SIGNING_IDENTITY` to a Developer ID identity. Set `DROPBOXMATE_NOTARY_PROFILE` when you intend to submit the release to Apple. GitHub Releases hosts the macOS disk image. This repository has no license file.
 
 ## Publish a release

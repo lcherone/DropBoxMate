@@ -15,7 +15,7 @@ use std::{
         fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -30,7 +30,7 @@ fn serve(
     engine: &mut Engine,
     mut stream: UnixStream,
     cleanup: &mpsc::SyncSender<(Request, UnixStream)>,
-    next_watch: &mut Instant,
+    next_watch: &mut Duration,
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -64,7 +64,7 @@ fn serve(
             let result = engine.request(request);
             if changes_watches && result.is_ok() {
                 // Arm local watches before dispatching a new item's first copy.
-                *next_watch = (*next_watch).min(Instant::now());
+                *next_watch = (*next_watch).min(watch_time()?);
             }
             write_response(&mut stream, result)
         }
@@ -88,6 +88,44 @@ fn write_response(stream: &mut UnixStream, result: Result<serde_json::Value>) ->
     message.push(b'\n');
     stream.write_all(&message)?;
     Ok(())
+}
+
+/// Read a monotonic clock that keeps advancing while this Mac is asleep.
+fn watch_time() -> Result<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime receives a valid, writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut time) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("Could not read the watcher clock");
+    }
+    Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+}
+
+/// Identify staging names without treating user files with the same prefix as temporary.
+fn is_staging_entry(path: &Path) -> bool {
+    let Some(name) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".dropboxmate-"))
+    else {
+        return false;
+    };
+    let is_id = |value| uuid::Uuid::parse_str(value).is_ok();
+    if let Some(id) = name.strip_suffix(".tmp") {
+        return is_id(id);
+    }
+    if let Some(ids) = name.strip_prefix("unlink-") {
+        return ids
+            .split_at_checked(ids.len().saturating_sub(37))
+            .and_then(|(item, suffix)| suffix.strip_prefix('-').map(|stage| (item, stage)))
+            .is_some_and(|(item, stage)| is_id(item) && is_id(stage));
+    }
+    ["archive-", "link-", "original-", "restore-"]
+        .iter()
+        .filter_map(|prefix| name.strip_prefix(prefix))
+        .any(is_id)
 }
 
 type WatchRoots = BTreeMap<PathBuf, (u64, u64)>;
@@ -222,7 +260,7 @@ fn main() -> Result<()> {
     let mut watched = WatchRoots::new();
     let mut watch_coverage = BTreeMap::new();
     let mut events = BTreeSet::<PathBuf>::new();
-    let mut next_watch = Instant::now();
+    let mut next_watch = watch_time()?;
     let mut last_event = Instant::now();
     let mut burst_started = Instant::now();
     let mut next_configuration_review = Instant::now();
@@ -235,8 +273,9 @@ fn main() -> Result<()> {
                 eprintln!("{error:#}");
             }
         }
-        if Instant::now() >= next_watch {
-            if Instant::now().saturating_duration_since(next_watch) > Duration::from_secs(5) {
+        let watch_now = watch_time()?;
+        if watch_now >= next_watch {
+            if watch_now.saturating_sub(next_watch) > Duration::from_secs(5) {
                 events.extend(watched.keys().cloned());
                 schedule_floor = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             }
@@ -309,7 +348,7 @@ fn main() -> Result<()> {
                     .values_mut()
                     .for_each(|covered| *covered = None);
             }
-            next_watch = Instant::now() + Duration::from_secs(2);
+            next_watch = watch_time()? + Duration::from_secs(2);
         }
         for event in rx.try_iter().take(512) {
             match event {
@@ -317,11 +356,12 @@ fn main() -> Result<()> {
                     if event.kind.is_access() {
                         continue;
                     }
-                    events.extend(event.paths.into_iter().filter(|path| {
-                        !path
-                            .file_name()
-                            .is_some_and(|name| name.to_string_lossy().starts_with(".dropboxmate-"))
-                    }));
+                    events.extend(
+                        event
+                            .paths
+                            .into_iter()
+                            .filter(|path| !is_staging_entry(path)),
+                    );
                 }
                 _ => events.extend(watched.keys().cloned()),
             }
@@ -369,5 +409,37 @@ fn main() -> Result<()> {
             workers[index].send(job)?;
         }
         thread::sleep(Duration::from_millis(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keep ignoring transfers while watching ordinary files with a similar name.
+    #[test]
+    fn staging_patterns_preserve_user_filenames() {
+        let item = "3b599a9d-2520-4383-8408-de462e1da29c";
+        let stage = "c506a945-322b-4743-8cbc-bae5baf14bf0";
+        for name in [
+            format!(".dropboxmate-{stage}.tmp"),
+            format!(".dropboxmate-archive-{item}"),
+            format!(".dropboxmate-link-{item}"),
+            format!(".dropboxmate-original-{item}"),
+            format!(".dropboxmate-restore-{stage}"),
+            format!(".dropboxmate-unlink-{item}-{stage}"),
+        ] {
+            assert!(is_staging_entry(Path::new(&name)), "{name}");
+        }
+        for name in [
+            ".dropboxmate-notes".to_owned(),
+            ".dropboxmate-original-draft".to_owned(),
+            ".dropboxmate-unlink-回復".to_owned(),
+            ".dropboxmate-custom.tmp".to_owned(),
+            format!(".dropboxmate-archive-{item}.pdf"),
+            format!(".dropboxmate-unlink-other-{stage}"),
+        ] {
+            assert!(!is_staging_entry(Path::new(&name)), "{name}");
+        }
     }
 }

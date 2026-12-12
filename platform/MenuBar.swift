@@ -177,7 +177,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             }
         }
         menu.addItem(.separator())
-        append("Enable Notifications…", #selector(enableNotifications), to: menu)
+        append("Notification Permission…", #selector(notificationPermission), to: menu)
         append("Close Menu Bar Item", #selector(closeMenu), to: menu)
         statusItem.menu = menu
     }
@@ -316,8 +316,43 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             || !(status?["cloud_confirmed"] is NSNumber)
     }
 
-    @objc private func enableNotifications() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    /// Show the current macOS permission or request it if the user has yet to decide.
+    @objc private func notificationPermission() {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            if settings.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                    if let error {
+                        self?.showPermissionAlert("Couldn’t request notification permission", detail: error.localizedDescription)
+                    } else if !granted {
+                        self?.showNotificationsDisabled()
+                    }
+                }
+            } else if settings.authorizationStatus == .denied {
+                self?.showNotificationsDisabled()
+            } else {
+                self?.showPermissionAlert("macOS allows DropBoxMate notifications",
+                                          detail: "You can choose which DropBoxMate alerts to send in the app’s notification settings.")
+            }
+        }
+    }
+
+    /// Explain how to change a denied permission after macOS has already shown its prompt.
+    private func showNotificationsDisabled() {
+        showPermissionAlert("Notifications are off in macOS",
+                            detail: "In System Settings → Notifications, select DropBoxMate Menu and turn on Allow Notifications.")
+    }
+
+    /// Present permission feedback from the accessory application on the main thread.
+    private func showPermissionAlert(_ title: String, detail: String) {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = detail
+            alert.addButton(withTitle: "OK")
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
     }
 
     @objc private func closeMenu() {
