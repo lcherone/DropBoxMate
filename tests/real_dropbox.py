@@ -663,6 +663,12 @@ def main():
             assert (new_linked / "file").read_text() == "transition bytes"
             assert (root / "Managed/new-transition/file").read_text() == "transition bytes"
             assert (new_archive / "file").read_text() == "transition bytes"
+            job(new_linked_id, "transition", mode="archive")
+            saved_source = new_linked.rename(local / "saved-transition-source")
+            new_linked.symlink_to(root / "Managed/new-transition", target_is_directory=True)
+            job(new_linked_id, "transition", mode="linked")
+            assert new_linked.readlink() == root / "Managed/new-transition"
+            assert (saved_source / "file").read_text() == "transition bytes"
             print("PASS transition rejects registered overlaps and incompatible destinations before changing sources", flush=True)
 
             archive = directory("archive")

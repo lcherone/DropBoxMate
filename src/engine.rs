@@ -610,9 +610,17 @@ impl Engine {
             last_run: managed.last_run,
         };
         let (source, target) = self.paths(&proposal)?;
-        let managed_link = (previous == Mode::Linked).then_some(current_destination);
+        let managed_link = if previous == Mode::Linked {
+            Some(current_destination)
+        } else {
+            (mode == Mode::Linked).then_some(target.as_path())
+        };
         self.validate_paths(&proposal, source.as_deref(), &target, managed_link)?;
-        if target != current_destination && let Some(source) = source.as_deref() {
+        if target != current_destination
+            && let Some(source) = source.as_deref()
+            && !(mode == Mode::Linked
+                && fs::read_link(source).ok().as_deref() == Some(target.as_path()))
+        {
             let copy_source = if previous == Mode::Linked
                 || managed.missing_archive_original(Some(source))
             {
