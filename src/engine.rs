@@ -1371,6 +1371,7 @@ impl Engine {
         current: &Inventory,
     ) -> Result<()> {
         let mut bytes = 0_u64;
+        let mut copied_files = 0_usize;
         let mut linked = BTreeMap::<(u64, u64), (PathBuf, String)>::new();
         let mut last_update = std::time::Instant::now();
         if let Some(job) = self.active.get() {
@@ -1418,13 +1419,14 @@ impl Engine {
                     if let Some(job) = self
                         .active
                         .get()
-                        .filter(|_| index < 100 || index + 1 == entries.len())
+                        .filter(|_| copied_files < 100 || index + 1 == entries.len())
                     {
                         self.db.execute(
                             "INSERT OR REPLACE INTO job_files VALUES (?1,?2,?3,?4)",
                             params![job, index, from.to_string_lossy(), size],
                         )?;
                     }
+                    copied_files += 1;
                 }
             }
             if let Some(metadata) = metadata.filter(|meta| meta.nlink() > 1) {

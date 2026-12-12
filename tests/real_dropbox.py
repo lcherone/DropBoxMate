@@ -932,6 +932,12 @@ def main():
             assert subprocess.check_output(["/usr/bin/xattr", "-p", "local.dropboxmate.test", volume_copy / "hard-link-original"]).strip() == b"extended attribute"
             assert (volume_copy / "hard-link-original").stat().st_ino == (volume_copy / "hard-link-sibling").stat().st_ino
             assert volume_job["total_bytes"] >= 256 * 1024 * 1024
+            late_file = volume / "group-15/file-511"
+            put(late_file, "new late entry")
+            changed_volume = job(volume_id)
+            assert call(state_a, "job_details", job=changed_volume["id"]) == [
+                {"path": str(late_file), "bytes": len("new late entry")}
+            ]
             volume_record = next(row for row in call(state_a, "list") if row["item"]["id"] == volume_id)
             definition = volume_record["item"]
             definition["name"] = "Volume policy edited"
