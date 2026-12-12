@@ -693,6 +693,7 @@ fn existing_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 mod tests {
     use super::super::Environment;
     use super::*;
+    use std::os::unix::fs::symlink;
 
     /// Only a protected copy in the selected version can keep that version out of Cleanup.
     #[test]
@@ -704,14 +705,15 @@ mod tests {
         ]);
         assert!(has_conflict_copy(&conflicts, Path::new("/Recovery/item/a")));
         assert!(has_conflict_copy(&conflicts, Path::new("/Recovery/item/b")));
-        assert!(!has_conflict_copy(&conflicts, Path::new("/Recovery/item/a-h")));
+        assert!(!has_conflict_copy(
+            &conflicts,
+            Path::new("/Recovery/item/a-h")
+        ));
         assert!(!has_conflict_copy(
             &conflicts,
             Path::new("/Recovery/item/b/deep")
         ));
     }
-    use std::os::unix::fs::symlink;
-
     /// An ambiguous review remains unusable after the timestamp interval passes.
     #[test]
     fn cleanup_rejects_a_review_with_recent_whole_second_changes() -> Result<()> {

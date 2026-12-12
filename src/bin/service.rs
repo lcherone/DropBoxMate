@@ -448,7 +448,11 @@ mod tests {
             serve(&mut engine, stream, &cleanup, &mut next_watch)?;
             let response = sender.join().expect("request sender panicked")?;
             assert!(response.data.is_null());
-            assert!(response.error.is_some_and(|error| error.contains("size limit")));
+            assert!(
+                response
+                    .error
+                    .is_some_and(|error| error.contains("size limit"))
+            );
             Ok(())
         })();
         fs::remove_dir_all(state)?;

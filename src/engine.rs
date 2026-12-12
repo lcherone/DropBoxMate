@@ -640,13 +640,12 @@ impl Engine {
             && !(mode == Mode::Linked
                 && fs::read_link(source).ok().as_deref() == Some(target.as_path()))
         {
-            let copy_source = if previous == Mode::Linked
-                || managed.missing_archive_original(Some(source))
-            {
-                current_destination
-            } else {
-                source
-            };
+            let copy_source =
+                if previous == Mode::Linked || managed.missing_archive_original(Some(source)) {
+                    current_destination
+                } else {
+                    source
+                };
             Self::check_transition_target(copy_source, &target)?;
         }
         Ok((proposal, target))
@@ -664,8 +663,16 @@ impl Engine {
             source_metadata.is_dir() == target_metadata.is_dir(),
             "The new Dropbox location at {} contains a {} where the source contains a {}. Move that Dropbox copy to a safe location in Finder before retrying.",
             target.display(),
-            if target_metadata.is_dir() { "folder" } else { "file" },
-            if source_metadata.is_dir() { "folder" } else { "file" }
+            if target_metadata.is_dir() {
+                "folder"
+            } else {
+                "file"
+            },
+            if source_metadata.is_dir() {
+                "folder"
+            } else {
+                "file"
+            }
         );
         Ok(())
     }
@@ -2686,7 +2693,9 @@ impl Engine {
             Action::ConvertReference { .. } => {
                 "Restore a verified local copy and register a managed destination. Retain the existing Dropbox content."
             }
-            Action::RemapReference { destination: target } => {
+            Action::RemapReference {
+                destination: target,
+            } => {
                 reference_target = Some(self.review_reference_remap(managed, target)?);
                 "Point this reference at a different existing Dropbox location. Keep both locations in place."
             }
