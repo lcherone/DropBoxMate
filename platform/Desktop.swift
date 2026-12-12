@@ -2503,8 +2503,8 @@ private struct SettingsWorkspace<Actions: View>: View {
     }
 
     /// Keep raw input visible until validation succeeds.
-    private func numeric(_ input: Binding<String?>, key: String, fallback: Int) -> Binding<String> {
-        Binding { input.wrappedValue ?? String(value[key] as? Int ?? fallback) }
+    private func numeric(_ input: Binding<String?>, key: String, fallback: UInt64) -> Binding<String> {
+        Binding { input.wrappedValue ?? String(value[key] as? UInt64 ?? fallback) }
             set: { input.wrappedValue = $0 }
     }
 
@@ -2513,7 +2513,11 @@ private struct SettingsWorkspace<Actions: View>: View {
     private var retentionText: Binding<String> { numeric($edits.retention, key: "default_retention_days", fallback: 30) }
     private var pacingIssue: String? { UInt64(pacingText.wrappedValue) == nil ? "Enter zero or a positive whole number." : nil }
     private var reserveIssue: String? { UInt64(reserveText.wrappedValue) == nil ? "Enter zero or a positive whole number." : nil }
-    private var retentionIssue: String? { !(1...36500).contains(Int(retentionText.wrappedValue) ?? 0) ? "Enter between 1 and 36,500 days." : nil }
+    private var retentionIssue: String? { !(1...36500).contains(UInt64(retentionText.wrappedValue) ?? 0) ? "Enter between 1 and 36,500 days." : nil }
+    private var invalidEdits: Bool {
+        (edits.pacing != nil && pacingIssue != nil) || (edits.reserve != nil && reserveIssue != nil) ||
+            (edits.retention != nil && retentionIssue != nil)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -2559,7 +2563,7 @@ private struct SettingsWorkspace<Actions: View>: View {
                         if edits.saved && !edits.modified { Label("Saved", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
                         Button("Save Preferences", action: commit).buttonStyle(BrandPrimaryButton())
                             .keyboardShortcut(.defaultAction)
-                            .disabled(!available || !edits.modified || edits.saving || pacingIssue != nil || reserveIssue != nil || retentionIssue != nil)
+                            .disabled(!available || !edits.modified || edits.saving || invalidEdits)
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2615,12 +2619,11 @@ private struct SettingsWorkspace<Actions: View>: View {
 
     /// Send only validated values to the service.
     private func commit() {
-        guard let speed = UInt64(pacingText.wrappedValue), let space = UInt64(reserveText.wrappedValue),
-              let retention = Int(retentionText.wrappedValue), (1...36500).contains(retention) else { return }
+        guard !invalidEdits else { return }
         var value = self.value
-        value["transfer_mib_per_second"] = speed
-        value["minimum_free_mib"] = space
-        value["default_retention_days"] = retention
+        if let input = edits.pacing, let speed = UInt64(input) { value["transfer_mib_per_second"] = speed }
+        if let input = edits.reserve, let space = UInt64(input) { value["minimum_free_mib"] = space }
+        if let input = edits.retention, let retention = UInt64(input) { value["default_retention_days"] = retention }
         if let exclusionInput = edits.exclusionInput {
             value["default_exclusions"] = exclusionInput.components(separatedBy: ",")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
