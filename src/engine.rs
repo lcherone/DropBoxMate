@@ -1180,12 +1180,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Poll job control during traversal or hashing without a database query for every entry.
+    /// Poll usual job controls without querying the database for each entry.
     fn periodic_checkpoint(&self) -> impl FnMut() -> Result<()> + '_ {
+        Self::periodic_check(|| self.checkpoint())
+    }
+
+    /// Bound the delay between control checks while avoiding a query for each entry.
+    fn periodic_check(mut check: impl FnMut() -> Result<()>) -> impl FnMut() -> Result<()> {
         let mut next_check = Instant::now();
         move || {
             if Instant::now() >= next_check {
-                self.checkpoint()?;
+                check()?;
                 next_check = Instant::now() + Duration::from_millis(150);
             }
             Ok(())
@@ -1349,18 +1354,30 @@ impl Engine {
         Ok(())
     }
 
+    /// Read an active job's state and stop before another filesystem operation if cancelled.
+    fn checked_job_state(&self, job: i64) -> Result<String> {
+        let state: String = self
+            .db
+            .query_row("SELECT state FROM jobs WHERE id=?1", [job], |row| row.get(0))?;
+        ensure!(
+            state != "cancelling",
+            "Cancelled between filesystem operations"
+        );
+        Ok(state)
+    }
+
+    /// Check cancellation without waiting on pause during the final release check.
+    fn check_cancellation(&self) -> Result<()> {
+        if let Some(job) = self.active.get() {
+            self.checked_job_state(job)?;
+        }
+        Ok(())
+    }
+
     fn checkpoint(&self) -> Result<()> {
         if let Some(job) = self.active.get() {
             loop {
-                let state: String =
-                    self.db
-                        .query_row("SELECT state FROM jobs WHERE id=?1", [job], |row| {
-                            row.get(0)
-                        })?;
-                ensure!(
-                    state != "cancelling",
-                    "Cancelled between filesystem operations"
-                );
+                let state = self.checked_job_state(job)?;
                 if !self.get::<bool>("paused")?.unwrap_or(false) && !self.battery_pause()? {
                     if state == "paused" {
                         self.db.execute(
@@ -2266,11 +2283,45 @@ impl Engine {
         Ok(())
     }
 
+    /// Recheck both verified locations before the final deletion without another pause wait.
+    fn verify_release_inputs(
+        &self,
+        (dropbox_path, dropbox): (&Path, &files::VerifiedInventory),
+        original: Option<(&Path, &files::VerifiedInventory)>,
+    ) -> Result<()> {
+        self.checkpoint()?;
+        let mut cancel = Self::periodic_check(|| self.check_cancellation());
+        dropbox
+            .confirm(dropbox_path, &mut cancel)
+            .context("The Dropbox copy changed during release.")?;
+        if let Some((path, verification)) = original {
+            verification
+                .confirm(path, &mut cancel)
+                .context("The original changed during release.")?;
+        }
+        self.check_cancellation()
+    }
+
     /// Release the original only after recording the exact inventory approved by the user.
     fn release_archive(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let retained = source.with_file_name(format!(".dropboxmate-archive-{}", managed.item.id));
         let id = &managed.item.id;
-        let remote = self.scan(destination, &GlobSet::empty())?;
+        let excludes = GlobSet::empty();
+        let remote = self.scan(destination, &excludes)?;
+        let verify_remote = |approved: &Inventory,
+                             original: Option<&files::VerifiedInventory>|
+         -> Result<()> {
+            self.checkpoint()?;
+            let archive = files::scan_verified(destination, self.periodic_checkpoint())?;
+            ensure!(
+                &archive.contents == approved,
+                "The Dropbox archive changed during release. Archive it again and confirm the upload before retrying."
+            );
+            self.verify_release_inputs(
+                (destination, &archive),
+                original.map(|verification| (retained.as_path(), verification)),
+            )
+        };
         let approval: Option<String> = self
             .db
             .query_row(
@@ -2279,12 +2330,12 @@ impl Engine {
                 |row| row.get(0),
             )
             .optional()?;
-        if source.exists() {
+        let has_staged_original = if source.exists() {
             ensure!(
                 !retained.exists(),
                 "An earlier archive is retained for recovery"
             );
-            let entries = self.scan(source, &GlobSet::empty())?;
+            let entries = self.scan(source, &excludes)?;
             ensure!(remote == entries, "Archive differs from original");
             self.checkpoint()?;
             self.db.execute(
@@ -2292,14 +2343,25 @@ impl Engine {
                 params![id, serde_json::to_string(&entries)?],
             )?;
             files::publish_new(source, &retained)?;
-            let verified = self.scan(&retained, &GlobSet::empty()).and_then(|current| {
-                ensure!(current == entries, "Original changed while preparing release");
-                self.checkpoint()
-            });
+            let verified =
+                files::scan_verified(&retained, self.periodic_checkpoint()).and_then(|current| {
+                    ensure!(
+                        current.contents == entries,
+                        "Original changed while preparing release"
+                    );
+                    verify_remote(&entries, Some(&current))
+                });
             if let Err(error) = verified {
-                files::publish_new(&retained, source)?;
+                files::publish_new(&retained, source).with_context(|| {
+                    format!(
+                        "Could not return the original from {} to {}",
+                        retained.display(),
+                        source.display()
+                    )
+                })?;
                 return Err(error);
             }
+            true
         } else {
             let approved: Inventory = serde_json::from_str(
                 &approval
@@ -2309,20 +2371,42 @@ impl Engine {
                 remote == approved,
                 "Dropbox changed since the archive release was approved"
             );
-            if retained.exists() {
+            let original = retained
+                .exists()
+                .then(|| files::scan_verified(&retained, self.periodic_checkpoint()))
+                .transpose()?;
+            if let Some(original) = &original {
                 ensure!(
-                    self.scan(&retained, &GlobSet::empty())?
+                    original
+                        .contents
                         .iter()
                         .all(|(path, digest)| approved.get(path) == Some(digest)),
                     "Interrupted release retained files that differ from the approved archive"
                 );
             }
-            self.checkpoint()?;
-        }
-        if retained.is_dir() {
-            fs::remove_dir_all(retained)?;
-        } else if retained.exists() {
-            fs::remove_file(retained)?;
+            verify_remote(&approved, original.as_ref()).with_context(|| {
+                format!(
+                    "Could not finish the interrupted release. Check {} for the staged original.",
+                    retained.display()
+                )
+            })?;
+            original.is_some()
+        };
+        if has_staged_original {
+            if retained.is_dir() {
+                fs::remove_dir_all(retained)?;
+            } else {
+                fs::remove_file(retained)?;
+            }
+        } else {
+            match fs::symlink_metadata(&retained) {
+                Ok(_) => anyhow::bail!(
+                    "An unexpected entry appeared at {} during release and was kept.",
+                    retained.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         self.db.execute(
             "INSERT OR REPLACE INTO archive_state VALUES (?1,?2,?3)",
@@ -2611,12 +2695,13 @@ impl Engine {
                 );
                 let retained =
                     source.with_file_name(format!(".dropboxmate-original-{}", managed.item.id));
-                let exclude = GlobSet::empty();
+                let original = files::scan_verified(&retained, self.periodic_checkpoint())?;
+                let archive = files::scan_verified(&destination, self.periodic_checkpoint())?;
                 ensure!(
-                    self.scan(&retained, &exclude)? == self.scan(&destination, &exclude)?,
+                    original.contents == archive.contents,
                     "The retained original differs from Dropbox. Review both versions before releasing it."
                 );
-                self.checkpoint()?;
+                self.verify_release_inputs((&destination, &archive), Some((&retained, &original)))?;
                 if retained.is_dir() {
                     fs::remove_dir_all(retained)?;
                 } else {
