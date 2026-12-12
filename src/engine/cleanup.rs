@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 const TRASH_CATEGORIES: [&str; 3] = ["excluded_backup", "excluded_recovery", "untracked"];
 const PREVIEW_PAGE_SIZE: usize = 64;
+const RECENT_COARSE_PREFIX: &str = "recent-coarse:";
 
 /// Coverage of candidates that could not be inspected in a Cleanup scan.
 #[derive(Default)]
@@ -531,11 +532,20 @@ struct CleanupGroup {
 
 /// Verify that a scanned entry and its descendants still match the reviewed metadata.
 fn checked_selection(path: &Path, expected: &str) -> Result<PathBuf> {
+    let recent_change = "This entry contains a file that changed too recently to verify on this volume. Scan again before moving it to Trash.";
+    ensure!(
+        !expected.starts_with(RECENT_COARSE_PREFIX),
+        "{recent_change}"
+    );
     let path = files::checked(path)?;
     let inventory = cleanup_inventory(&path)?;
     ensure!(
         !inventory.incomplete,
         "This entry contains online-only folders. Make them available and scan again."
+    );
+    ensure!(
+        !inventory.identity.starts_with(RECENT_COARSE_PREFIX),
+        "{recent_change}"
     );
     ensure!(
         inventory.identity == expected,
@@ -609,16 +619,25 @@ struct CleanupInventory {
 fn cleanup_inventory(path: &Path) -> Result<CleanupInventory> {
     let mut bytes = 0_u64;
     let mut incomplete = false;
+    let mut changed_in_scan_second = false;
+    let started = super::now();
     let mut identity = [0; blake3::OUT_LEN];
     files::visit_metadata_tree(path, files::DirectoryOrder::Native, |entry, metadata| {
         let is_offline = offline(metadata);
         let skip = metadata.is_dir() && is_offline;
         incomplete |= skip;
         bytes = bytes.saturating_add(metadata.blocks().saturating_mul(512));
+        // A later write in the same filesystem second could leave all timestamps unchanged.
+        changed_in_scan_second |= metadata.is_file()
+            && metadata.ctime_nsec() == 0
+            && u64::try_from(metadata.ctime()).is_ok_and(|changed| changed >= started);
 
         let mut revision = blake3::Hasher::new();
         revision.update(&metadata.dev().to_le_bytes());
         revision.update(&metadata.ino().to_le_bytes());
+        revision.update(&metadata.len().to_le_bytes());
+        revision.update(&metadata.mtime().to_le_bytes());
+        revision.update(&metadata.mtime_nsec().to_le_bytes());
         revision.update(&metadata.ctime().to_le_bytes());
         revision.update(&metadata.ctime_nsec().to_le_bytes());
         revision.update(&[u8::from(is_offline)]);
@@ -629,8 +648,13 @@ fn cleanup_inventory(path: &Path) -> Result<CleanupInventory> {
         }
         Ok(!skip)
     })?;
+    let digest = blake3::Hash::from_bytes(identity).to_hex();
     Ok(CleanupInventory {
-        identity: blake3::Hash::from_bytes(identity).to_hex().to_string(),
+        identity: if changed_in_scan_second {
+            format!("{RECENT_COARSE_PREFIX}{digest}")
+        } else {
+            digest.to_string()
+        },
         bytes,
         incomplete,
     })
@@ -655,6 +679,32 @@ fn existing_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    /// An ambiguous review remains unusable after the timestamp interval passes.
+    #[test]
+    fn cleanup_rejects_a_review_with_recent_whole_second_changes() -> Result<()> {
+        let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let temp = files::system_alias(&temp);
+        fs::create_dir(&temp)?;
+        let result = (|| -> Result<()> {
+            let file = temp.join("candidate");
+            fs::write(&file, b"unchanged bytes")?;
+            let current = cleanup_inventory(&file)?.identity;
+            let previous = format!(
+                "{RECENT_COARSE_PREFIX}{}",
+                current.trim_start_matches(RECENT_COARSE_PREFIX)
+            );
+            let error = checked_selection(&file, &previous).unwrap_err();
+            assert!(error.to_string().contains("changed too recently"));
+            assert_eq!(fs::read(&file)?, b"unchanged bytes");
+            fs::remove_file(&file)?;
+            let no_rewalk = checked_selection(&file, &previous).unwrap_err();
+            assert_eq!(no_rewalk.to_string(), error.to_string());
+            Ok(())
+        })();
+        fs::remove_dir_all(temp)?;
+        result
+    }
 
     /// Page over one exact full group without borrowing adjacent categories or reopening its paths.
     #[test]
