@@ -17,7 +17,7 @@
   <a href="docs/USING-DROPBOXMATE.md">User guide</a>
 </p>
 
-![DropBoxMate policy chooser for a folder, with Backup selected and options for Two-way Sync, Linked Storage and Cloud Archive](docs/assets/screenshots/backup-policy.webp)
+![Managed Storage showing four sample projects and the actions available for a selected Backup](docs/assets/screenshots/managed-storage.webp)
 
 ## Choose how each folder is managed
 
@@ -41,12 +41,12 @@ The download is ad hoc signed and has no Apple notarisation. If macOS blocks the
 
 ## Watch a backup
 
-Pick a folder and choose **Backup**. Select **Review Policy**, then **Add and Check Source**. When the check passes, choose **Queue Operation** and look for **Completed** in **Activity**.
+Pick a folder and choose **Backup**. Select **Review Policy**, then **Add and Check Source**. When the check passes, choose **Queue Operation**. Open **Activity** and check that the backup has **Completed**.
 
 <details>
 <summary>Play the backup walkthrough</summary>
 
-![DropBoxMate showing Backup selection, both confirmations and the completed backup in Activity](docs/assets/demos/backup-walkthrough.gif)
+![DropBoxMate choosing a Backup policy for Studio Assets, reviewing it, confirming the queue and showing the completed run in Activity](docs/assets/demos/backup-walkthrough.gif)
 
 </details>
 
