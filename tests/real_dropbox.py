@@ -604,6 +604,67 @@ def main():
             assert not os.path.lexists(link_remove) and (root / "Managed/link-remove/file").exists()
             print("PASS linked storage, retained-copy release, link removal and verified reversal", flush=True)
 
+            linked_transition = directory("linked-transition")
+            put(linked_transition / "file", "linked original")
+            linked_transition_id = add("linked-transition", "linked", linked_transition, destination="transition")
+            job(linked_transition_id)
+            linked_target = root / "Managed/transition"
+            archive_transition = directory("archive-transition")
+            put(archive_transition / "file", "archived original")
+            archive_transition_id = add("archive-transition", "archive", archive_transition, destination="transition")
+            job(archive_transition_id)
+            archive_target = root / "Archives/transition"
+
+            def rejected_transition(identifier, mode, overlapping_item):
+                """Check both the preview and a queued request without a preview."""
+                action = {"kind": "transition", "mode": mode}
+                message = f"Overlaps managed item {overlapping_item}"
+                assert message in call(state_a, "plan", ok=False, id=identifier, action=action)
+                queued = call(state_a, "queue", id=identifier, action=action)
+                assert message in finished_job(queued, "failed")["error"]
+
+            rejected_transition(linked_transition_id, "archive", "archive-transition")
+            assert linked_transition.readlink() == linked_target
+            job(linked_transition_id)
+            job(archive_transition_id, "commit_archive", cloud_confirmed=True)
+            rejected_transition(archive_transition_id, "backup", "linked-transition")
+            assert not archive_transition.exists()
+            assert (linked_target / "file").read_text() == "linked original"
+            assert (archive_target / "file").read_text() == "archived original"
+            modes = {row["item"]["id"]: row["item"]["mode"] for row in call(state_a, "list")}
+            assert modes[linked_transition_id] == "linked"
+            assert modes[archive_transition_id] == "archive"
+
+            new_linked = directory("new-transition")
+            put(new_linked / "file", "transition bytes")
+            new_linked_id = add("new-transition", "linked", new_linked)
+            job(new_linked_id)
+            new_archive = root / "Archives/new-transition"
+            action = {"kind": "transition", "mode": "archive"}
+            plan = call(state_a, "plan", id=new_linked_id, action=action)
+            assert Path(plan["destination"]) == new_archive
+            put(new_archive, "unregistered Dropbox file")
+            message = f"{new_archive} contains a file where the source contains a folder"
+            assert message in call(state_a, "plan", ok=False, id=new_linked_id, action=action)
+            queued = call(state_a, "queue", id=new_linked_id, action=action)
+            assert message in finished_job(queued, "failed")["error"]
+            assert new_linked.readlink() == root / "Managed/new-transition"
+            saved_occupant = new_archive.rename(local / "saved-transition-occupant")
+            assert saved_occupant.read_text() == "unregistered Dropbox file"
+            new_archive.mkdir()
+            job(new_linked_id, "transition", mode="archive")
+            assert not new_linked.is_symlink()
+            assert (new_linked / "file").read_text() == "transition bytes"
+            assert (root / "Managed/new-transition/file").read_text() == "transition bytes"
+            assert (new_archive / "file").read_text() == "transition bytes"
+            plan = call(state_a, "plan", id=new_linked_id, action={"kind": "transition", "mode": "backup"})
+            assert Path(plan["destination"]) == root / "Managed/new-transition"
+            job(new_linked_id, "transition", mode="backup")
+            assert (new_linked / "file").read_text() == "transition bytes"
+            assert (root / "Managed/new-transition/file").read_text() == "transition bytes"
+            assert (new_archive / "file").read_text() == "transition bytes"
+            print("PASS transition rejects registered overlaps and incompatible destinations before changing sources", flush=True)
+
             archive = directory("archive")
             put(archive / "record", "archive")
             id_archive = add("archive", "archive", archive)
@@ -618,6 +679,8 @@ def main():
             assert not archive.exists()
             job(id_archive, "commit_archive", cloud_confirmed=True)
             assert not archive.exists()
+            plan = call(state_a, "plan", id=id_archive, action={"kind": "transition", "mode": "backup"})
+            assert Path(plan["destination"]) == root / "Managed/archive"
             job(id_archive, "transition", mode="backup")
             assert (archive / "record").read_text() == "changed"
             partial = directory("partial-archive")

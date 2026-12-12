@@ -533,20 +533,32 @@ impl Engine {
     }
 
     fn validate(&self, candidate: &Managed) -> Result<()> {
+        let (source, destination) = self.paths(candidate)?;
+        let managed_link = (candidate.item.mode == Mode::Linked).then_some(destination.as_path());
+        self.validate_paths(candidate, source.as_deref(), &destination, managed_link)
+    }
+
+    /// Validate a policy while allowing its expected managed link at the local path.
+    fn validate_paths(
+        &self,
+        candidate: &Managed,
+        source: Option<&Path>,
+        destination: &Path,
+        managed_link: Option<&Path>,
+    ) -> Result<()> {
         Uuid::parse_str(&candidate.item.id)?;
         ensure!(!candidate.item.name.trim().is_empty(), "Enter an item name");
-        let (source, dest) = self.paths(candidate)?;
         if candidate.item.mode != Mode::Reference && candidate.enabled {
-            let source = source.as_ref().context("Choose a local source")?;
-            if candidate.item.mode != Mode::Linked
-                || fs::read_link(source).ok().as_ref() != Some(&dest)
+            let source = source.context("Choose a local source")?;
+            if managed_link
+                .is_none_or(|expected| fs::read_link(source).ok().as_deref() != Some(expected))
             {
                 files::checked(source)?;
             }
         }
         if candidate.item.mode == Mode::Reference {
             ensure!(
-                !storage_paths_overlap(&dest, &self.root()?.join(".dropboxmate")),
+                !storage_paths_overlap(destination, &self.root()?.join(".dropboxmate")),
                 "Configuration is reserved"
             );
         }
@@ -565,15 +577,69 @@ impl Engine {
         {
             let (other_source, other_dest) = self.paths(&other)?;
             ensure!(
-                !storage_paths_overlap(&dest, &other_dest)
+                !storage_paths_overlap(destination, &other_dest)
                     && !source
-                        .as_ref()
-                        .zip(other_source.as_ref())
+                        .zip(other_source.as_deref())
                         .is_some_and(|(left, right)| storage_paths_overlap(left, right)),
                 "Overlaps managed item {}",
                 other.item.name
             );
         }
+        Ok(())
+    }
+
+    /// Validate a proposed storage mode before restoring or replacing the original path.
+    fn review_transition(
+        &self,
+        managed: &Managed,
+        mode: Mode,
+        current_destination: &Path,
+    ) -> Result<(Managed, PathBuf)> {
+        let previous = managed.item.mode;
+        ensure!(
+            previous != mode && mode != Mode::Reference && previous != Mode::Reference,
+            "Use a local restore and register it to convert an existing Dropbox reference"
+        );
+        let mut item = managed.item.clone();
+        item.mode = mode;
+        let proposal = Managed {
+            item,
+            enabled: managed.enabled,
+            awaiting_review: managed.awaiting_review,
+            source_override: managed.source_override.clone(),
+            last_run: managed.last_run,
+        };
+        let (source, target) = self.paths(&proposal)?;
+        let managed_link = (previous == Mode::Linked).then_some(current_destination);
+        self.validate_paths(&proposal, source.as_deref(), &target, managed_link)?;
+        if target != current_destination && let Some(source) = source.as_deref() {
+            let copy_source = if previous == Mode::Linked
+                || managed.missing_archive_original(Some(source))
+            {
+                current_destination
+            } else {
+                source
+            };
+            Self::check_transition_target(copy_source, &target)?;
+        }
+        Ok((proposal, target))
+    }
+
+    /// Detect a file and folder collision before preparing the original for transition.
+    fn check_transition_target(source: &Path, target: &Path) -> Result<()> {
+        let target_metadata = match fs::symlink_metadata(target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let source_metadata = fs::symlink_metadata(source)?;
+        ensure!(
+            source_metadata.is_dir() == target_metadata.is_dir(),
+            "The new Dropbox location at {} contains a {} where the source contains a {}. Move that Dropbox copy to a safe location in Finder before retrying.",
+            target.display(),
+            if target_metadata.is_dir() { "folder" } else { "file" },
+            if source_metadata.is_dir() { "folder" } else { "file" }
+        );
         Ok(())
     }
 
@@ -2515,7 +2581,7 @@ impl Engine {
     }
 
     fn plan(&self, managed: &Managed, action: &Action) -> Result<Value> {
-        let (source, destination) = self.paths(managed)?;
+        let (source, mut destination) = self.paths(managed)?;
         let effects = match action {
             Action::Reconcile => match managed.item.mode {
                 Mode::Backup => {
@@ -2569,7 +2635,8 @@ impl Engine {
                 }
                 _ => "Remove the registration. Keep the local and Dropbox files.",
             },
-            Action::Transition { .. } => {
+            Action::Transition { mode } => {
+                (_, destination) = self.review_transition(managed, *mode, &destination)?;
                 "Prepare the new storage location and retain the previous Dropbox copy."
             }
             Action::ConvertReference { .. } => {
@@ -2747,20 +2814,8 @@ impl Engine {
             }
             Action::Transition { mode } => {
                 let previous = managed.item.mode;
-                ensure!(
-                    previous != mode && mode != Mode::Reference && previous != Mode::Reference,
-                    "Use a local restore and register it to convert an existing Dropbox reference"
-                );
                 let source = local()?;
-                let mut proposal = Managed {
-                    item: managed.item.clone(),
-                    enabled: managed.enabled,
-                    awaiting_review: managed.awaiting_review,
-                    source_override: managed.source_override.clone(),
-                    last_run: managed.last_run,
-                };
-                proposal.item.mode = mode;
-                let (_, target) = self.paths(&proposal)?;
+                let (mut proposal, target) = self.review_transition(managed, mode, &destination)?;
                 self.ensure_current_revision()?;
                 if previous == Mode::Linked {
                     self.unlink(&managed.item.id, source, &destination)?;
@@ -2768,22 +2823,20 @@ impl Engine {
                 if previous == Mode::Archive && !source.exists() {
                     self.restore(&destination, source)?;
                 }
-                managed.item.mode = mode;
-                self.validate(managed)?;
                 if target != destination {
-                    self.baseline(&managed.item.id, &Inventory::new())?;
+                    self.baseline(&proposal.item.id, &Inventory::new())?;
                 }
                 match mode {
-                    Mode::Linked => self.link(managed, source, &target)?,
-                    Mode::Backup | Mode::Archive => self.backup(managed, source, &target)?,
+                    Mode::Linked => self.link(&proposal, source, &target)?,
+                    Mode::Backup | Mode::Archive => self.backup(&proposal, source, &target)?,
                     Mode::Sync => {
-                        self.baseline(&managed.item.id, &Inventory::new())?;
-                        self.sync(managed, source, &target)?;
+                        self.baseline(&proposal.item.id, &Inventory::new())?;
+                        self.sync(&proposal, source, &target)?;
                     }
                     Mode::Reference => unreachable!(),
                 }
-                managed.last_run = now();
-                self.save(managed)?;
+                proposal.last_run = now();
+                self.save(&proposal)?;
                 self.export()?;
             }
             Action::RemapReference { destination } => {
@@ -3729,7 +3782,7 @@ mod tests {
             )?;
             let managed = Managed {
                 item: serde_json::from_value(json!({
-                    "id":"backup", "name":"Backup", "source":source, "destination":"backup",
+                    "id":Uuid::new_v4(), "name":"Backup", "source":source, "destination":"backup",
                     "mode":"backup", "exclusions":["blocked"]
                 }))?,
                 enabled: true,

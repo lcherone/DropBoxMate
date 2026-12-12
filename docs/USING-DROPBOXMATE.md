@@ -87,6 +87,12 @@ DropBoxMate verifies the restored files against Dropbox before placing them at t
 
 If the scan is incomplete or the version you need is missing, use **Open Recovery Folder** to check the full history in Finder. If Dropbox reports a folder is online-only, make it available offline and choose **Refresh**.
 
+## Change the storage mode
+
+In **Managed Storage**, select an item that uses Backup, Two-way Sync, Linked Storage or Cloud Archive. Choose the new mode from **More → Change Storage Mode**.
+
+Check **Local source** and **Dropbox** in **Review Storage Operation**. Changing to or from Cloud Archive uses a different Dropbox location. Before updating the original path, DropBoxMate checks whether another item uses the new location and whether a file or folder is already there in place of the expected one. Choose **Queue Operation** and check the result in **Activity**.
+
 ## Stop managing an item
 
 In **Managed Storage**, choose **More → Suspend** to pause an item's automatic schedule and keep its policy. Choose **More → Activate** to resume it.
