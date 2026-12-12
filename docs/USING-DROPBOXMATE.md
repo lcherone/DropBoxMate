@@ -117,7 +117,7 @@ A **Dropbox Reference** uses its existing Dropbox location. Activate it directly
 
 Use **Export Configuration File…** to save a standalone copy of the policy definitions. To import that file, connect a Dropbox managed directory with no portable configuration, then choose **Import File…** before registering items on this Mac. If the directory already has a configuration, choose **Review Dropbox Configuration…**. To restore files, use the Dropbox managed directory that holds the corresponding copies.
 
-Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed by recovery remain suspended until you activate them.
+Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed by recovery remain suspended until you activate them. When DropBoxMate can compare revisions of the same Dropbox configuration, an edited item uses this Mac’s saved mapping if its storage mode, original source and Dropbox destination match the previous definition.
 
 ## Check a source and create a compressed backup
 

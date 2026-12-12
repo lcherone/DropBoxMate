@@ -53,6 +53,18 @@ struct Managed {
 }
 
 impl Managed {
+    /// Keep a device path only while the portable mode and locations match.
+    fn mapping_for(&self, item: &Item) -> Option<PathBuf> {
+        if self.item.mode == item.mode
+            && self.item.source == item.source
+            && self.item.destination == item.destination
+        {
+            self.source_override.clone()
+        } else {
+            None
+        }
+    }
+
     /// Allow timer and filesystem triggers only after explicit first-run approval.
     fn runs_automatically(&self) -> bool {
         self.enabled && !self.awaiting_review
@@ -914,7 +926,20 @@ impl Engine {
         } else {
             Vec::new()
         };
-        self.apply_configuration(&manifest, file.is_none())?;
+        let previous_environment = if file.is_none() {
+            // Dropbox can deliver the head before the previous history entry.
+            match self.get::<String>("revision")? {
+                Some(revision) if revision == manifest.revision => Some(manifest.environment.clone()),
+                Some(revision) => self
+                    .history_revision(&revision)
+                    .ok()
+                    .map(|previous| previous.environment),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.apply_configuration(&manifest, previous_environment.as_deref(), file.is_none())?;
         if file.is_some() {
             self.export()?;
         } else if !divergent.is_empty() {
@@ -930,7 +955,13 @@ impl Engine {
     }
 
     /// Apply a portable definition set while preserving unchanged device settings.
-    fn apply_configuration(&mut self, manifest: &Manifest, remember_revision: bool) -> Result<()> {
+    fn apply_configuration(
+        &mut self,
+        manifest: &Manifest,
+        previous_environment: Option<&str>,
+        remember_revision: bool,
+    ) -> Result<()> {
+        let same_environment = previous_environment == Some(manifest.environment.as_str());
         let existing = self
             .items()?
             .into_iter()
@@ -946,11 +977,12 @@ impl Engine {
             if !incoming.contains(id) {
                 tx.execute("DELETE FROM items WHERE id=?1", [id])?;
             }
-            let unchanged = manifest
-                .items
-                .iter()
-                .find(|item| item.id == *id)
-                .is_some_and(|item| json!(item) == json!(row.item));
+            let unchanged = same_environment
+                && manifest
+                    .items
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .is_some_and(|item| json!(item) == json!(row.item));
             if !unchanged {
                 tx.execute("UPDATE jobs SET state='cancelled' WHERE item=?1 AND state IN ('queued','recovery_required')", [id])?;
                 tx.execute("DELETE FROM baseline WHERE item=?1", [id])?;
@@ -963,17 +995,17 @@ impl Engine {
             }
         }
         for item in &manifest.items {
-            if existing
-                .get(&item.id)
-                .is_some_and(|row| json!(row.item) == json!(item))
-            {
+            let previous = existing.get(&item.id);
+            if same_environment && previous.is_some_and(|row| json!(row.item) == json!(item)) {
                 continue;
             }
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
-                awaiting_review: existing.get(&item.id).is_some_and(|row| row.awaiting_review),
-                source_override: None,
+                awaiting_review: previous.is_some_and(|row| row.awaiting_review),
+                source_override: previous
+                    .filter(|_| same_environment)
+                    .and_then(|row| row.mapping_for(item)),
                 last_run: 0,
             };
             tx.execute(
@@ -1076,8 +1108,7 @@ impl Engine {
         for item in &merged {
             let source_override = current
                 .get(&item.id)
-                .filter(|row| json!(row.item) == json!(item))
-                .and_then(|row| row.source_override.clone());
+                .and_then(|row| row.mapping_for(item));
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
@@ -1119,7 +1150,7 @@ impl Engine {
             head.items = merged;
             self.publish_manifest(&head)?;
         }
-        self.apply_configuration(&head, true)?;
+        self.apply_configuration(&head, Some(&local.environment), true)?;
         self.write_device()?;
         Ok(())
     }

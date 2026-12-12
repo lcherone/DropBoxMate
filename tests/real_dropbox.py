@@ -1187,6 +1187,8 @@ def main():
             assert imported and all(not row["enabled"] for row in imported)
             assert not call(state_b, "jobs")
             call(state_b, "queue", ok=False, id=identifier, action={"kind": "reconcile"})
+            mapped_backup = directory("second-mac-backup")
+            call(state_b, "enable", id=identifier, enabled=True, source_override=str(mapped_backup))
             call(state_b, "export")
             assert call(state_a, "status")["configuration_changed"]
             assert "configuration changed" in call(state_a, "export", ok=False).lower()
@@ -1196,7 +1198,7 @@ def main():
             call(state_a, "pause", paused=True)
 
             def publish_sibling(head, base, changes):
-                """Write a competing immutable revision as another Dropbox device would."""
+                """Write an immutable fixture revision as another Dropbox device would."""
                 sibling = dict(head, revision=str(uuid.uuid4()), parents=[base["revision"]], items=changes)
                 history = root / ".dropboxmate/history"
                 (history / f'{sibling["revision"]}.json').write_text(json.dumps(sibling))
@@ -1209,6 +1211,10 @@ def main():
                                                    name="Head backup edit"))
             head = call(state_a, "inspect_configuration")
             call(state_b, "recover_configuration", revision=head["revision"], keep_local=False)
+            mapped_row = next(row for row in call(state_b, "list") if row["item"]["id"] == identifier)
+            assert not mapped_row["enabled"] and mapped_row["source_override"] == str(mapped_backup)
+            mapped_archive = directory("second-mac-archive")
+            call(state_b, "enable", id=id_archive, enabled=False, source_override=str(mapped_archive))
             sibling_items = [dict(item, name="Sibling archive edit") if item["id"] == id_archive else item
                              for item in baseline["items"]]
             sibling = publish_sibling(head, baseline, sibling_items)
@@ -1223,6 +1229,9 @@ def main():
                      f"{device} device did not adopt the reconciled revision")
             rows = {row["item"]["id"]: row for row in call(state_a, "list")}
             assert rows[identifier]["enabled"] and not rows[id_archive]["enabled"]
+            second_rows = {row["item"]["id"]: row for row in call(state_b, "list")}
+            assert not second_rows[id_archive]["enabled"]
+            assert second_rows[id_archive]["source_override"] == str(mapped_archive)
 
             call(state_a, "update_item", item=dict(next(item for item in merged["items"] if item["id"] == identifier),
                                                    name="Conflicting head edit"))
@@ -1252,6 +1261,39 @@ def main():
             assert len(from_file) == len(snapshot["items"]) and all(not row["enabled"] for row in from_file)
             assert len(list((root / ".dropboxmate/devices").glob("*.json"))) == 2
             assert not list(root.rglob("*.sqlite3"))
+
+            reviewed = call(state_b, "inspect_configuration")
+            before = {row["item"]["id"]: row for row in call(state_b, "recover_configuration",
+                      revision=reviewed["revision"], keep_local=False)}
+            assert before[identifier]["source_override"] == str(mapped_backup)
+            assert before[id_archive]["source_override"] == str(mapped_archive)
+            new_source = directory("other-portable-source")
+            changed_items = []
+            for item in reviewed["items"]:
+                if item["id"] == identifier:
+                    item = dict(item, source=str(new_source))
+                elif item["id"] == id_archive:
+                    item = dict(item, destination="different-portable-destination")
+                changed_items.append(item)
+            amended = publish_sibling(reviewed, reviewed, changed_items)
+            (root / ".dropboxmate/manifest.json").write_text(json.dumps(amended))
+            recovered = {row["item"]["id"]: row for row in call(state_b, "recover_configuration",
+                         revision=amended["revision"], keep_local=False)}
+            assert recovered[identifier]["item"]["source"] == str(new_source)
+            assert recovered[id_archive]["item"]["destination"] == "different-portable-destination"
+            for item_id in (identifier, id_archive):
+                assert recovered[item_id]["source_override"] is None and not recovered[item_id]["enabled"]
+
+            call(state_b, "enable", id=identifier, enabled=True, source_override=str(mapped_backup))
+            (root / ".dropboxmate/history" / f'{amended["revision"]}.json').rename(local / "delayed-revision.json")
+            repeated = {row["item"]["id"]: row for row in call(state_b, "recover_configuration",
+                        revision=amended["revision"], keep_local=False)}
+            assert repeated[identifier]["enabled"] and repeated[identifier]["source_override"] == str(mapped_backup)
+            unproven = publish_sibling(amended, amended, amended["items"])
+            (root / ".dropboxmate/manifest.json").write_text(json.dumps(unproven))
+            recovered = {row["item"]["id"]: row for row in call(state_b, "recover_configuration",
+                         revision=unproven["revision"], keep_local=False)}
+            assert not recovered[identifier]["enabled"] and recovered[identifier]["source_override"] is None
             print("PASS second-device recovery, suspended defaults, revision conflict and local-only database", flush=True)
     finally:
         for process in reversed(processes):
