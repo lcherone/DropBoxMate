@@ -74,9 +74,14 @@ If the source issues are symbolic links you want to keep, choose **Create Compre
 
 ## Review and clean up storage
 
-Open **Settings → Cleanup** and choose **Scan Cleanup**. The results table groups entries by cleanup rule and shows their count and estimated space on this Mac. The scan includes excluded leftovers in Dropbox backups, such as `target` and `dist`, and Recovery versions whose recorded source now matches an exclusion.
+Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your files in place. Each result explains what the group contains and shows its count and estimated space on this Mac. An entry can be a file or a folder.
 
-DropBoxMate preselects groups that match current exclusions. Choose **Move Selected to Trash…** and confirm once to clean the selected groups. Copies without a recorded source path can be selected separately after you review the count. Older copies and copies made on another Mac can be valid backups and may be the only version. Ordinary Recovery history and copies referenced by unresolved local conflicts are kept.
+- **Excluded files in Dropbox backups** are backup copies that now match an exclusion, such as `target` or `dist`. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy.
+- **Recovery copies matching exclusions** are previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery.
+- **Recovery copies without a source record** are versions this Mac cannot match to an original path. They may include older copies or copies made on another Mac, and some may be the only remaining version.
+- **Other Recovery history** is kept. **Recovery copies used by conflicts** are protected while the conflict is unresolved.
+
+DropBoxMate preselects groups that match current exclusions. Review the checkboxes, then choose **Move Selected to Trash…** to confirm the categories you want to clean.
 
 Before moving each batch, DropBoxMate checks entries against the preview and current policies. The check includes file and folder metadata inside selected folders. DropBoxMate skips an entry if it detects a change, cannot check the entry completely or finds the cleanup rule no longer applies. Choose **Stop Cleanup** during a run to stop moving further entries. After the run, choose **Scan Cleanup** to review what remains. Dropbox can sync removals to other Macs. Local space from trashed files is reclaimed when the Trash is emptied.
 

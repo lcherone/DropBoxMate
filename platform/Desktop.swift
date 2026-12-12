@@ -2080,6 +2080,7 @@ private struct CleanupView: View {
     private struct Group: Identifiable {
         let id: String
         let title: String
+        let explanation: String
         let count: Int
         let bytes: Int64
         let partial: Bool
@@ -2089,22 +2090,31 @@ private struct CleanupView: View {
 
     private var groups: [Group] {
         let definitions = [
-            ("excluded_backup", "Excluded files in Dropbox backups"),
-            ("excluded_recovery", "Recovery copies matching exclusions"),
-            ("untracked", "Recovery copies without a source record"),
-            ("history", "Other Recovery history"),
-            ("protected", "Recovery copies used by conflicts")
+            ("excluded_backup", "Excluded files in Dropbox backups",
+             "Backup copies that now match your exclusions. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy."),
+            ("excluded_recovery", "Recovery copies matching exclusions",
+             "Previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery."),
+            ("untracked", "Recovery copies without a source record",
+             "Earlier or imported versions this Mac cannot match to an original path. Some may be the only remaining copy."),
+            ("history", "Other Recovery history",
+             "Previous versions with a recorded source that do not match current exclusions. Cleanup keeps them in Recovery."),
+            ("protected", "Recovery copies used by conflicts",
+             "Versions kept while a sync conflict is unresolved. Cleanup protects the copies needed to resolve it.")
         ]
         let values = cleanup.report?["groups"] as? [String: Record] ?? [:]
-        return definitions.compactMap { id, title in
+        return definitions.compactMap { id, title, explanation in
             guard let group = values[id], let count = group["count"] as? Int, count > 0 else { return nil }
-            return Group(id: id, title: title, count: count, bytes: group["bytes"] as? Int64 ?? 0,
+            return Group(id: id, title: title, explanation: explanation, count: count, bytes: group["bytes"] as? Int64 ?? 0,
                          partial: group["partial"] as? Bool ?? false)
         }
     }
 
+    private var selectedGroups: [Group] {
+        groups.filter { cleanup.selected.contains($0.id) }
+    }
+
     private var selectedCount: Int {
-        groups.filter { cleanup.selected.contains($0.id) }.reduce(0) { $0 + $1.count }
+        selectedGroups.reduce(0) { $0 + $1.count }
     }
 
     private var canRun: Bool { !cleanup.running && model.connection == .connected }
@@ -2124,9 +2134,12 @@ private struct CleanupView: View {
                 }
                 Spacer()
                 if let database = cleanup.report?["database"] as? Record, cleanup.progress == nil {
-                    Button("Compact Database") { compact() }
-                        .help("Local database: \(size(database["bytes"] as? Int64 ?? 0)).")
-                        .disabled(!canRun)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Button("Compact Database") { compact() }
+                            .help("Local database: \(size(database["bytes"] as? Int64 ?? 0)).")
+                            .disabled(!canRun)
+                        Text("Frees local database space and keeps job history.").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             if let message = cleanup.message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -2144,7 +2157,13 @@ private struct CleanupView: View {
                     Text("No cleanup entries found in the scanned folders.").foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                 } else {
+                    Text(groups.contains(where: \.partial)
+                         ? "Each entry can be a file or folder. On this Mac, a + marks a size that could be larger."
+                         : "Each entry can be a file or folder. Sizes estimate space used on this Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
                     results
+                    Text("Dropbox can sync removals to other Macs. Space is reclaimed when you empty the Trash.")
+                        .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Text("\(selectedCount.formatted()) selected").foregroundStyle(.secondary)
                         Spacer()
@@ -2154,7 +2173,7 @@ private struct CleanupView: View {
                 }
             } else {
                 if cleanup.message == nil && cleanup.error == nil {
-                    Text("Scan Recovery and Dropbox backups, then choose which groups to move to Trash.")
+                    Text("Scan Recovery and Dropbox backups to see what you can clean up. The scan leaves your files in place.")
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -2166,37 +2185,46 @@ private struct CleanupView: View {
                             titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive, action: clean)
         } message: {
-            if cleanup.selected.contains("untracked") {
-                Text("Copies without a source record may contain the only version. Dropbox can sync the removal to other Macs.")
-            } else {
-                Text("DropBoxMate will move entries that still match your exclusions to Trash. Dropbox can sync the removal to other Macs.")
-            }
+            let categories = selectedGroups.map(\.title).joined(separator: "\n")
+            Text("\(categories)\n\nCheck that you have any files or versions you want to keep. Some selected copies may be the only version.\n\nDropBoxMate rechecks the selected entries before moving them to Trash. Dropbox can sync the removals to other Macs.")
         }
     }
 
-    /// Show the candidate groups and make protected groups read-only.
+    /// Show the effect and estimated local size of each group alongside its selection control.
     private var results: some View {
-        Table(groups) {
-            TableColumn("Clean") { group in
-                if group.selectable {
-                    Toggle(group.title, isOn: Binding(
-                        get: { cleanup.selected.contains(group.id) },
-                        set: { value in
-                            if value { cleanup.selected.insert(group.id) } else { cleanup.selected.remove(group.id) }
+        let rows = groups
+        return ScrollView {
+            VStack(spacing: 0) {
+                ForEach(rows) { group in
+                    HStack(alignment: .top, spacing: 10) {
+                        if group.selectable {
+                            Toggle(group.title, isOn: Binding(
+                                get: { cleanup.selected.contains(group.id) },
+                                set: { value in
+                                    if value { cleanup.selected.insert(group.id) } else { cleanup.selected.remove(group.id) }
+                                }
+                            )).labelsHidden().toggleStyle(.checkbox).disabled(!canRun)
+                                .accessibilityHint(group.explanation)
+                        } else {
+                            Image(systemName: "lock").foregroundStyle(.secondary).accessibilityHidden(true)
                         }
-                    )).labelsHidden().toggleStyle(.checkbox).disabled(!canRun)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(group.title).font(.callout.weight(.semibold))
+                            Text(group.explanation).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
+                            Text("\(group.count.formatted()) \(group.count == 1 ? "entry" : "entries")")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.fixedSize()
+                    }.padding(12)
+                    if group.id != rows.last?.id { Divider() }
                 }
-            }.width(44)
-            TableColumn("Category") { group in
-                Text(group.title).lineLimit(2).help(group.title)
-            }.width(min: 150)
-            TableColumn("Entries") { group in
-                Text(group.count, format: .number).monospacedDigit()
-            }.width(min: 48, ideal: 58)
-            TableColumn("On this Mac") { group in
-                Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
-            }.width(min: 70, ideal: 88)
-        }
+            }
+        }.frame(maxHeight: .infinity)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     /// Scan once and preselect groups that currently match exclusions.
