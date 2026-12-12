@@ -633,6 +633,44 @@ private struct OperationReviewSheet: View {
 }
 
 /// Native navigation, item details, activity and first-run recovery.
+/// Presents the next setup action in the Managed Storage workspace.
+private struct StorageWelcome<Actions: View, Detail: View>: View {
+    let title: String
+    let message: String
+    let symbol: String
+    var highlighting = false
+    @ViewBuilder let actions: () -> Actions
+    @ViewBuilder let detail: () -> Detail
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Image(systemName: symbol)
+                .font(.system(size: 27, weight: .medium))
+                .foregroundStyle(Brand.accent)
+                .frame(width: 56, height: 56)
+                .background(Brand.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 15))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 7) {
+                Text(title).font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Text(message).font(.body).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            actions()
+            detail()
+        }
+        .frame(maxWidth: 430, alignment: .leading)
+        .padding(30)
+        .background(Brand.accent.opacity(highlighting ? 0.14 : 0.035), in: RoundedRectangle(cornerRadius: 16))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(Brand.accent.opacity(highlighting ? 0.7 : 0.16))
+                .allowsHitTesting(false)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct DesktopView: View {
     @EnvironmentObject private var desktop: DesktopDelegate
     @StateObject var model = StorageModel()
@@ -644,6 +682,9 @@ struct DesktopView: View {
     @State private var reviewAfterCheck: (item: String, job: Int)?
     @State private var draft: Draft?
     @State private var registrationWarning: String?
+    @State private var connectingDropbox = false
+    @State private var onboardingError: String?
+    @State private var targetingStorage = false
     @State private var recovery: RecoveryDraft?
     @State private var recoveryHistory: RecoveryHistory?
     @State private var offeredRecovery = false
@@ -845,23 +886,24 @@ struct DesktopView: View {
             if model.status.isEmpty {
                 servicePage
             } else if environment == nil {
-                PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
-                            message: "Select the local folder Dropbox already syncs on this Mac.") {
-                    Button("Open Settings", action: openStorageSettings).buttonStyle(BrandPrimaryButton())
-                }
+                connectDropboxWelcome
             } else if model.items.isEmpty && dropboxUnavailable {
                 PageMessage(title: "Dropbox folder unavailable", symbol: "exclamationmark.icloud",
                             message: dropboxReconnectMessage) {
                     Button("Storage Settings", action: openStorageSettings).buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty {
-                PageMessage(title: "Add your first item", symbol: "folder.badge.plus",
-                            message: "Choose or drop a file or folder, then pick a storage policy.") {
+                StorageWelcome(title: "Add your first item",
+                               message: "Choose a file or folder to back up, sync, or archive with Dropbox.",
+                               symbol: "folder.badge.plus", highlighting: targetingStorage && storageAvailable) {
                     HStack(spacing: 10) {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
                             .buttonStyle(BrandPrimaryButton())
                         Button("Enter Path…", action: enterItemPath)
                     }.disabled(!storageAvailable)
+                } detail: {
+                    Label("You can also drop a file or folder here.", systemImage: "arrow.down.to.line")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             } else {
                 HStack(spacing: 10) {
@@ -928,12 +970,56 @@ struct DesktopView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
-            guard storageAvailable, let provider = providers.first else { return false }
+        .onDrop(of: [UTType.fileURL], isTargeted: $targetingStorage) { providers in
+            guard storageAvailable, environment != nil, let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 if let url { DispatchQueue.main.async { begin(url) } }
             }
             return true
+        }
+    }
+
+    /// Offer Dropbox configuration directly from the workspace during first use.
+    private var connectDropboxWelcome: some View {
+        let detected = (model.status["discovered"] as? String).map { URL(fileURLWithPath: $0) }
+        return StorageWelcome(title: "Connect Dropbox",
+                              message: "Choose the Dropbox folder on this Mac to start managing your files.",
+                              symbol: "externaldrive.badge.plus") {
+            HStack(spacing: 10) {
+                if let detected {
+                    Button("Use Detected Folder") { connectDropbox(detected) }.buttonStyle(BrandPrimaryButton())
+                    Button("Choose Folder…") { choose(folder: true, then: connectDropbox) }
+                } else {
+                    Button("Choose Dropbox Folder…") { choose(folder: true, then: connectDropbox) }
+                        .buttonStyle(BrandPrimaryButton())
+                }
+                if connectingDropbox {
+                    ProgressView().controlSize(.small).accessibilityLabel("Connecting Dropbox")
+                }
+            }.disabled(model.connection != .connected || connectingDropbox)
+        } detail: {
+            if let detected {
+                Label(detected.path, systemImage: "folder")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle).help(detected.path)
+                    .accessibilityLabel("Detected Dropbox folder: \(detected.path)")
+            }
+            if let onboardingError {
+                Label(onboardingError, systemImage: "exclamationmark.circle")
+                    .font(.callout).foregroundStyle(Brand.warning).textSelection(.enabled)
+            }
+        }
+    }
+
+    /// Keep setup feedback beside the folder picker until the service accepts the path.
+    private func connectDropbox(_ url: URL) {
+        connectingDropbox = true
+        onboardingError = nil
+        configure(url, onFailure: { error in
+            connectingDropbox = false
+            onboardingError = error
+        }) {
+            connectingDropbox = false
         }
     }
 
@@ -1395,7 +1481,7 @@ struct DesktopView: View {
                 if environment == nil, let root = model.status["discovered"] as? String {
                     Button("Use Detected Dropbox") { configure(URL(fileURLWithPath: root)) }.buttonStyle(BrandPrimaryButton())
                 }
-                Button("Choose Folder…") { choose(folder: true, then: configure) }
+                Button("Choose Folder…") { choose(folder: true) { configure($0) } }
                     .disabled(!model.items.isEmpty)
                 if let root = environment?["dropbox"] as? String, let namespace = environment?["namespace"] as? String {
                     LabeledContent("Managed directory", value: namespace)
@@ -1726,9 +1812,11 @@ struct DesktopView: View {
     }
 
     /// Configure the namespace after selecting the local Dropbox directory.
-    private func configure(_ url: URL) {
+    private func configure(_ url: URL, onFailure: ((String) -> Void)? = nil, then: (() -> Void)? = nil) {
         let namespace = ProcessInfo.processInfo.environment["DROPBOXMATE_TEST_NAMESPACE"] ?? "DropBoxMate"
-        model.send([["command":"configure", "dropbox":url.path, "namespace":namespace]])
+        model.send([["command":"configure", "dropbox":url.path, "namespace":namespace]], onFailure: onFailure) { _ in
+            then?()
+        }
     }
 
     /// Review the service plan before queueing it.
