@@ -134,7 +134,7 @@ fn is_staging_entry(path: &Path) -> bool {
 
 type WatchRoots = BTreeMap<PathBuf, (u64, u64)>;
 
-/// Observe configured Dropbox moves that the deeper managed-directory watches cannot see.
+/// Observe Dropbox folder moves independently of the managed-item watches.
 struct ProviderWatch {
     root: PathBuf,
     parent: (u64, u64),
@@ -263,6 +263,7 @@ fn main() -> Result<()> {
     }
     let mut watched = WatchRoots::new();
     let mut watch_coverage = BTreeMap::new();
+    let mut watch_roots_unavailable = false;
     let mut events = BTreeSet::<PathBuf>::new();
     let mut next_watch = watch_time()?;
     let mut last_event = Instant::now();
@@ -291,7 +292,7 @@ fn main() -> Result<()> {
                     .configured_dropbox()
                     .ok()
                     .flatten()
-                    .filter(|root| paths.iter().any(|path| path.starts_with(root)))
+                    .filter(|_| !paths.is_empty())
                     .and_then(|root| {
                         let parent = root.parent()?.metadata().ok()?;
                         Some((root, (parent.dev(), parent.ino())))
@@ -343,11 +344,17 @@ fn main() -> Result<()> {
                         .copied()
                         .filter(|identity| present && roots.get(&watch) == Some(identity));
                     let previous = watch_coverage.insert(path.clone(), covered);
-                    if covered.is_some() && previous.is_some_and(|identity| identity != covered) {
+                    // Dropbox can be unavailable when the service first starts and has no coverage yet.
+                    if covered.is_some()
+                        && (watch_roots_unavailable
+                            || previous.is_some_and(|identity| identity != covered))
+                    {
                         events.insert(path);
                     }
                 }
+                watch_roots_unavailable = false;
             } else {
+                watch_roots_unavailable = true;
                 watch_coverage
                     .values_mut()
                     .for_each(|covered| *covered = None);
@@ -376,12 +383,13 @@ fn main() -> Result<()> {
         }
         if let Some(provider) = &provider_watch
             && provider.changed.swap(false, Ordering::Relaxed)
+            && provider.root.is_dir()
         {
-            // A provider can return between polls with the same device and inode.
+            // Dropbox can return between polls after changes at any managed location.
             events.extend(
                 watch_coverage
                     .iter()
-                    .filter(|(path, covered)| covered.is_some() && path.starts_with(&provider.root))
+                    .filter(|(_, covered)| covered.is_some())
                     .map(|(path, _)| path.clone()),
             );
             last_event = Instant::now();

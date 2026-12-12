@@ -1009,8 +1009,9 @@ def main():
             provider_state = local / "provider"
             provider_service = start(provider_state)
             call(provider_state, "configure", dropbox=str(temporary_dropbox), namespace="DropBoxMate")
+            provider_id = str(uuid.uuid4())
             call(provider_state, "add", review_first=False, item=dict(
-                id=str(uuid.uuid4()), name="Provider Watch", source=str(provider_source),
+                id=provider_id, name="Provider Watch", source=str(provider_source),
                 destination="provider-watch", mode="backup", schedule={"kind": "continuous"},
             ))
             provider_copy = temporary_dropbox / "DropBoxMate/Managed/provider-watch/file"
@@ -1025,6 +1026,31 @@ def main():
                 detached_provider.rename(temporary_dropbox)
             wait(lambda: provider_copy.read_text() == "edited while Dropbox was absent",
                  "restored Dropbox directory did not catch up")
+            refresh = call(provider_state, "queue", id=provider_id, action={"kind": "reconcile"})
+            wait(lambda: any(row["id"] == refresh and row["state"] == "completed"
+                             for row in call(provider_state, "jobs")), "provider watch refresh did not finish")
+            temporary_dropbox.rename(detached_provider)
+            try:
+                put(provider_source / "file", "edited during a brief Dropbox move")
+                time.sleep(1.1)
+            finally:
+                detached_provider.rename(temporary_dropbox)
+            wait(lambda: provider_copy.read_text() == "edited during a brief Dropbox move",
+                 "Backup missed an edit while Dropbox briefly moved away")
+
+            provider_service.terminate()
+            provider_service.wait(timeout=5)
+            temporary_dropbox.rename(detached_provider)
+            try:
+                put(provider_source / "file", "edited before Dropbox was ready at startup")
+                provider_service = start(provider_state)
+                wait(lambda: any(row["item"] == provider_id and row["id"] > refresh
+                                 and row["state"] == "failed" and "Dropbox directory is unavailable" in row["error"]
+                                 for row in call(provider_state, "jobs")), "startup Backup did not see the absent provider")
+            finally:
+                detached_provider.rename(temporary_dropbox)
+            wait(lambda: provider_copy.read_text() == "edited before Dropbox was ready at startup",
+                 "Backup never caught up after an unavailable Dropbox startup")
             swap_source = directory("swap-sync-source")
             put(swap_source / "file", "before replacement")
             call(provider_state, "add", review_first=False, item=dict(
