@@ -22,6 +22,45 @@ verify_disk_image() {
 }
 
 cd "$(dirname "$0")/.."
+dist="$PWD/dist"
+published_app="$dist/DropBoxMate.app"
+mkdir -p "$dist" target
+lock="$dist/.package.lock"
+if ! shlock -f "$lock" -p "$$"; then
+    printf 'Could not lock the package output at %s\n' "$dist" >&2
+    exit 1
+fi
+staging=
+
+# Preserve the previous app if publishing the verified replacement fails.
+cleanup_package() {
+    if [[ -n "$staging" ]]; then
+        if restore_previous_app; then
+            rm -rf "$staging"
+        else
+            printf 'Package recovery files are available at %s\n' "$staging" >&2
+        fi
+    fi
+    rm -f "$lock"
+}
+
+# Roll back a published bundle if its verified disk image is still staged.
+restore_previous_app() {
+    local previous="$staging/previous.app"
+    local staged_app="$staging/DropBoxMate.app"
+    if [[ -e "$staging/DropBoxMate.dmg" && ! -e "$staged_app" && -e "$published_app" ]]; then
+        mv "$published_app" "$staged_app" || return
+    fi
+    if [[ ! -e "$published_app" && ! -L "$published_app" ]] &&
+        [[ -e "$previous" || -L "$previous" ]]; then
+        mv "$previous" "$published_app" || return
+    fi
+}
+trap cleanup_package EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+staging="$(mktemp -d "$dist/.package.XXXXXX")"
+
 profile="${DROPBOXMATE_PROFILE:-release}"
 architecture="$(uname -m)"
 rust_target="${architecture/#arm64/aarch64}-apple-darwin"
@@ -32,8 +71,8 @@ case "$profile" in
     bench) profile=release ;;
 esac
 rust_binaries="$target_directory/$rust_target/$profile"
-app="$PWD/dist/DropBoxMate.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" target
+app="$staging/DropBoxMate.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 swiftc -parse-as-library -module-cache-path "$PWD/target/swift-module-cache" -O -target "$architecture-apple-macos13.0" platform/Design.swift platform/Desktop.swift platform/RecoveryHistory.swift -o "$app/Contents/MacOS/DropBoxMate"
 install -m 755 "$rust_binaries/dropboxmate-service" "$app/Contents/MacOS/dropboxmate-service"
 install -m 755 "$rust_binaries/dropboxmate-cli" "$app/Contents/MacOS/dropboxmate-cli"
@@ -54,16 +93,30 @@ codesign "${sign_options[@]}" "$app/Contents/MacOS/dropboxmate-service"
 codesign "${sign_options[@]}" "$app/Contents/MacOS/dropboxmate-cli"
 codesign "${sign_options[@]}" "$app"
 codesign --verify --strict --deep "$app"
+image=
 if [[ "${1:-}" != --app-only ]]; then
-    hdiutil create -ov -srcfolder "$app" -volname DropBoxMate -format UDZO "$PWD/dist/DropBoxMate.dmg"
+    if [[ -d "$dist/DropBoxMate.dmg" ]]; then
+        printf 'The disk image output path is a directory: %s\n' "$dist/DropBoxMate.dmg" >&2
+        exit 1
+    fi
+    image="$staging/DropBoxMate.dmg"
+    hdiutil create -ov -srcfolder "$app" -volname DropBoxMate -format UDZO "$image"
     if [[ -n "${DROPBOXMATE_NOTARY_PROFILE:-}" ]]; then
         if [[ "$identity" == - ]]; then
             printf 'Notarisation requires a Developer ID signing identity.\n' >&2
             exit 2
         fi
-        xcrun notarytool submit "$PWD/dist/DropBoxMate.dmg" --keychain-profile "$DROPBOXMATE_NOTARY_PROFILE" --wait
-        xcrun stapler staple "$PWD/dist/DropBoxMate.dmg"
-        xcrun stapler validate "$PWD/dist/DropBoxMate.dmg"
+        xcrun notarytool submit "$image" --keychain-profile "$DROPBOXMATE_NOTARY_PROFILE" --wait
+        xcrun stapler staple "$image"
+        xcrun stapler validate "$image"
     fi
-    verify_disk_image "$PWD/dist/DropBoxMate.dmg"
+    verify_disk_image "$image"
+fi
+
+if [[ -e "$published_app" || -L "$published_app" ]]; then
+    mv "$published_app" "$staging/previous.app"
+fi
+mv "$app" "$published_app"
+if [[ -n "$image" ]]; then
+    mv -f "$image" "$dist/DropBoxMate.dmg"
 fi
