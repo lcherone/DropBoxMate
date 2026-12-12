@@ -667,7 +667,6 @@ struct DesktopView: View {
                     .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 22).padding(.vertical, 14)
-                    .background(Color(nsColor: .windowBackgroundColor))
                 Divider()
                 if model.connection != .connected && (!model.status.isEmpty || section == .settings) {
                     serviceBanner
@@ -681,7 +680,7 @@ struct DesktopView: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(minWidth: 760, minHeight: 520)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color(nsColor: .textBackgroundColor))
         .accentColor(Brand.accent)
         .tint(Brand.accent)
         .onAppear { model.start() }
@@ -2600,7 +2599,6 @@ private struct SettingsWorkspace<Actions: View>: View {
     @Binding var edits: PreferenceEdits
     @ViewBuilder let actions: (SettingsCategory) -> Actions
     let save: (Record, @escaping (String) -> Void, @escaping () -> Void) -> Void
-    @Environment(\.colorScheme) private var scheme
 
     private var value: Record { original.merging(edits.values) { _, edited in edited } }
 
@@ -2638,7 +2636,7 @@ private struct SettingsWorkspace<Actions: View>: View {
                         }
                     }
                 }.padding(10)
-            }.frame(width: 176).accessibilityLabel("Settings sections")
+            }.frame(width: 196).accessibilityLabel("Settings sections")
             Divider()
             VStack(spacing: 0) {
                 FormHeading(title: category.rawValue, symbol: category.symbol, subtitle: "")
@@ -2676,7 +2674,7 @@ private struct SettingsWorkspace<Actions: View>: View {
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.background(Brand.canvas(scheme))
+        }
     }
 
     private var processing: some View {
