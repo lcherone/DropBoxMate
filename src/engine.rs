@@ -967,6 +967,23 @@ impl Engine {
             .into_iter()
             .map(|row| (row.item.id.clone(), row))
             .collect::<BTreeMap<_, _>>();
+        if !same_environment {
+            let mut pending = self.db.prepare("SELECT item FROM unmanage_path")?;
+            for id in pending.query_map([], |row| row.get::<_, String>(0))? {
+                let id = id?;
+                let reused = existing.get(&id).is_some_and(|row| {
+                    manifest
+                        .items
+                        .iter()
+                        .any(|item| item.id == id && json!(item) == json!(row.item))
+                });
+                ensure!(
+                    !reused,
+                    "Restore access to the Dropbox configuration used by the pending Unmanage operation, \
+                     then retry Unmanage in Activity before importing this revision."
+                );
+            }
+        }
         let incoming = manifest
             .items
             .iter()

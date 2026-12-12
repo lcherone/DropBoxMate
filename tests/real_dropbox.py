@@ -816,6 +816,21 @@ def main():
                         devices.chmod(0o700)
                     assert call(state_a, "inspect_configuration") == previous
                     if remove_link:
+                        head_path = root / ".dropboxmate/manifest.json"
+                        history = root / ".dropboxmate/history"
+                        delayed = history / f'{previous["revision"]}.json'
+                        saved_history = delayed.rename(local / "delayed-unmanage-revision.json")
+                        call(state_a, "recover_configuration", revision=previous["revision"], keep_local=False)
+                        revised = dict(previous, revision=str(uuid.uuid4()), parents=[previous["revision"]])
+                        put(history / f'{revised["revision"]}.json', json.dumps(revised))
+                        put(history / f'{revised["revision"]}_{previous["revision"]}.revision', "null")
+                        put(head_path, json.dumps(revised))
+                        blocked = call(state_a, "recover_configuration", ok=False,
+                                       revision=revised["revision"], keep_local=False)
+                        assert "pending Unmanage operation" in blocked
+                        assert call(state_a, "status")["portable_revision"] == previous["revision"]
+                        saved_history.rename(delayed)
+                        call(state_a, "recover_configuration", revision=revised["revision"], keep_local=True)
                         history_time = failed["queued"] + 1
                         with closing(sqlite3.connect(state_a / "local.sqlite3")) as db:
                             db.executemany(
