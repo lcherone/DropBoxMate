@@ -2656,7 +2656,12 @@ impl Engine {
             Action::Verify => {
                 let exclude = Self::exclusions(&managed.item)?;
                 let remote = self.scan(&destination, &exclude)?;
-                if let Some(source) = source
+                if managed.item.mode == Mode::Sync {
+                    let local = self
+                        .scan(local()?, &exclude)
+                        .context("Could not verify the local source")?;
+                    ensure!(local == remote, "Verification found differences");
+                } else if let Some(source) = source
                     .as_ref()
                     .filter(|source| source.exists() && managed.item.mode != Mode::Linked)
                 {

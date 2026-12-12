@@ -391,6 +391,17 @@ def main():
             id_sync = add("sync", "sync", sync, exclusions=["shape/excluded-link"])
             job(id_sync)
             sync_remote = root / "Managed/sync/shared"
+            job(id_sync, "verify")
+            put(sync_remote.with_name("dropbox-only"), "extra Dropbox copy")
+            assert "Verification found differences" in job(id_sync, "verify", "failed")["error"]
+            sync_remote.with_name("dropbox-only").unlink()
+            sync_remote.with_name("empty").mkdir()
+            job(id_sync, "verify", "failed")
+            sync_remote.with_name("empty").rmdir()
+            missing_sync = sync.rename(local / "missing-sync-source")
+            assert "Could not verify the local source" in job(id_sync, "verify", "failed")["error"]
+            missing_sync.rename(sync)
+            job(id_sync, "verify")
             put(sync_remote, "cloud edit")
             job(id_sync)
             assert (sync / "shared").read_text() == "cloud edit"
