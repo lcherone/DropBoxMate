@@ -194,17 +194,52 @@ def main():
             for _ in range(130):
                 (legacy.parent / str(uuid.uuid4())).mkdir()
             plan = call(state_a, "plan_cleanup")
+            assert plan["preview_available"]
+            assert plan["preview_search_available"]
             assert plan["groups"]["untracked"]["count"] == 131
             assert plan["groups"]["excluded_backup"]["count"] == 1
             assert plan["groups"]["excluded_recovery"]["count"] == 1
             late = legacy.parent / str(uuid.uuid4())
             late.mkdir()
+            preview = call(state_a, "cleanup_preview", token=plan["token"],
+                           category="excluded_backup", after=0)
+            assert preview["paths"] == [str(clean_dest)] and preview["done"]
+            earlier = next(str(path) for path, entry in candidates.items()
+                           if entry["source"] == "target/nested/build-output")
+            preview = call(state_a, "cleanup_preview", token=plan["token"],
+                           category="excluded_recovery", after=0)
+            assert preview["paths"] == [earlier] and preview["done"]
+            previewed = []
+            cursor = 0
+            for count in (64, 64, 3):
+                page = call(state_a, "cleanup_preview", token=plan["token"],
+                            category="untracked", after=cursor)
+                assert len(page["paths"]) == count and page["next"] > cursor
+                assert page["done"] == (count == 3)
+                previewed.extend(page["paths"])
+                cursor = page["next"]
+            assert len(set(previewed)) == 131 and str(legacy) in previewed
+            assert str(late) not in previewed and str(clean_dest) not in previewed and earlier not in previewed
+            filtered = call(state_a, "cleanup_preview", token=plan["token"], category="untracked",
+                            after=0, query="/Recovery/")
+            assert filtered["paths"] == previewed[:64] and filtered["total"] == 131 and not filtered["done"]
+            continuation = call(state_a, "cleanup_preview", token=plan["token"], category="untracked",
+                                after=filtered["next"], query="/Recovery/")
+            assert continuation["paths"] == previewed[64:128] and "total" not in continuation
+            other_case = call(state_a, "cleanup_preview", token=plan["token"], category="untracked",
+                              after=0, query="/RECOVERY/")
+            assert other_case == {"paths": [], "next": 0, "done": True, "total": 0}
+            assert "Choose a cleanup category" in call(
+                state_a, "cleanup_preview", ok=False, token=plan["token"], category="history", after=0)
             excluded_groups = ["excluded_backup", "excluded_recovery"]
             excluded = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
             assert excluded["done"] and excluded["skipped"] == 0 and len(excluded["paths"]) == 2
             assert str(clean_dest) in excluded["paths"] and str(legacy) not in excluded["paths"]
             put(clean_dest / "nested/build-output", "edit")
             put(legacy / "nested/added", "added after scanning")
+            preview = call(state_a, "cleanup_preview", token=plan["token"],
+                           category="excluded_backup", after=0)
+            assert preview["paths"] == [str(clean_dest)], "preview must remain the scan's exact list"
             assert "changed" in call(state_a, "review_cleanup_version", ok=False,
                                      path=row["path"], identity=row["identity"])
             edited = call(state_a, "cleanup_batch", token=plan["token"], categories=excluded_groups, after=0)
@@ -222,7 +257,10 @@ def main():
             call(state_a, "cleanup_batch", ok=False, token="stale", categories=excluded_groups, after=0)
             report = call(state_a, "scan_cleanup", include_excluded=True)
             row = next(row for row in report["versions"] if row["path"] == str(clean_dest))
+            old_token = plan["token"]
             plan = call(state_a, "plan_cleanup")
+            assert "Scan Cleanup again before reviewing items" in call(
+                state_a, "cleanup_preview", ok=False, token=old_token, category="untracked", after=0)
             item["exclusions"] = []
             call(state_a, "update_item", item=item)
             assert "exclusion" in call(state_a, "review_cleanup_version", ok=False, path=row["path"], identity=row["identity"])
@@ -230,6 +268,46 @@ def main():
             assert changed["paths"] == [] and changed["skipped"] == 2
 
             assert legacy.is_dir() and clean_dest.is_dir()
+            if args.local_fixture:
+                item["exclusions"] = ["target"]
+                call(state_a, "update_item", item=item)
+                linked_source = directory("cleanup-linked-destination")
+                (linked_source / "target").mkdir()
+                put(linked_source / "target/only", "must stay outside the managed root")
+                linked_id = add("cleanup-linked-destination", "backup", linked_source)
+                job(linked_id)
+                linked_item = next(row["item"] for row in call(state_a, "list") if row["item"]["id"] == linked_id)
+                linked_item["exclusions"] = ["target"]
+                call(state_a, "update_item", item=linked_item)
+                planned = call(state_a, "plan_cleanup")
+                assert planned["groups"]["excluded_backup"]["count"] == 2
+                managed = root / "Managed"
+                linked = managed / "cleanup-linked-destination"
+                parked = local / "parked-cleanup-copy"
+                linked.rename(parked)
+                linked.symlink_to(parked, target_is_directory=True)
+                batch = call(state_a, "cleanup_batch", token=planned["token"], categories=["excluded_backup"], after=0)
+                assert batch["paths"] == [str(clean_dest)] and batch["skipped"] == batch["skipped_backups"] == 1
+                after_link = call(state_a, "plan_cleanup")
+                assert after_link["groups"]["excluded_backup"]["count"] == after_link["skipped_backups"] == 1
+                preview = call(state_a, "cleanup_preview", token=after_link["token"],
+                               category="excluded_backup", after=0)
+                assert preview["paths"] == [str(clean_dest)]
+                assert (parked / "target/only").read_text() == "must stay outside the managed root"
+                moved_managed = managed.with_name("moved-managed")
+                managed.rename(moved_managed)
+                try:
+                    managed.symlink_to(moved_managed, target_is_directory=True)
+                    assert "Symbolic link" in call(state_a, "plan_cleanup", ok=False)
+                    assert "Symbolic link" in call(
+                        state_a, "cleanup_batch", ok=False, token=after_link["token"],
+                        categories=["excluded_backup"], after=0)
+                finally:
+                    if managed.is_symlink():
+                        managed.unlink()
+                    moved_managed.rename(managed)
+                    linked.unlink()
+                    parked.rename(linked)
             assert call(state_a, "compact_database")["unused_bytes"] == 0
             assert call(state_a, "job_details", job=first_job["id"])
             print("PASS cleanup inventory, legacy copies, excluded backup validation and database compaction", flush=True)

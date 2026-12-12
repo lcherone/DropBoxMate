@@ -18,6 +18,13 @@ pub enum Request {
     Status,
     ScanCleanup { include_excluded: bool },
     PlanCleanup,
+    CleanupPreview {
+        token: String,
+        category: String,
+        after: i64,
+        #[serde(default)]
+        query: String,
+    },
     CleanupBatch { token: String, categories: Vec<String>, after: i64 },
     CompactDatabase,
     ReviewCleanupVersion { path: PathBuf, identity: String },
@@ -119,7 +126,10 @@ pub fn state_dir() -> PathBuf {
 /// Submit a request over the local Unix domain socket.
 pub fn call(state: &Path, request: &Request) -> Result<Value> {
     let mut stream = UnixStream::connect(state.join("service.sock"))?;
-    let timeout = if matches!(request, Request::PlanCleanup | Request::CleanupBatch { .. }) {
+    let timeout = if matches!(
+        request,
+        Request::PlanCleanup | Request::CleanupPreview { .. } | Request::CleanupBatch { .. }
+    ) {
         600
     } else {
         15

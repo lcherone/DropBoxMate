@@ -16,6 +16,8 @@ Choose a source outside Dropbox to see the **Backup**, **Two-way Sync**, **Linke
 
 Use **Review Policy** to check the destination and what DropBoxMate will do. For **Backup**, **Two-way Sync** and **Cloud Archive**, choose **Add and Check Source**. When the check passes, select **Queue Operation** in **Review Storage Operation** to approve the first run. Automatic schedules wait for first-run approval. If you close the review, select the item later and choose **Run Now**. For **Linked Storage** and **Dropbox Reference**, **Confirm and Queue** registers the item and queues the first operation. Open **Activity** to check progress or inspect file transfers.
 
+If setup confirms the item was registered and asks you to check **Activity**, look for its first operation there. If no operation was queued, select the item in **Managed Storage** and choose **Run Now**.
+
 - **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. Continuous backups check expired retention even when the source has no new changes. Other schedules check retention when a backup runs.
 - **Two-way Sync** reconciles changes from either location. When both versions change independently, review the conflict and choose a version, preserve both, or resolve it manually.
 - **Linked Storage** verifies a managed copy, then links the original path to it. Clear any exclusion patterns under **Scheduling and file rules** so the managed copy includes every file. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
@@ -35,6 +37,8 @@ Open DropBoxMate from Applications once so macOS can discover the services. If t
 ## Configure background work
 
 **Settings → Processing** controls concurrency, per-worker speed, the disk space reserve and battery behaviour. Two workers process independent jobs by default, with a choice of one to four. Jobs for a single item run in order, and storage-changing transitions run exclusively. Pause or cancel at a safe checkpoint.
+
+Pending preference edits stay in the current window while you switch pages. Choose **Save Preferences** to apply them or **Revert** to restore the saved values.
 
 Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Settings → Background Service** shows whether login startup is on. Turning it off leaves the current service running. If it needs repair after you move the app, choose **Repair Login Startup** to register the current copy. The menu bar companion provides quick actions and can start at login. Notification delivery requires macOS permission.
 
@@ -74,11 +78,20 @@ If the source issues are symbolic links you want to keep, choose **Create Compre
 
 ## Review and clean up storage
 
-Open **Settings → Cleanup** and choose **Scan Cleanup**. The results table groups entries by cleanup rule and shows their count and estimated space on this Mac. The scan includes excluded leftovers in Dropbox backups, such as `target` and `dist`, and Recovery versions whose recorded source now matches an exclusion.
+Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your files in place. Each result explains what the group contains and shows its count and estimated space on this Mac. An entry can be a file or a folder.
 
-DropBoxMate preselects groups that match current exclusions. Choose **Move Selected to Trash…** and confirm once to clean the selected groups. Copies without a recorded source path can be selected separately after you review the count. Older copies and copies made on another Mac can be valid backups and may be the only version. Ordinary Recovery history and copies referenced by unresolved local conflicts are kept.
+![Cleanup settings showing what each category contains, which ones are protected, and the selected entries' estimated local size](assets/screenshots/cleanup-review.webp)
 
-Before moving each batch, DropBoxMate checks entries against the preview and current policies. The check includes file and folder metadata inside selected folders. DropBoxMate skips an entry if it detects a change, cannot check the entry completely or finds the cleanup rule no longer applies. Choose **Stop Cleanup** during a run to stop moving further entries. After the run, choose **Scan Cleanup** to review what remains. Dropbox can sync removals to other Macs. Local space from trashed files is reclaimed when the Trash is emptied.
+- **Excluded files in Dropbox backups** are backup copies that now match an exclusion, such as `target` or `dist`. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy.
+- **Recovery copies matching exclusions** are previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery.
+- **Recovery copies without a source record** are versions this Mac cannot match to an original path. They may include older copies or copies made on another Mac, and some may be the only remaining version.
+- **Other Recovery history** is kept. **Recovery copies used by conflicts** are protected while the conflict is unresolved.
+
+Choose **Review Entries…** beside a selectable group to see the paths recorded by the scan. Enter part of a path and choose **Search** to filter the list. Search matches letter case. The checkbox on the Cleanup page selects the whole group. If an entry could be your only copy, use its reviewed path to find it in Finder and copy it to a safe location before cleaning up. DropBoxMate preselects groups that match current exclusions. Review the checkboxes and the combined local size estimate, then choose **Move Selected to Trash…** to confirm.
+
+Before moving each batch, DropBoxMate checks entries against the preview and current policies. The check includes file and folder metadata inside selected folders. DropBoxMate skips an entry if it detects a change, cannot check the entry completely or finds the cleanup rule no longer applies. Some recently changed entries need a fresh scan before Cleanup can verify them. Choose **Stop Cleanup** during a run to stop moving further entries. After the run, choose **Scan Cleanup** to review what remains. Dropbox can sync removals to other Macs. Emptying the Trash may free space on this Mac. The amount freed can differ from the estimate.
+
+The scan reports how many backup folders it skipped because their managed paths contain symbolic links. DropBoxMate continues checking the other backups.
 
 **Compact Database** reclaims unused pages on this Mac while keeping job history and backup state. Run it when operations are idle.
 

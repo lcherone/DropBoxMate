@@ -221,14 +221,36 @@ final class StorageModel: ObservableObject {
         }
     }
 
+    /// Read a page from the completed scan without rewalking the storage folders.
+    fileprivate func readCleanupPaths(token: String, category: String, query: String, after: Int,
+                                       then: @escaping (Result<CleanupPathPage, Error>) -> Void) {
+        cleanupQueue.async {
+            let result = Result {
+                guard let value = try self.call(["command": "cleanup_preview", "token": token,
+                                                 "category": category, "query": query, "after": after]) as? Record,
+                      let paths = value["paths"] as? [String],
+                      let next = value["next"] as? Int, let done = value["done"] as? Bool,
+                      query.isEmpty || after > 0 || (value["total"] as? Int ?? -1) >= paths.count,
+                      next >= after, done || (!paths.isEmpty && next > after) else {
+                    throw NSError(domain: "DropBoxMate", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "The service returned an invalid list of cleanup entries. Scan again."
+                    ])
+                }
+                return CleanupPathPage(paths: paths, next: next, done: done, total: value["total"] as? Int)
+            }
+            DispatchQueue.main.async { then(result) }
+        }
+    }
+
     /// Validate and move one batch at a time off the desktop thread.
     func trashCleanup(token: String, categories: [String], progress: Progress,
-                      then: @escaping (Int, Int, Int, String?, Bool) -> Void) {
+                      then: @escaping (Int, Int, Int, Bool, String?, Bool) -> Void) {
         cleanupQueue.async {
             var after = 0
             var moved = 0
             var skipped = 0
             var failed = 0
+            var skippedBackups = false
             var failure: String?
             var trashError: String?
             do {
@@ -243,6 +265,7 @@ final class StorageModel: ObservableObject {
                         ])
                     }
                     skipped += batch["skipped"] as? Int ?? 0
+                    skippedBackups = skippedBackups || (batch["skipped_backups"] as? Int ?? 0) > 0
                     for path in paths {
                         if progress.isCancelled { break }
                         do {
@@ -255,13 +278,17 @@ final class StorageModel: ObservableObject {
                     }
                     after = next
                     if done { break }
-                    DispatchQueue.main.async { [moved, skipped, failed] in then(moved, skipped, failed, nil, false) }
+                    DispatchQueue.main.async { [moved, skipped, failed, skippedBackups] in
+                        then(moved, skipped, failed, skippedBackups, nil, false)
+                    }
                 }
             } catch {
                 failure = error.localizedDescription
             }
             let detail = failure ?? trashError
-            DispatchQueue.main.async { [moved, skipped, failed] in then(moved, skipped, failed, detail, true) }
+            DispatchQueue.main.async { [moved, skipped, failed, skippedBackups] in
+                then(moved, skipped, failed, skippedBackups, detail, true)
+            }
         }
     }
 
@@ -601,6 +628,7 @@ struct DesktopView: View {
     @State private var filter = "all"
     @State private var reviewAfterCheck: (item: String, job: Int)?
     @State private var draft: Draft?
+    @State private var registrationWarning: String?
     @State private var recovery: RecoveryDraft?
     @State private var recoveryHistory: RecoveryHistory?
     @State private var offeredRecovery = false
@@ -610,6 +638,8 @@ struct DesktopView: View {
     @State private var pathEntry: PathEntry?
     @State private var pathCompletion: (() -> Void)?
     @State private var cleanup = CleanupState()
+    @State private var settingsCategory: SettingsCategory = .storage
+    @State private var preferenceEdits = PreferenceEdits()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let names = ["backup":"Backup", "sync":"Two-way Sync", "linked":"Linked Storage", "archive":"Cloud Archive", "reference":"Dropbox Reference"]
     private var environment: Record? { model.status["environment"] as? Record }
@@ -685,7 +715,12 @@ struct DesktopView: View {
             }
         }
         .preferredColorScheme(preferredScheme)
-        .sheet(item: $draft) { value in setup(value).preferredColorScheme(preferredScheme) }
+        .sheet(item: $draft, onDismiss: {
+            if let registrationWarning {
+                self.registrationWarning = nil
+                model.error = registrationWarning
+            }
+        }) { value in setup(value).preferredColorScheme(preferredScheme) }
         .sheet(item: $operationReview) { review in
             OperationReviewSheet(review: review, blockedMessage: dropboxUnavailable ? dropboxReconnectMessage : nil) {
                 operationReview = nil
@@ -786,7 +821,9 @@ struct DesktopView: View {
     }
 
     private var storage: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let rows = filtered
+        let selection = rows.first { $0.key == model.selected }
+        return VStack(alignment: .leading, spacing: 0) {
             if model.connection == .connected && dropboxUnavailable && !model.items.isEmpty {
                 dropboxBanner
             }
@@ -795,12 +832,12 @@ struct DesktopView: View {
             } else if environment == nil {
                 PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
                             message: "Select the local folder Dropbox already syncs on this Mac.") {
-                    Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
+                    Button("Open Settings", action: openStorageSettings).buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty && dropboxUnavailable {
                 PageMessage(title: "Dropbox folder unavailable", symbol: "exclamationmark.icloud",
                             message: dropboxReconnectMessage) {
-                    Button("Storage Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
+                    Button("Storage Settings", action: openStorageSettings).buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty {
                 PageMessage(title: "Add your first item", symbol: "folder.badge.plus",
@@ -842,7 +879,7 @@ struct DesktopView: View {
                 }.padding(16).background(Brand.canvas(scheme))
                 overview.padding(.horizontal, 16).padding(.vertical, 10)
                 Divider()
-                if filtered.isEmpty {
+                if rows.isEmpty {
                     PageMessage(title: "No matching items", symbol: "magnifyingglass",
                                 message: "Try another search or clear the filters.") {
                         Button("Clear Filters") { search = ""; filter = "all" }.buttonStyle(BrandPrimaryButton())
@@ -851,7 +888,7 @@ struct DesktopView: View {
                     ScrollViewReader { scroll in
                         ScrollView {
                             LazyVStack(spacing: 0) {
-                                ForEach(filtered, id: \.key) { row in
+                                ForEach(rows, id: \.key) { row in
                                     VStack(spacing: 0) {
                                         storageRow(id: row.key, item: row.item, value: row.value)
                                         Divider().padding(.horizontal, 10)
@@ -861,15 +898,15 @@ struct DesktopView: View {
                             .padding(12)
                         }
                         .onAppear {
-                            if let selected = model.selected { scroll.scrollTo(selected) }
+                            if let key = selection?.key { scroll.scrollTo(key) }
                         }
-                        .onChange(of: model.selected) { selected in
-                            if let selected { scroll.scrollTo(selected) }
+                        .onChange(of: selection?.key) { key in
+                            if let key { scroll.scrollTo(key) }
                         }
                     }
-                    if let id = model.selected, let row = filtered.first(where: { $0.key == id }) {
+                    if let selection {
                         Divider()
-                        ScrollView { details(id, row.value).padding(18) }
+                        ScrollView { details(selection.key, selection.value).padding(18) }
                             .frame(maxHeight: 190).background(Brand.canvas(scheme))
                     }
                 }
@@ -895,7 +932,7 @@ struct DesktopView: View {
                     Text(dropboxReconnectMessage).font(.callout).foregroundStyle(.secondary)
                 }.fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("Storage Settings") { section = .settings }
+                Button("Storage Settings", action: openStorageSettings)
                     .fixedSize()
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
@@ -1212,6 +1249,13 @@ struct DesktopView: View {
         section = .storage
     }
 
+    /// Clear filters that would hide the new item when it reaches the storage list.
+    private func revealRegistration(_ id: String, name: String, mode: String) {
+        if filter != "all" && filter != mode { filter = "all" }
+        if !search.isEmpty && !name.localizedCaseInsensitiveContains(search) { search = "" }
+        model.selected = id
+    }
+
     /// Copy the selected job's diagnostic metadata as plain text for support.
     private func copyReport(_ entry: ActivityEntry) -> Bool {
         let job = entry.record
@@ -1260,12 +1304,22 @@ struct DesktopView: View {
 
     private var settings: some View {
         SettingsWorkspace(original: model.status["preferences"] as? Record ?? [:],
-                          available: model.connection == .connected) { category in
+                          available: model.connection == .connected,
+                          category: $settingsCategory, edits: $preferenceEdits) { category in
             settingsActions(category)
                 .disabled(model.connection != .connected && category != .service && category != .diagnostics && category != .cleanup)
         } save: { value, onFailure, completion in
-            model.send([["command":"preferences","value":value]], onFailure: onFailure) { _ in completion() }
+            model.send([["command":"preferences","value":value]], onFailure: onFailure) { result in
+                if let preferences = result as? Record { model.status["preferences"] = preferences }
+                completion()
+            }
         }
+    }
+
+    /// Open the Dropbox configuration directly from a storage message or action.
+    private func openStorageSettings() {
+        settingsCategory = .storage
+        section = .settings
     }
 
     /// Render settings that act directly on storage or the service.
@@ -1405,7 +1459,7 @@ struct DesktopView: View {
                 return
             }
             guard status["environment"] is Record else {
-                section = .settings
+                openStorageSettings()
                 model.error = "Choose your Dropbox folder in Settings, then try the Finder action again."
                 return
             }
@@ -1514,7 +1568,7 @@ struct DesktopView: View {
 
     /// Prepare a storage draft from the native picker, manual path or drag and drop.
     private func begin(_ url: URL) {
-        guard let root = environment?["dropbox"] as? String else { section = .settings; return }
+        guard let root = environment?["dropbox"] as? String else { openStorageSettings(); return }
         guard !dropboxUnavailable else { model.error = dropboxReconnectMessage; return }
         let path = storagePath(url)
         let name = url.lastPathComponent
@@ -1568,17 +1622,53 @@ struct DesktopView: View {
                 onFailure("Restart the DropBoxMate background service from this installation, then try again.")
                 return
             }
-            let requests: [Record] = draft.editing ? [["command":"update_item","item":item]] :
-                [["command":"add", "item":item, "review_first":true],
-                 ["command":"queue", "id":draft.id, "action":["kind":check ? "preflight" : "reconcile"],
-                  "first_run_confirmed":!check]]
-            model.send(requests, onFailure: onFailure) { result in
-                self.draft = nil
-                self.model.selected = draft.id
-                if draft.editing, (result as? Record)?["queued"] as? Bool == true { section = .activity }
-                if check, let job = result as? Int { reviewAfterCheck = (draft.id, job) }
+            if draft.editing {
+                model.send([["command":"update_item", "item":item]], onFailure: onFailure) { result in
+                    self.draft = nil
+                    self.model.selected = draft.id
+                    if (result as? Record)?["queued"] as? Bool == true { section = .activity }
+                }
+            } else {
+                register(draft, item: item, onFailure: onFailure)
             }
         } cancel: { draft = nil }
+    }
+
+    /// Keep a confirmed registration when the service cannot confirm its first queued operation.
+    private func register(_ value: Draft, item: Record, onFailure: @escaping (String) -> Void) {
+        let check = value.checksSourceBeforeFirstRun
+        let firstRun: Record = ["command":"queue", "id":value.id, "action":["kind":check ? "preflight" : "reconcile"],
+                                "first_run_confirmed":!check]
+        model.send([["command":"add", "item":item, "review_first":true]], onFailure: { error in
+            recoverRegistration(value, error: error, onFailure: onFailure)
+        }) { _ in
+            model.send([firstRun], onFailure: { error in
+                let operation = check ? "the source check" : "the first operation"
+                registrationWarning = "“\(value.name)” was added. DropBoxMate couldn’t confirm \(operation). Check Activity before trying again with Run Now.\n\n\(error)"
+                revealRegistration(value.id, name: value.name, mode: value.mode)
+                draft = nil
+            }) { result in
+                revealRegistration(value.id, name: value.name, mode: value.mode)
+                draft = nil
+                if check, let job = result as? Int { reviewAfterCheck = (value.id, job) }
+            }
+        }
+    }
+
+    /// Look for the exact registration if Add may have succeeded without a readable reply.
+    private func recoverRegistration(_ value: Draft, error: String, onFailure: @escaping (String) -> Void) {
+        model.send([["command":"list"]], onFailure: { _ in onFailure(error) }) { result in
+            let items = (result as? [Record] ?? []).lazy.compactMap { $0["item"] as? Record }
+            guard let item = items.first(where: { $0["id"] as? String == value.id }) else {
+                onFailure(error)
+                return
+            }
+            let name = item["name"] as? String ?? value.name
+            let mode = item["mode"] as? String ?? value.mode
+            registrationWarning = "“\(name)” is registered. Review its saved policy and check Activity before starting its first operation with Run Now.\n\n\(error)"
+            revealRegistration(value.id, name: name, mode: mode)
+            draft = nil
+        }
     }
 
     /// Configure the namespace after selecting the local Dropbox directory.
@@ -2070,16 +2160,151 @@ private struct CleanupState {
     var progress: Progress?
 }
 
+/// A page of paths from the current cleanup plan.
+private struct CleanupPathPage {
+    let paths: [String]
+    let next: Int
+    let done: Bool
+    let total: Int?
+}
+
+/// Identifies one category and the scan it belongs to.
+private struct CleanupPathReview: Identifiable {
+    let id: String
+    let title: String
+    let count: Int
+    let token: String
+    let searchAvailable: Bool
+}
+
+/// Show the exact paths included in a cleanup category before it is moved to Trash.
+private struct CleanupPathSheet: View {
+    let review: CleanupPathReview
+    let model: StorageModel
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var paths: [String] = []
+    @State private var next = 0
+    @State private var done = false
+    @State private var loading = false
+    @State private var error: String?
+    @State private var searchText = ""
+    @State private var query = ""
+    @State private var matchingCount: Int?
+
+    private var searchTerm: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var resultCount: String {
+        let shown = paths.count.formatted()
+        if let matchingCount {
+            return "\(shown) of \(matchingCount.formatted()) \(matchingCount == 1 ? "matching entry" : "matching entries")"
+        }
+        return "\(shown) of \(review.count.formatted()) \(review.count == 1 ? "entry" : "entries")"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FormHeading(title: review.title, symbol: "folder",
+                        subtitle: "These paths are from your last scan. The checkbox on the Cleanup page selects the whole category.")
+                .padding(20)
+            if review.searchAvailable {
+                HStack {
+                    TextField("Search paths (case-sensitive)", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(applySearch)
+                    Button("Search", action: applySearch)
+                        .disabled(loading || searchTerm == query)
+                    if !searchText.isEmpty || !query.isEmpty {
+                        Button("Clear") {
+                            searchText = ""
+                            applySearch()
+                        }.disabled(loading)
+                    }
+                }.padding(.horizontal, 20).padding(.bottom, 12)
+            }
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(paths, id: \.self) { path in
+                        Text(path)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 8)
+                        Divider()
+                    }
+                    if done && paths.isEmpty {
+                        Text(query.isEmpty ? "No entries in this scan." : "No paths match your search.")
+                            .foregroundStyle(.secondary).padding(.vertical, 8)
+                    }
+                }.padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+            }
+            FormFooter {
+                Text(resultCount)
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if loading {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading entries")
+                } else if !done {
+                    Button(error == nil ? "Load More" : "Try Again", action: load)
+                }
+                Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
+            }
+        }
+        .frame(width: 560, height: 440)
+        .background(Brand.canvas(scheme))
+        .onAppear(perform: load)
+    }
+
+    /// Start the filter from the beginning of the recorded category.
+    private func applySearch() {
+        guard !loading, searchTerm != query else { return }
+        query = searchTerm
+        paths = []
+        next = 0
+        done = false
+        matchingCount = nil
+        load()
+    }
+
+    /// Append the next page and retain the current list if a request fails.
+    private func load() {
+        guard !loading, !done else { return }
+        loading = true
+        error = nil
+        model.readCleanupPaths(token: review.token, category: review.id, query: query, after: next) { result in
+            loading = false
+            switch result {
+            case .success(let page):
+                paths.append(contentsOf: page.paths)
+                next = page.next
+                done = page.done
+                if let total = page.total { matchingCount = total }
+            case .failure(let failure):
+                error = failure.localizedDescription
+            }
+        }
+    }
+}
+
 /// Review cleanup categories and move selected groups to Trash in one operation.
 private struct CleanupView: View {
     @ObservedObject var model: StorageModel
     @Binding var cleanup: CleanupState
     @State private var showingConfirmation = false
+    @State private var pathReview: CleanupPathReview?
 
     /// A group of entries governed by the same cleanup rule.
     private struct Group: Identifiable {
         let id: String
         let title: String
+        let explanation: String
         let count: Int
         let bytes: Int64
         let partial: Bool
@@ -2089,25 +2314,44 @@ private struct CleanupView: View {
 
     private var groups: [Group] {
         let definitions = [
-            ("excluded_backup", "Excluded files in Dropbox backups"),
-            ("excluded_recovery", "Recovery copies matching exclusions"),
-            ("untracked", "Recovery copies without a source record"),
-            ("history", "Other Recovery history"),
-            ("protected", "Recovery copies used by conflicts")
+            ("excluded_backup", "Excluded files in Dropbox backups",
+             "Backup copies that now match your exclusions. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy."),
+            ("excluded_recovery", "Recovery copies matching exclusions",
+             "Previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery."),
+            ("untracked", "Recovery copies without a source record",
+             "Earlier or imported versions this Mac cannot match to an original path. Some may be the only remaining copy."),
+            ("history", "Other Recovery history",
+             "Previous versions with a recorded source that do not match current exclusions. Cleanup keeps them in Recovery."),
+            ("protected", "Recovery copies used by conflicts",
+             "Versions kept while a sync conflict is unresolved. Cleanup protects the copies needed to resolve it.")
         ]
         let values = cleanup.report?["groups"] as? [String: Record] ?? [:]
-        return definitions.compactMap { id, title in
+        return definitions.compactMap { id, title, explanation in
             guard let group = values[id], let count = group["count"] as? Int, count > 0 else { return nil }
-            return Group(id: id, title: title, count: count, bytes: group["bytes"] as? Int64 ?? 0,
+            return Group(id: id, title: title, explanation: explanation, count: count, bytes: group["bytes"] as? Int64 ?? 0,
                          partial: group["partial"] as? Bool ?? false)
         }
     }
 
+    private var selectedGroups: [Group] {
+        groups.filter { cleanup.selected.contains($0.id) }
+    }
+
     private var selectedCount: Int {
-        groups.filter { cleanup.selected.contains($0.id) }.reduce(0) { $0 + $1.count }
+        selectedGroups.reduce(0) { $0 + $1.count }
+    }
+
+    /// Format the selected entries' combined estimate, including any incomplete group.
+    private var selectedSize: String {
+        let bytes = selectedGroups.reduce(Int64(0)) { $0 + $1.bytes }
+        return size(bytes) + (selectedGroups.contains(where: \.partial) ? "+" : "")
     }
 
     private var canRun: Bool { !cleanup.running && model.connection == .connected }
+    private var previewToken: String? {
+        guard cleanup.report?["preview_available"] as? Bool == true else { return nil }
+        return cleanup.report?["token"] as? String
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -2124,9 +2368,12 @@ private struct CleanupView: View {
                 }
                 Spacer()
                 if let database = cleanup.report?["database"] as? Record, cleanup.progress == nil {
-                    Button("Compact Database") { compact() }
-                        .help("Local database: \(size(database["bytes"] as? Int64 ?? 0)).")
-                        .disabled(!canRun)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Button("Compact Database") { compact() }
+                            .help("Local database: \(size(database["bytes"] as? Int64 ?? 0)).")
+                            .disabled(!canRun)
+                        Text("Frees local database space and keeps job history.").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             if let message = cleanup.message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -2140,13 +2387,32 @@ private struct CleanupView: View {
                     Label("Some online-only folders could not be scanned.", systemImage: "icloud")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                if let skippedBackups = report["skipped_backups"] as? Int, skippedBackups > 0 {
+                    Label(skippedBackups == 1
+                          ? "Skipped 1 backup folder whose managed path contains a symbolic link."
+                          : "Skipped \(skippedBackups.formatted()) backup folders whose managed paths contain symbolic links.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(Brand.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if groups.isEmpty {
                     Text("No cleanup entries found in the scanned folders.").foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                 } else {
+                    Text(groups.contains(where: \.partial)
+                         ? "Each entry can be a file or folder. Sizes estimate space used on this Mac. A + marks an incomplete estimate."
+                         : "Each entry can be a file or folder. Sizes estimate space used on this Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
                     results
+                    Text("Dropbox can sync removals to other Macs. Emptying the Trash may free space on this Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Text("\(selectedCount.formatted()) selected").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(selectedCount.formatted()) selected")
+                            if selectedCount > 0 {
+                                Text("\(selectedSize) estimated on this Mac").font(.caption)
+                            }
+                        }.foregroundStyle(.secondary)
                         Spacer()
                         Button("Move Selected to Trash…") { showingConfirmation = true }
                             .disabled(!canRun || selectedCount == 0)
@@ -2154,49 +2420,69 @@ private struct CleanupView: View {
                 }
             } else {
                 if cleanup.message == nil && cleanup.error == nil {
-                    Text("Scan Recovery and Dropbox backups, then choose which groups to move to Trash.")
+                    Text("Scan Recovery and Dropbox backups to see what you can clean up. The scan leaves your files in place.")
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
         }
         .padding(16)
+        .sheet(item: $pathReview) { review in
+            CleanupPathSheet(review: review, model: model) { pathReview = nil }
+        }
         .confirmationDialog("Move \(selectedCount.formatted()) \(selectedCount == 1 ? "entry" : "entries") to Trash?",
                             isPresented: $showingConfirmation,
                             titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive, action: clean)
         } message: {
-            if cleanup.selected.contains("untracked") {
-                Text("Copies without a source record may contain the only version. Dropbox can sync the removal to other Macs.")
-            } else {
-                Text("DropBoxMate will move entries that still match your exclusions to Trash. Dropbox can sync the removal to other Macs.")
-            }
+            let categories = selectedGroups.map(\.title).joined(separator: "\n")
+            Text("\(categories)\n\n\(selectedSize) estimated on this Mac. Check that you have any files or versions you want to keep. Some selected copies may be the only version.\n\nDropBoxMate rechecks the selected entries before moving them to Trash. Dropbox can sync the removals to other Macs.")
         }
     }
 
-    /// Show the candidate groups and make protected groups read-only.
+    /// Show the effect and estimated local size of each group alongside its selection control.
     private var results: some View {
-        Table(groups) {
-            TableColumn("Clean") { group in
-                if group.selectable {
-                    Toggle(group.title, isOn: Binding(
-                        get: { cleanup.selected.contains(group.id) },
-                        set: { value in
-                            if value { cleanup.selected.insert(group.id) } else { cleanup.selected.remove(group.id) }
+        let rows = groups
+        return ScrollView {
+            VStack(spacing: 0) {
+                ForEach(rows) { group in
+                    HStack(alignment: .top, spacing: 10) {
+                        if group.selectable {
+                            Toggle(group.title, isOn: Binding(
+                                get: { cleanup.selected.contains(group.id) },
+                                set: { value in
+                                    if value { cleanup.selected.insert(group.id) } else { cleanup.selected.remove(group.id) }
+                                }
+                            )).labelsHidden().toggleStyle(.checkbox).disabled(!canRun)
+                                .accessibilityHint(group.explanation)
+                        } else {
+                            Image(systemName: "lock").foregroundStyle(.secondary).accessibilityHidden(true)
                         }
-                    )).labelsHidden().toggleStyle(.checkbox).disabled(!canRun)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(group.title).font(.callout.weight(.semibold))
+                            Text(group.explanation).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if group.selectable, let token = previewToken {
+                                Button("Review Entries…") {
+                                    pathReview = CleanupPathReview(id: group.id, title: group.title,
+                                                                   count: group.count, token: token,
+                                                                   searchAvailable: cleanup.report?["preview_search_available"] as? Bool == true)
+                                }.buttonStyle(.link).disabled(!canRun)
+                                    .accessibilityLabel("Review entries in \(group.title)")
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
+                            Text("\(group.count.formatted()) \(group.count == 1 ? "entry" : "entries")")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.fixedSize()
+                    }.padding(12)
+                    if group.id != rows.last?.id { Divider() }
                 }
-            }.width(44)
-            TableColumn("Category") { group in
-                Text(group.title).lineLimit(2).help(group.title)
-            }.width(min: 150)
-            TableColumn("Entries") { group in
-                Text(group.count, format: .number).monospacedDigit()
-            }.width(min: 48, ideal: 58)
-            TableColumn("On this Mac") { group in
-                Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
-            }.width(min: 70, ideal: 88)
-        }
+            }
+        }.frame(maxHeight: .infinity)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     /// Scan once and preselect groups that currently match exclusions.
@@ -2220,13 +2506,14 @@ private struct CleanupView: View {
         cleanup.error = nil
         let progress = Progress(totalUnitCount: Int64(selectedCount))
         cleanup.progress = progress
-        model.trashCleanup(token: token, categories: cleanup.selected.sorted(), progress: progress) { moved, skipped, failed, error, finished in
+        model.trashCleanup(token: token, categories: cleanup.selected.sorted(), progress: progress) { moved, skipped, failed, skippedBackups, error, finished in
             if !finished {
                 if !progress.isCancelled { cleanup.message = "Moved \(moved.formatted()) to Trash…" }
                 return
             }
             var summary = "Moved \(moved.formatted()) to Trash."
             if skipped > 0 { summary += " Skipped \(skipped.formatted()) changed or unavailable entries." }
+            if skippedBackups { summary += " Some backup folders could not be rechecked because their managed paths contain symbolic links." }
             if failed > 0 { summary += " Couldn’t move \(failed.formatted()) entries." }
             if progress.isCancelled { summary += " Cleanup stopped." }
             cleanup = CleanupState(message: summary, error: error)
@@ -2291,49 +2578,55 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
     }
 }
 
+/// Keep unsaved values and save feedback while the window displays another page.
+private struct PreferenceEdits {
+    var values: Record = [:]
+    var pacing: String?
+    var reserve: String?
+    var retention: String?
+    var exclusionInput: String?
+    var saving = false
+    var failure: String?
+    var saved = false
+
+    var modified: Bool { !values.isEmpty || pacing != nil || reserve != nil || retention != nil || exclusionInput != nil }
+}
+
 /// One workspace for app settings, preference edits and service actions.
-struct SettingsWorkspace<Actions: View>: View {
+private struct SettingsWorkspace<Actions: View>: View {
     let original: Record
     let available: Bool
+    @Binding var category: SettingsCategory
+    @Binding var edits: PreferenceEdits
     @ViewBuilder let actions: (SettingsCategory) -> Actions
     let save: (Record, @escaping (String) -> Void, @escaping () -> Void) -> Void
-    @State private var draft: Record?
-    @State private var page: SettingsCategory? = .storage
-    @State private var pacing: String?
-    @State private var reserve: String?
-    @State private var retention: String?
-    @State private var exclusionInput: String?
-    @State private var saving = false
-    @State private var failure: String?
-    @State private var saved = false
     @Environment(\.colorScheme) private var scheme
 
-    private var value: Record { draft ?? original }
-    private var category: SettingsCategory { page ?? .storage }
-    private var modified: Bool { draft != nil || pacing != nil || reserve != nil || retention != nil || exclusionInput != nil }
+    private var value: Record { original.merging(edits.values) { _, edited in edited } }
 
     /// Bind one typed control to the preferences payload.
     private func binding<T>(_ key: String, _ fallback: T) -> Binding<T> {
         Binding { value[key] as? T ?? fallback } set: {
-            var updated = value
-            updated[key] = $0
-            draft = updated
-            saved = false
+            edits.values[key] = $0
         }
     }
 
     /// Keep raw input visible until validation succeeds.
-    private func numeric(_ input: Binding<String?>, key: String, fallback: Int) -> Binding<String> {
-        Binding { input.wrappedValue ?? String(value[key] as? Int ?? fallback) }
+    private func numeric(_ input: Binding<String?>, key: String, fallback: UInt64) -> Binding<String> {
+        Binding { input.wrappedValue ?? String(value[key] as? UInt64 ?? fallback) }
             set: { input.wrappedValue = $0 }
     }
 
-    private var pacingText: Binding<String> { numeric($pacing, key: "transfer_mib_per_second", fallback: 0) }
-    private var reserveText: Binding<String> { numeric($reserve, key: "minimum_free_mib", fallback: 0) }
-    private var retentionText: Binding<String> { numeric($retention, key: "default_retention_days", fallback: 30) }
+    private var pacingText: Binding<String> { numeric($edits.pacing, key: "transfer_mib_per_second", fallback: 0) }
+    private var reserveText: Binding<String> { numeric($edits.reserve, key: "minimum_free_mib", fallback: 0) }
+    private var retentionText: Binding<String> { numeric($edits.retention, key: "default_retention_days", fallback: 30) }
     private var pacingIssue: String? { UInt64(pacingText.wrappedValue) == nil ? "Enter zero or a positive whole number." : nil }
     private var reserveIssue: String? { UInt64(reserveText.wrappedValue) == nil ? "Enter zero or a positive whole number." : nil }
-    private var retentionIssue: String? { !(1...36500).contains(Int(retentionText.wrappedValue) ?? 0) ? "Enter between 1 and 36,500 days." : nil }
+    private var retentionIssue: String? { !(1...36500).contains(UInt64(retentionText.wrappedValue) ?? 0) ? "Enter between 1 and 36,500 days." : nil }
+    private var invalidEdits: Bool {
+        (edits.pacing != nil && pacingIssue != nil) || (edits.reserve != nil && reserveIssue != nil) ||
+            (edits.retention != nil && retentionIssue != nil)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -2341,7 +2634,7 @@ struct SettingsWorkspace<Actions: View>: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(SettingsCategory.allCases) { item in
                         WorkspaceNavigationButton(title: item.rawValue, symbol: item.symbol, selected: category == item) {
-                            page = item
+                            category = item
                         }
                     }
                 }.padding(10)
@@ -2360,23 +2653,26 @@ struct SettingsWorkspace<Actions: View>: View {
                             case .notifications: notifications
                             default: processing
                             }
-                            if let failure {
-                                Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(.red)
-                            }
                         }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
-                    }.disabled(!available || saving)
+                    }.disabled(!available || edits.saving)
                 } else {
                     actions(category)
                 }
-                if category.editsPreferences || modified {
+                if let failure = edits.failure {
+                    Label(failure, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20).padding(.bottom, 12)
+                }
+                if category.editsPreferences || edits.modified {
                     FormFooter {
-                        Button("Revert", action: reset).disabled(!modified || saving)
+                        Button("Revert") { edits = PreferenceEdits() }.disabled(!edits.modified || edits.saving)
                         Spacer()
-                        if saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
-                        if saved && !modified { Label("Saved", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+                        if edits.saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
+                        if edits.saved && !edits.modified { Label("Saved", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
                         Button("Save Preferences", action: commit).buttonStyle(BrandPrimaryButton())
                             .keyboardShortcut(.defaultAction)
-                            .disabled(!available || !modified || saving || pacingIssue != nil || reserveIssue != nil || retentionIssue != nil)
+                            .disabled(!available || !edits.modified || edits.saving || invalidEdits)
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2409,8 +2705,8 @@ struct SettingsWorkspace<Actions: View>: View {
             }
             LabelledField(title: "Default retention", placeholder: "30", text: retentionText, issue: retentionIssue, unit: "days")
             LabelledField(title: "Default exclusions", placeholder: "*.tmp, cache/**", text: Binding(
-                get: { exclusionInput ?? (value["default_exclusions"] as? [String] ?? []).joined(separator: ", ") },
-                set: { exclusionInput = $0 }))
+                get: { edits.exclusionInput ?? (value["default_exclusions"] as? [String] ?? []).joined(separator: ", ") },
+                set: { edits.exclusionInput = $0 }))
         }
     }
 
@@ -2430,37 +2726,24 @@ struct SettingsWorkspace<Actions: View>: View {
         }
     }
 
-    /// Reset unsaved editing state while preserving saved preferences.
-    private func reset() {
-        draft = nil
-        pacing = nil
-        reserve = nil
-        retention = nil
-        exclusionInput = nil
-        failure = nil
-    }
-
     /// Send only validated values to the service.
     private func commit() {
-        guard let speed = UInt64(pacingText.wrappedValue), let space = UInt64(reserveText.wrappedValue),
-              let retention = Int(retentionText.wrappedValue), (1...36500).contains(retention) else { return }
+        guard !invalidEdits else { return }
         var value = self.value
-        value["transfer_mib_per_second"] = speed
-        value["minimum_free_mib"] = space
-        value["default_retention_days"] = retention
-        if let exclusionInput {
+        if let input = edits.pacing, let speed = UInt64(input) { value["transfer_mib_per_second"] = speed }
+        if let input = edits.reserve, let space = UInt64(input) { value["minimum_free_mib"] = space }
+        if let input = edits.retention, let retention = UInt64(input) { value["default_retention_days"] = retention }
+        if let exclusionInput = edits.exclusionInput {
             value["default_exclusions"] = exclusionInput.components(separatedBy: ",")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         }
-        saving = true
-        failure = nil
+        edits.saving = true
+        edits.failure = nil
         save(value, { error in
-            saving = false
-            failure = error
+            edits.saving = false
+            edits.failure = error
         }, {
-            saving = false
-            reset()
-            saved = true
+            edits = PreferenceEdits(saved: true)
         })
     }
 }

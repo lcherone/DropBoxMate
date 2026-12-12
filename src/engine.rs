@@ -2851,6 +2851,12 @@ impl Engine {
         match request {
             Request::ScanCleanup { include_excluded } => self.scan_cleanup(include_excluded),
             Request::PlanCleanup => self.plan_cleanup(),
+            Request::CleanupPreview {
+                token,
+                category,
+                after,
+                query,
+            } => self.cleanup_preview(&token, &category, after, &query),
             Request::CleanupBatch { token, categories, after } => self.cleanup_batch(&token, &categories, after),
             Request::CompactDatabase => self.compact_database(),
             Request::ReviewCleanupVersion { path, identity } => self.review_cleanup_version(&path, &identity),

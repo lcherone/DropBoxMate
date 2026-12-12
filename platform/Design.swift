@@ -163,21 +163,29 @@ struct LocalPathView: View {
     @Environment(\.colorScheme) private var scheme
 
     private var issue: String? { kind.issue(for: path) }
+    private var canContinue: Bool { !path.isEmpty && issue == nil }
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
                 FormHeading(title: title, symbol: "folder", subtitle: "")
                 LabelledField(title: label, placeholder: kind.placeholder, text: $path, symbol: "folder", issue: issue)
+                    .onSubmit(continueWithPath)
             }.padding(24)
             FormFooter {
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Continue") { select(path) }
+                Button("Continue", action: continueWithPath)
                     .buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
-                    .disabled(path.isEmpty || issue != nil)
+                    .disabled(!canContinue)
             }
         }.frame(width: 490).background(Brand.canvas(scheme))
+    }
+
+    /// Submit from either the path field or the Continue button after validating the same value.
+    private func continueWithPath() {
+        guard canContinue else { return }
+        select(path)
     }
 }
 
