@@ -2399,6 +2399,7 @@ private struct CleanupView: View {
     }
 
     private var groups: [Group] {
+        let protectsReferences = cleanup.report?["reference_protection"] as? Bool == true
         let definitions = [
             ("excluded_backup", "Excluded files in Dropbox backups",
              "Backup copies that now match your exclusions. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy."),
@@ -2408,8 +2409,9 @@ private struct CleanupView: View {
              "Earlier or imported versions this Mac cannot match to an original path. Some may be the only remaining copy."),
             ("history", "Other Recovery history",
              "Previous versions with a recorded source that do not match current exclusions. Cleanup keeps them in Recovery."),
-            ("protected", "Recovery copies used by conflicts",
-             "Versions kept while a sync conflict is unresolved. Cleanup protects the copies needed to resolve it.")
+            ("protected", protectsReferences ? "Protected Recovery copies" : "Recovery copies used by conflicts",
+             protectsReferences ? "Cleanup keeps versions used by conflicts or covered by a registered Dropbox Reference." :
+                "Versions kept while a sync conflict is unresolved. Cleanup protects the copies needed to resolve it.")
         ]
         let values = cleanup.report?["groups"] as? [String: Record] ?? [:]
         return definitions.compactMap { id, title, explanation in
