@@ -109,8 +109,11 @@ Choose **Queue Operation** and check the result in **Activity**. If the local pa
 
 1. Under **Settings → Storage**, connect the local folder for the same Dropbox account. If you used a custom managed directory on the previous Mac, choose **Change Managed Directory…** and enter that same Dropbox-relative path before importing.
 2. Open **Review Dropbox Configuration…** under **Settings → Machine Recovery** if needed. Check the listed definitions and choose **Import Suspended**.
-3. In **Map Items on This Mac**, select an item and enter its full local path. **Save Mapping** records the path while keeping the item suspended.
-4. If you need a local copy, enter an unused destination and choose **Review Restore…**, then **Queue Verified Restore**. Choose **Done** and wait for **Completed** in **Activity**. Check the local path and files before choosing **More → Activate** on an item in **Managed Storage**.
+3. In **Map Items on This Mac**, select an item and enter the full path where this Mac should use its files. Choose **Save Mapping** to record the path and keep the item suspended. Look for **Mapping saved. The item is suspended.** below the actions.
+4. To restore a working copy at the mapped location, leave the saved path in **Local path** and make sure the destination is unused. Choose **Review Restore…**, then **Queue Verified Restore**. Choose **Done** and wait for **Completed** in **Activity**.
+5. Check the path and files before choosing **More → Activate** in **Managed Storage**. If you restored to a different working path, choose **More → Map Local Path…** to update the mapping first.
+
+A **Dropbox Reference** uses its existing Dropbox location. Activate it directly in **Managed Storage**, and use **Restore To…** if you need a separate local copy.
 
 Use **Export Configuration File…** to save a standalone copy of the policy definitions. To reuse those definitions, connect Dropbox in a fresh DropBoxMate environment and choose **Import File…** before registering items or publishing a portable configuration. To restore files, use the Dropbox folder that holds the corresponding copies.
 
