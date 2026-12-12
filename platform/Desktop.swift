@@ -610,6 +610,8 @@ struct DesktopView: View {
     @State private var pathEntry: PathEntry?
     @State private var pathCompletion: (() -> Void)?
     @State private var cleanup = CleanupState()
+    @State private var settingsCategory: SettingsCategory = .storage
+    @State private var preferenceEdits = PreferenceEdits()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let names = ["backup":"Backup", "sync":"Two-way Sync", "linked":"Linked Storage", "archive":"Cloud Archive", "reference":"Dropbox Reference"]
     private var environment: Record? { model.status["environment"] as? Record }
@@ -795,12 +797,12 @@ struct DesktopView: View {
             } else if environment == nil {
                 PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
                             message: "Select the local folder Dropbox already syncs on this Mac.") {
-                    Button("Open Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
+                    Button("Open Settings", action: openStorageSettings).buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty && dropboxUnavailable {
                 PageMessage(title: "Dropbox folder unavailable", symbol: "exclamationmark.icloud",
                             message: dropboxReconnectMessage) {
-                    Button("Storage Settings") { section = .settings }.buttonStyle(BrandPrimaryButton())
+                    Button("Storage Settings", action: openStorageSettings).buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty {
                 PageMessage(title: "Add your first item", symbol: "folder.badge.plus",
@@ -895,7 +897,7 @@ struct DesktopView: View {
                     Text(dropboxReconnectMessage).font(.callout).foregroundStyle(.secondary)
                 }.fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("Storage Settings") { section = .settings }
+                Button("Storage Settings", action: openStorageSettings)
                     .fixedSize()
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
@@ -1260,12 +1262,22 @@ struct DesktopView: View {
 
     private var settings: some View {
         SettingsWorkspace(original: model.status["preferences"] as? Record ?? [:],
-                          available: model.connection == .connected) { category in
+                          available: model.connection == .connected,
+                          category: $settingsCategory, edits: $preferenceEdits) { category in
             settingsActions(category)
                 .disabled(model.connection != .connected && category != .service && category != .diagnostics && category != .cleanup)
         } save: { value, onFailure, completion in
-            model.send([["command":"preferences","value":value]], onFailure: onFailure) { _ in completion() }
+            model.send([["command":"preferences","value":value]], onFailure: onFailure) { result in
+                if let preferences = result as? Record { model.status["preferences"] = preferences }
+                completion()
+            }
         }
+    }
+
+    /// Open the Dropbox configuration directly from a storage message or action.
+    private func openStorageSettings() {
+        settingsCategory = .storage
+        section = .settings
     }
 
     /// Render settings that act directly on storage or the service.
@@ -1405,7 +1417,7 @@ struct DesktopView: View {
                 return
             }
             guard status["environment"] is Record else {
-                section = .settings
+                openStorageSettings()
                 model.error = "Choose your Dropbox folder in Settings, then try the Finder action again."
                 return
             }
@@ -1514,7 +1526,7 @@ struct DesktopView: View {
 
     /// Prepare a storage draft from the native picker, manual path or drag and drop.
     private func begin(_ url: URL) {
-        guard let root = environment?["dropbox"] as? String else { section = .settings; return }
+        guard let root = environment?["dropbox"] as? String else { openStorageSettings(); return }
         guard !dropboxUnavailable else { model.error = dropboxReconnectMessage; return }
         let path = storagePath(url)
         let name = url.lastPathComponent
@@ -2319,34 +2331,36 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
     }
 }
 
+/// Keep unsaved values and save feedback while the window displays another page.
+private struct PreferenceEdits {
+    var values: Record = [:]
+    var pacing: String?
+    var reserve: String?
+    var retention: String?
+    var exclusionInput: String?
+    var saving = false
+    var failure: String?
+    var saved = false
+
+    var modified: Bool { !values.isEmpty || pacing != nil || reserve != nil || retention != nil || exclusionInput != nil }
+}
+
 /// One workspace for app settings, preference edits and service actions.
-struct SettingsWorkspace<Actions: View>: View {
+private struct SettingsWorkspace<Actions: View>: View {
     let original: Record
     let available: Bool
+    @Binding var category: SettingsCategory
+    @Binding var edits: PreferenceEdits
     @ViewBuilder let actions: (SettingsCategory) -> Actions
     let save: (Record, @escaping (String) -> Void, @escaping () -> Void) -> Void
-    @State private var draft: Record?
-    @State private var page: SettingsCategory? = .storage
-    @State private var pacing: String?
-    @State private var reserve: String?
-    @State private var retention: String?
-    @State private var exclusionInput: String?
-    @State private var saving = false
-    @State private var failure: String?
-    @State private var saved = false
     @Environment(\.colorScheme) private var scheme
 
-    private var value: Record { draft ?? original }
-    private var category: SettingsCategory { page ?? .storage }
-    private var modified: Bool { draft != nil || pacing != nil || reserve != nil || retention != nil || exclusionInput != nil }
+    private var value: Record { original.merging(edits.values) { _, edited in edited } }
 
     /// Bind one typed control to the preferences payload.
     private func binding<T>(_ key: String, _ fallback: T) -> Binding<T> {
         Binding { value[key] as? T ?? fallback } set: {
-            var updated = value
-            updated[key] = $0
-            draft = updated
-            saved = false
+            edits.values[key] = $0
         }
     }
 
@@ -2356,9 +2370,9 @@ struct SettingsWorkspace<Actions: View>: View {
             set: { input.wrappedValue = $0 }
     }
 
-    private var pacingText: Binding<String> { numeric($pacing, key: "transfer_mib_per_second", fallback: 0) }
-    private var reserveText: Binding<String> { numeric($reserve, key: "minimum_free_mib", fallback: 0) }
-    private var retentionText: Binding<String> { numeric($retention, key: "default_retention_days", fallback: 30) }
+    private var pacingText: Binding<String> { numeric($edits.pacing, key: "transfer_mib_per_second", fallback: 0) }
+    private var reserveText: Binding<String> { numeric($edits.reserve, key: "minimum_free_mib", fallback: 0) }
+    private var retentionText: Binding<String> { numeric($edits.retention, key: "default_retention_days", fallback: 30) }
     private var pacingIssue: String? { UInt64(pacingText.wrappedValue) == nil ? "Enter zero or a positive whole number." : nil }
     private var reserveIssue: String? { UInt64(reserveText.wrappedValue) == nil ? "Enter zero or a positive whole number." : nil }
     private var retentionIssue: String? { !(1...36500).contains(Int(retentionText.wrappedValue) ?? 0) ? "Enter between 1 and 36,500 days." : nil }
@@ -2369,7 +2383,7 @@ struct SettingsWorkspace<Actions: View>: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(SettingsCategory.allCases) { item in
                         WorkspaceNavigationButton(title: item.rawValue, symbol: item.symbol, selected: category == item) {
-                            page = item
+                            category = item
                         }
                     }
                 }.padding(10)
@@ -2388,23 +2402,26 @@ struct SettingsWorkspace<Actions: View>: View {
                             case .notifications: notifications
                             default: processing
                             }
-                            if let failure {
-                                Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(.red)
-                            }
                         }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
-                    }.disabled(!available || saving)
+                    }.disabled(!available || edits.saving)
                 } else {
                     actions(category)
                 }
-                if category.editsPreferences || modified {
+                if let failure = edits.failure {
+                    Label(failure, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20).padding(.bottom, 12)
+                }
+                if category.editsPreferences || edits.modified {
                     FormFooter {
-                        Button("Revert", action: reset).disabled(!modified || saving)
+                        Button("Revert") { edits = PreferenceEdits() }.disabled(!edits.modified || edits.saving)
                         Spacer()
-                        if saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
-                        if saved && !modified { Label("Saved", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+                        if edits.saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
+                        if edits.saved && !edits.modified { Label("Saved", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
                         Button("Save Preferences", action: commit).buttonStyle(BrandPrimaryButton())
                             .keyboardShortcut(.defaultAction)
-                            .disabled(!available || !modified || saving || pacingIssue != nil || reserveIssue != nil || retentionIssue != nil)
+                            .disabled(!available || !edits.modified || edits.saving || pacingIssue != nil || reserveIssue != nil || retentionIssue != nil)
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2437,8 +2454,8 @@ struct SettingsWorkspace<Actions: View>: View {
             }
             LabelledField(title: "Default retention", placeholder: "30", text: retentionText, issue: retentionIssue, unit: "days")
             LabelledField(title: "Default exclusions", placeholder: "*.tmp, cache/**", text: Binding(
-                get: { exclusionInput ?? (value["default_exclusions"] as? [String] ?? []).joined(separator: ", ") },
-                set: { exclusionInput = $0 }))
+                get: { edits.exclusionInput ?? (value["default_exclusions"] as? [String] ?? []).joined(separator: ", ") },
+                set: { edits.exclusionInput = $0 }))
         }
     }
 
@@ -2458,16 +2475,6 @@ struct SettingsWorkspace<Actions: View>: View {
         }
     }
 
-    /// Reset unsaved editing state while preserving saved preferences.
-    private func reset() {
-        draft = nil
-        pacing = nil
-        reserve = nil
-        retention = nil
-        exclusionInput = nil
-        failure = nil
-    }
-
     /// Send only validated values to the service.
     private func commit() {
         guard let speed = UInt64(pacingText.wrappedValue), let space = UInt64(reserveText.wrappedValue),
@@ -2476,19 +2483,17 @@ struct SettingsWorkspace<Actions: View>: View {
         value["transfer_mib_per_second"] = speed
         value["minimum_free_mib"] = space
         value["default_retention_days"] = retention
-        if let exclusionInput {
+        if let exclusionInput = edits.exclusionInput {
             value["default_exclusions"] = exclusionInput.components(separatedBy: ",")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         }
-        saving = true
-        failure = nil
+        edits.saving = true
+        edits.failure = nil
         save(value, { error in
-            saving = false
-            failure = error
+            edits.saving = false
+            edits.failure = error
         }, {
-            saving = false
-            reset()
-            saved = true
+            edits = PreferenceEdits(saved: true)
         })
     }
 }

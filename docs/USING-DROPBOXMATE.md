@@ -36,6 +36,8 @@ Open DropBoxMate from Applications once so macOS can discover the services. If t
 
 **Settings → Processing** controls concurrency, per-worker speed, the disk space reserve and battery behaviour. Two workers process independent jobs by default, with a choice of one to four. Jobs for a single item run in order, and storage-changing transitions run exclusively. Pause or cancel at a safe checkpoint.
 
+Pending preference edits stay in the current window while you switch pages. Choose **Save Preferences** to apply them or **Revert** to restore the saved values.
+
 Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Settings → Background Service** shows whether login startup is on. Turning it off leaves the current service running. If it needs repair after you move the app, choose **Repair Login Startup** to register the current copy. The menu bar companion provides quick actions and can start at login. Notification delivery requires macOS permission.
 
 When an item already has work in progress or queued, **Save Changes** adds the edit to Activity as a **Policy Change**. The edit applies after the earlier work for that item and before its later jobs. You can cancel a queued edit in Activity.
