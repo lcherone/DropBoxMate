@@ -263,7 +263,7 @@ struct RecoveryHistorySheet: View {
         }
         .frame(width: 620, height: 440)
         .background(Brand.canvas(scheme))
-        .task(id: refresh, load)
+        .task(id: refresh) { await load() }
     }
 
     /// Index same-name versions by saved second and label any copies that still share a displayed time.
