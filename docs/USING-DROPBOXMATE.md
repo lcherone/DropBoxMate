@@ -20,7 +20,7 @@ Use **Review Policy** to check the destination and what DropBoxMate will do. For
 
 If setup confirms the item was registered and asks you to check **Activity**, look for its first operation there. If no operation was queued, select the item in **Managed Storage** and choose **Run Now**.
 
-- **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. Continuous backups check expired retention even when the source has no new changes. Other schedules check retention when a backup runs.
+- **Backup** copies local changes into Dropbox. [Choose what happens after you delete a local file](#choose-how-backups-handle-deletions).
 - **Two-way Sync** reconciles changes from either location. Deleting a tracked file in one location also removes the unchanged file in the other and saves a copy in Recovery. When both versions change independently, [review the conflict](#resolve-a-two-way-sync-conflict) and choose what to keep.
 - **Linked Storage** verifies a managed copy, then links the original path to it. Clear any exclusion patterns under **Scheduling and file rules** so the managed copy includes every file. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
 - **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Archive policies with exclusions keep the original and skip the release reminder. After release, **Verify** and **Restore To…** remain available, and automatic runs wait for the local source to reappear. Use the Dropbox controls in Finder to make the archive online-only if desired.
@@ -29,6 +29,19 @@ If setup confirms the item was registered and asks you to check **Activity**, lo
 Both archive release and linked-original release stop if DropBoxMate detects changes during verification. Check the operation in **Activity** and review the retained original and Dropbox copy before retrying.
 
 Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
+
+## Choose how backups handle deletions
+
+When setting up a **Backup**, open **Scheduling and file rules** and choose a **Deleted files** policy. For an existing backup, select the item in **Managed Storage** and choose **More → Edit Policy…**. Use **Settings → Backup Defaults** to set the starting policy for new backups.
+
+| Policy | What DropBoxMate does when it detects a deleted source file |
+| :-- | :-- |
+| **Preserve Dropbox copies** | Keeps the file in the Dropbox backup. |
+| **Move to Recovery** | Saves the file in Recovery and removes it from the Dropbox backup. |
+| **Retain, then move to Recovery** | Keeps the file in the Dropbox backup for the chosen **Retention period**, measured from the backup that first detects the deletion. Once the period expires, DropBoxMate moves the file to Recovery. |
+| **Mirror deletions** | Removes the file from the Dropbox backup without creating a Recovery copy for that deletion. |
+
+These rules apply to files previously copied from a source folder. If the entire source is unavailable, the backup reports a failure and keeps the Dropbox copy. Continuous backups check for expired deletions even when the source has no new changes. Other schedules check expiry the next time a backup runs. Find files moved to Recovery through **More → Browse Recovery…**. [Restore guide](#restore-a-local-copy).
 
 ## Resolve a Two-way Sync conflict
 
