@@ -2187,7 +2187,7 @@ private struct CleanupPathSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             FormHeading(title: review.title, symbol: "folder",
-                        subtitle: "These paths are from your last scan. Cleanup checks them again before moving anything to Trash.")
+                        subtitle: "These paths are from your last scan. The checkbox on the Cleanup page selects the whole category.")
                 .padding(20)
             if review.searchAvailable {
                 HStack {
