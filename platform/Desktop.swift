@@ -808,7 +808,9 @@ struct DesktopView: View {
     }
 
     private var storage: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let rows = filtered
+        let selection = rows.first { $0.key == model.selected }
+        return VStack(alignment: .leading, spacing: 0) {
             if model.connection == .connected && dropboxUnavailable && !model.items.isEmpty {
                 dropboxBanner
             }
@@ -864,7 +866,7 @@ struct DesktopView: View {
                 }.padding(16).background(Brand.canvas(scheme))
                 overview.padding(.horizontal, 16).padding(.vertical, 10)
                 Divider()
-                if filtered.isEmpty {
+                if rows.isEmpty {
                     PageMessage(title: "No matching items", symbol: "magnifyingglass",
                                 message: "Try another search or clear the filters.") {
                         Button("Clear Filters") { search = ""; filter = "all" }.buttonStyle(BrandPrimaryButton())
@@ -873,7 +875,7 @@ struct DesktopView: View {
                     ScrollViewReader { scroll in
                         ScrollView {
                             LazyVStack(spacing: 0) {
-                                ForEach(filtered, id: \.key) { row in
+                                ForEach(rows, id: \.key) { row in
                                     VStack(spacing: 0) {
                                         storageRow(id: row.key, item: row.item, value: row.value)
                                         Divider().padding(.horizontal, 10)
@@ -883,15 +885,15 @@ struct DesktopView: View {
                             .padding(12)
                         }
                         .onAppear {
-                            if let selected = model.selected { scroll.scrollTo(selected) }
+                            if let key = selection?.key { scroll.scrollTo(key) }
                         }
-                        .onChange(of: model.selected) { selected in
-                            if let selected { scroll.scrollTo(selected) }
+                        .onChange(of: selection?.key) { key in
+                            if let key { scroll.scrollTo(key) }
                         }
                     }
-                    if let id = model.selected, let row = filtered.first(where: { $0.key == id }) {
+                    if let selection {
                         Divider()
-                        ScrollView { details(id, row.value).padding(18) }
+                        ScrollView { details(selection.key, selection.value).padding(18) }
                             .frame(maxHeight: 190).background(Brand.canvas(scheme))
                     }
                 }
@@ -1232,6 +1234,13 @@ struct DesktopView: View {
         }
         model.selected = id
         section = .storage
+    }
+
+    /// Clear filters that would hide the new item when it reaches the storage list.
+    private func revealRegistration(_ draft: Draft) {
+        if filter != "all" && filter != draft.mode { filter = "all" }
+        if !search.isEmpty && !draft.name.localizedCaseInsensitiveContains(search) { search = "" }
+        model.selected = draft.id
     }
 
     /// Copy the selected job's diagnostic metadata as plain text for support.
@@ -1606,8 +1615,12 @@ struct DesktopView: View {
                   "first_run_confirmed":!check]]
             model.send(requests, onFailure: onFailure) { result in
                 self.draft = nil
-                self.model.selected = draft.id
-                if draft.editing, (result as? Record)?["queued"] as? Bool == true { section = .activity }
+                if draft.editing {
+                    self.model.selected = draft.id
+                    if (result as? Record)?["queued"] as? Bool == true { section = .activity }
+                } else {
+                    revealRegistration(draft)
+                }
                 if check, let job = result as? Int { reviewAfterCheck = (draft.id, job) }
             }
         } cancel: { draft = nil }
