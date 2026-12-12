@@ -113,6 +113,11 @@ fn is_staging_entry(path: &Path) -> bool {
     if let Some(id) = name.strip_suffix(".tmp") {
         return is_id(id);
     }
+    if let Some(ids) = name.strip_prefix("unmanage-") {
+        return ids
+            .rsplit_once('-')
+            .is_some_and(|(item, job)| is_id(item) && job.parse::<i64>().is_ok_and(|id| id > 0));
+    }
     if let Some(ids) = name.strip_prefix("unlink-") {
         return ids
             .split_at_checked(ids.len().saturating_sub(37))
@@ -425,6 +430,7 @@ mod tests {
             format!(".dropboxmate-original-{item}"),
             format!(".dropboxmate-restore-{stage}"),
             format!(".dropboxmate-unlink-{item}-{stage}"),
+            format!(".dropboxmate-unmanage-{item}-8"),
         ] {
             assert!(is_staging_entry(Path::new(&name)), "{name}");
         }
@@ -435,6 +441,7 @@ mod tests {
             ".dropboxmate-custom.tmp".to_owned(),
             format!(".dropboxmate-archive-{item}.pdf"),
             format!(".dropboxmate-unlink-other-{stage}"),
+            ".dropboxmate-unmanage-notes-8".to_owned(),
         ] {
             assert!(!is_staging_entry(Path::new(&name)), "{name}");
         }
