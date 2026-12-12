@@ -588,6 +588,13 @@ def main():
                         devices.chmod(0o700)
                     assert call(state_a, "inspect_configuration") == previous
                     assert any(row["item"]["id"] == item_id for row in call(state_a, "list"))
+                    before = {row["id"] for row in call(state_a, "jobs") if row["item"] == item_id}
+                    for command in ("plan", "queue"):
+                        blocked = call(state_a, command, ok=False, id=item_id, action={"kind": "verify"})
+                        assert "Retry Unmanage in Activity" in blocked
+                    assert "Retry Unmanage in Activity" in call(state_a, "enable", ok=False, id=item_id, enabled=False)
+                    assert "Retry Unmanage in Activity" in call(state_a, "remove", ok=False, id=item_id)
+                    assert {row["id"] for row in call(state_a, "jobs") if row["item"] == item_id} == before
                     if remove_link:
                         assert not os.path.lexists(local_path)
                     else:

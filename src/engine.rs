@@ -3192,8 +3192,32 @@ impl Engine {
         Ok(())
     }
 
+    /// Direct new work to the existing Retry once Unmanage has changed the local path.
+    fn check_pending_unmanage(&self, request: &Request) -> Result<()> {
+        let id = match request {
+            Request::Enable { id, .. }
+            | Request::Remove { id }
+            | Request::Plan { id, .. }
+            | Request::Queue { id, .. }
+            | Request::ExcludePath { id, .. } => id,
+            Request::UpdateItem { item } => &item.id,
+            _ => return Ok(()),
+        };
+        let pending: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM unmanage_path WHERE item=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !pending,
+            "Retry Unmanage in Activity before starting a new operation on this item."
+        );
+        Ok(())
+    }
+
     /// Handle a service operation without performing long-running transfers.
     pub fn request(&mut self, request: Request) -> Result<Value> {
+        self.check_pending_unmanage(&request)?;
         self.check_configuration_edit(&request)?;
         match request {
             Request::ScanCleanup { include_excluded } => self.scan_cleanup(include_excluded),
