@@ -15,7 +15,7 @@ use std::{
         fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -88,6 +88,31 @@ fn write_response(stream: &mut UnixStream, result: Result<serde_json::Value>) ->
     message.push(b'\n');
     stream.write_all(&message)?;
     Ok(())
+}
+
+/// Identify staging names without treating user files with the same prefix as temporary.
+fn is_staging_entry(path: &Path) -> bool {
+    let Some(name) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".dropboxmate-"))
+    else {
+        return false;
+    };
+    let is_id = |value| uuid::Uuid::parse_str(value).is_ok();
+    if let Some(id) = name.strip_suffix(".tmp") {
+        return is_id(id);
+    }
+    if let Some(ids) = name.strip_prefix("unlink-") {
+        return ids
+            .split_at_checked(ids.len().saturating_sub(37))
+            .and_then(|(item, suffix)| suffix.strip_prefix('-').map(|stage| (item, stage)))
+            .is_some_and(|(item, stage)| is_id(item) && is_id(stage));
+    }
+    ["archive-", "link-", "original-", "restore-"]
+        .iter()
+        .filter_map(|prefix| name.strip_prefix(prefix))
+        .any(is_id)
 }
 
 type WatchRoots = BTreeMap<PathBuf, (u64, u64)>;
@@ -317,11 +342,7 @@ fn main() -> Result<()> {
                     if event.kind.is_access() {
                         continue;
                     }
-                    events.extend(event.paths.into_iter().filter(|path| {
-                        !path
-                            .file_name()
-                            .is_some_and(|name| name.to_string_lossy().starts_with(".dropboxmate-"))
-                    }));
+                    events.extend(event.paths.into_iter().filter(|path| !is_staging_entry(path)));
                 }
                 _ => events.extend(watched.keys().cloned()),
             }
@@ -369,5 +390,37 @@ fn main() -> Result<()> {
             workers[index].send(job)?;
         }
         thread::sleep(Duration::from_millis(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keep ignoring transfers while watching ordinary files with a similar name.
+    #[test]
+    fn staging_patterns_preserve_user_filenames() {
+        let item = "3b599a9d-2520-4383-8408-de462e1da29c";
+        let stage = "c506a945-322b-4743-8cbc-bae5baf14bf0";
+        for name in [
+            format!(".dropboxmate-{stage}.tmp"),
+            format!(".dropboxmate-archive-{item}"),
+            format!(".dropboxmate-link-{item}"),
+            format!(".dropboxmate-original-{item}"),
+            format!(".dropboxmate-restore-{stage}"),
+            format!(".dropboxmate-unlink-{item}-{stage}"),
+        ] {
+            assert!(is_staging_entry(Path::new(&name)), "{name}");
+        }
+        for name in [
+            ".dropboxmate-notes".to_owned(),
+            ".dropboxmate-original-draft".to_owned(),
+            ".dropboxmate-unlink-回復".to_owned(),
+            ".dropboxmate-custom.tmp".to_owned(),
+            format!(".dropboxmate-archive-{item}.pdf"),
+            format!(".dropboxmate-unlink-other-{stage}"),
+        ] {
+            assert!(!is_staging_entry(Path::new(&name)), "{name}");
+        }
     }
 }
