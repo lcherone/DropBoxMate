@@ -86,8 +86,13 @@ def main():
                 action = {"kind": kind, **fields}
                 assert call(state_a, "plan", id=id_, action=action)["effects"]
                 number = call(state_a, "queue", id=id_, action=action, first_run_confirmed=(kind == "reconcile"))
+                return finished_job(number, outcome)
+
+            def finished_job(number, outcome):
+                """Read the terminal result of an existing job."""
                 row = wait(lambda: next((row for row in call(state_a, "jobs") if row["id"] == number
-                                        and row["state"] not in ("queued", "running")), None), f"job {number}")
+                                        and row["state"] in ("completed", "failed", "cancelled", "recovery_required")),
+                                        None), f"job {number}")
                 assert row["state"] == outcome, row
                 return row
 
@@ -383,7 +388,7 @@ def main():
 
             sync = directory("sync")
             put(sync / "shared", "initial")
-            id_sync = add("sync", "sync", sync)
+            id_sync = add("sync", "sync", sync, exclusions=["shape/excluded-link"])
             job(id_sync)
             sync_remote = root / "Managed/sync/shared"
             put(sync_remote, "cloud edit")
@@ -410,6 +415,49 @@ def main():
                 job(id_sync, "resolve", path="shared", choice=choice)
                 assert (sync / "shared").read_text() == sync_remote.read_text()
                 assert not call(state_a, "conflicts", id=id_sync)
+
+            local_shape = sync / "shape"
+            remote_shape = sync_remote.with_name("shape")
+            put(local_shape, "original file")
+            job(id_sync)
+            local_shape.unlink()
+            local_shape.mkdir()
+            put(local_shape / "nested", "local child")
+            remote_shape.unlink()
+            job(id_sync)
+            conflict, = call(state_a, "conflicts", id=id_sync)
+            assert conflict["path"] == "shape" and conflict["versions"]["local"] == "directory"
+            assert not remote_shape.exists()
+            assert (Path(conflict["versions"]["preserved"]) / "nested").read_text() == "local child"
+            for choice in ("local", "dropbox", "both"):
+                action = {"kind": "resolve", "path": "shape", "choice": choice}
+                assert "Resolved Manually" in call(state_a, "plan", ok=False, id=id_sync, action=action)
+            action = {"kind": "resolve", "path": "shape", "choice": "dropbox"}
+            queued = call(state_a, "queue", id=id_sync, action=action)
+            assert "Resolved Manually" in finished_job(queued, "failed")["error"]
+            assert (local_shape / "nested").read_text() == "local child"
+            assert not remote_shape.exists()
+
+            remote_shape.mkdir()
+            put(remote_shape / "nested", "remote child")
+            (local_shape / "excluded-link").symlink_to(sync / "shared")
+            job(id_sync)
+            assert call(state_a, "conflicts", id=id_sync) == [conflict]
+            assert (local_shape / "nested").read_text() == "local child"
+            assert (remote_shape / "nested").read_text() == "remote child"
+            failed = job(id_sync, "resolve", "failed", path="shape", choice="manual")
+            assert "match in both locations" in failed["error"]
+            assert call(state_a, "conflicts", id=id_sync) == [conflict]
+            put(remote_shape / "nested", "local child")
+            call(state_a, "retry", job=failed["id"])
+            finished_job(failed["id"], "completed")
+            assert not call(state_a, "conflicts", id=id_sync)
+            put(local_shape / "nested", "after resolution")
+            job(id_sync)
+            assert (remote_shape / "nested").read_text() == "after resolution"
+            assert (local_shape / "excluded-link").is_symlink()
+            assert not (remote_shape / "excluded-link").is_symlink()
+
             sync_remote.unlink()
             (sync / "dir").mkdir()
             put(sync / "dir/nested", "nested")
@@ -420,7 +468,7 @@ def main():
             assert not (root / "Managed/sync/dir").exists()
             assert not (sync / "shared").exists()
             job(id_sync, "transition", mode="backup")
-            print("PASS two-way sync, conflict choices, recoverable deletion and transition", flush=True)
+            print("PASS two-way sync, file and folder conflicts, recoverable deletion and transition", flush=True)
 
             link = directory("link")
             put(link / "image", "image")
