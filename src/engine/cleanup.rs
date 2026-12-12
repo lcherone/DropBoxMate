@@ -96,7 +96,7 @@ impl Engine {
         };
         transaction.commit()?;
         Ok(
-            json!({"token": token, "preview_available": true, "groups": groups,
+            json!({"token": token, "preview_available": true, "preview_search_available": true, "groups": groups,
                   "skipped_offline": coverage.skipped_offline, "skipped_backups": coverage.skipped_backups,
                   "database": self.cleanup_database_size()?}),
         )
@@ -111,7 +111,13 @@ impl Engine {
     }
 
     /// Page over the scan's recorded paths without rechecking or opening files.
-    pub(super) fn cleanup_preview(&self, token: &str, category: &str, after: i64) -> Result<Value> {
+    pub(super) fn cleanup_preview(
+        &self,
+        token: &str,
+        category: &str,
+        after: i64,
+        query: &str,
+    ) -> Result<Value> {
         ensure!(
             self.cleanup_plan_token().as_deref() == Some(token),
             "Scan Cleanup again before reviewing items."
@@ -121,10 +127,23 @@ impl Engine {
             "Choose a cleanup category."
         );
         ensure!(after >= 0, "Choose a valid Cleanup page.");
-        let mut statement = self.db.prepare(
-            "SELECT id,path FROM cleanup_entries WHERE category=?1 AND id>?2 ORDER BY id LIMIT ?3",
-        )?;
-        let mut rows = statement.query(params![category, after, PREVIEW_PAGE_SIZE + 1])?;
+        let mut statement = if query.is_empty() {
+            self.db.prepare(
+                "SELECT id,path FROM cleanup_entries
+                 WHERE category=?1 AND id>?2 ORDER BY id LIMIT ?3",
+            )?
+        } else {
+            self.db.prepare(
+                "SELECT id,path FROM cleanup_entries
+                 WHERE category=?1 AND id>?2 AND instr(path,?4)>0 ORDER BY id LIMIT ?3",
+            )?
+        };
+        let limit = PREVIEW_PAGE_SIZE + 1;
+        let mut rows = if query.is_empty() {
+            statement.query(params![category, after, limit])?
+        } else {
+            statement.query(params![category, after, limit, query])?
+        };
         let mut paths = Vec::<String>::with_capacity(PREVIEW_PAGE_SIZE);
         let mut next = after;
         while paths.len() < PREVIEW_PAGE_SIZE {
@@ -133,7 +152,16 @@ impl Engine {
             paths.push(row.get(1)?);
         }
         let done = paths.len() < PREVIEW_PAGE_SIZE || rows.next()?.is_none();
-        Ok(json!({"paths": paths, "next": next, "done": done}))
+        let mut page = json!({"paths": paths, "next": next, "done": done});
+        if !query.is_empty() && after == 0 {
+            let total: u64 = self.db.query_row(
+                "SELECT COUNT(*) FROM cleanup_entries WHERE category=?1 AND instr(path,?2)>0",
+                params![category, query],
+                |row| row.get(0),
+            )?;
+            page["total"] = json!(total);
+        }
+        Ok(page)
     }
 
     /// Return a bounded batch from the reviewed plan and skip entries that are no longer eligible.
@@ -634,7 +662,7 @@ mod tests {
         let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let engine = Engine::open(&temp)?;
         let result = (|| -> Result<()> {
-            assert!(engine.cleanup_preview("absent", "untracked", 0).is_err());
+            assert!(engine.cleanup_preview("absent", "untracked", 0, "").is_err());
             let plan = engine.plan_cleanup()?;
             let token = plan["token"].as_str().context("Expected plan token")?;
             let paths = (0..PREVIEW_PAGE_SIZE)
@@ -647,18 +675,59 @@ mod tests {
                     params![path, "/missing/other-category"],
                 )?;
             }
-            let page = engine.cleanup_preview(token, "untracked", 0)?;
+            let page = engine.cleanup_preview(token, "untracked", 0, "")?;
             assert_eq!(page["paths"], json!(paths));
             assert_eq!(page["done"], true);
             let after = page["next"].as_i64().context("Expected page cursor")?;
             assert_eq!(
-                engine.cleanup_preview(token, "untracked", after)?,
+                engine.cleanup_preview(token, "untracked", after, "")?,
                 json!({"paths": [], "next": after, "done": true})
             );
-            assert!(engine.cleanup_preview(token, "protected", 0).is_err());
-            assert!(engine.cleanup_preview(token, "untracked", -1).is_err());
+            assert!(engine.cleanup_preview(token, "protected", 0, "").is_err());
+            assert!(engine.cleanup_preview(token, "untracked", -1, "").is_err());
             engine.plan_cleanup()?;
-            assert!(engine.cleanup_preview(token, "untracked", 0).is_err());
+            assert!(engine.cleanup_preview(token, "untracked", 0, "").is_err());
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(temp)?;
+        result
+    }
+
+    /// Match literal path text within the requested category across every page.
+    #[test]
+    fn cleanup_preview_search_pages_only_matching_paths() -> Result<()> {
+        let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let engine = Engine::open(&temp)?;
+        let result = (|| -> Result<()> {
+            let plan = engine.plan_cleanup()?;
+            assert_eq!(plan["preview_search_available"], true);
+            let token = plan["token"].as_str().context("Expected plan token")?;
+            let paths = (0..PREVIEW_PAGE_SIZE + 2)
+                .map(|index| format!("/keep/%_match-{index}"))
+                .collect::<Vec<_>>();
+            for path in &paths {
+                engine.db.execute(
+                    "INSERT INTO cleanup_entries(category,path,identity)
+                     VALUES ('untracked','/keep/XYmatch','snapshot'),
+                            ('excluded_backup',?1,'snapshot'),
+                            ('untracked',?1,'snapshot')",
+                    [path],
+                )?;
+            }
+            let first = engine.cleanup_preview(token, "untracked", 0, "%_match")?;
+            assert_eq!(first["paths"], json!(paths[..PREVIEW_PAGE_SIZE]));
+            assert_eq!(first["total"], paths.len());
+            assert_eq!(first["done"], false);
+            let after = first["next"].as_i64().context("Expected page cursor")?;
+            let last = engine.cleanup_preview(token, "untracked", after, "%_match")?;
+            assert_eq!(last["paths"], json!(paths[PREVIEW_PAGE_SIZE..]));
+            assert!(last.get("total").is_none());
+            assert_eq!(last["done"], true);
+            assert_eq!(
+                engine.cleanup_preview(token, "untracked", 0, "%_MATCH")?,
+                json!({"paths": [], "next": 0, "done": true, "total": 0})
+            );
             Ok(())
         })();
         drop(engine);

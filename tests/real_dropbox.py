@@ -195,6 +195,7 @@ def main():
                 (legacy.parent / str(uuid.uuid4())).mkdir()
             plan = call(state_a, "plan_cleanup")
             assert plan["preview_available"]
+            assert plan["preview_search_available"]
             assert plan["groups"]["untracked"]["count"] == 131
             assert plan["groups"]["excluded_backup"]["count"] == 1
             assert plan["groups"]["excluded_recovery"]["count"] == 1
@@ -219,6 +220,15 @@ def main():
                 cursor = page["next"]
             assert len(set(previewed)) == 131 and str(legacy) in previewed
             assert str(late) not in previewed and str(clean_dest) not in previewed and earlier not in previewed
+            filtered = call(state_a, "cleanup_preview", token=plan["token"], category="untracked",
+                            after=0, query="/Recovery/")
+            assert filtered["paths"] == previewed[:64] and filtered["total"] == 131 and not filtered["done"]
+            continuation = call(state_a, "cleanup_preview", token=plan["token"], category="untracked",
+                                after=filtered["next"], query="/Recovery/")
+            assert continuation["paths"] == previewed[64:128] and "total" not in continuation
+            other_case = call(state_a, "cleanup_preview", token=plan["token"], category="untracked",
+                              after=0, query="/RECOVERY/")
+            assert other_case == {"paths": [], "next": 0, "done": True, "total": 0}
             assert "Choose a cleanup category" in call(
                 state_a, "cleanup_preview", ok=False, token=plan["token"], category="history", after=0)
             excluded_groups = ["excluded_backup", "excluded_recovery"]

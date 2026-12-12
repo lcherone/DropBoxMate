@@ -22,6 +22,8 @@ pub enum Request {
         token: String,
         category: String,
         after: i64,
+        #[serde(default)]
+        query: String,
     },
     CleanupBatch { token: String, categories: Vec<String>, after: i64 },
     CompactDatabase,
