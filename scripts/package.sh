@@ -1,6 +1,26 @@
 #!/bin/bash
 # Build an installable macOS application and disk image.
 set -euo pipefail
+
+# Retry the transient resource error that macOS can report just after creating the image.
+verify_disk_image() {
+    local image="$1" attempt output status
+    for attempt in 1 2 3; do
+        if output="$(LC_ALL=C hdiutil verify "$image" 2>&1)"; then
+            printf '%s\n' "$output"
+            return 0
+        else
+            status=$?
+        fi
+        printf '%s\n' "$output" >&2
+        if [[ "$attempt" == 3 || "${output##*$'\n'}" != "hdiutil: verify failed - Resource temporarily unavailable" ]]; then
+            return "$status"
+        fi
+        printf 'Retrying disk image verification after %s second(s).\n' "$attempt" >&2
+        sleep "$attempt"
+    done
+}
+
 cd "$(dirname "$0")/.."
 profile="${DROPBOXMATE_PROFILE:-release}"
 architecture="$(uname -m)"
@@ -45,5 +65,5 @@ if [[ "${1:-}" != --app-only ]]; then
         xcrun stapler staple "$PWD/dist/DropBoxMate.dmg"
         xcrun stapler validate "$PWD/dist/DropBoxMate.dmg"
     fi
-    hdiutil verify "$PWD/dist/DropBoxMate.dmg"
+    verify_disk_image "$PWD/dist/DropBoxMate.dmg"
 fi
