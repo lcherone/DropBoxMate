@@ -637,7 +637,7 @@ def main():
 
             new_linked = directory("new-transition")
             put(new_linked / "file", "transition bytes")
-            new_linked_id = add("new-transition", "linked", new_linked)
+            new_linked_id = add("new-transition", "linked", new_linked, deletion="mirror")
             job(new_linked_id)
             new_archive = root / "Archives/new-transition"
             action = {"kind": "transition", "mode": "archive"}
@@ -652,7 +652,20 @@ def main():
             saved_occupant = new_archive.rename(local / "saved-transition-occupant")
             assert saved_occupant.read_text() == "unregistered Dropbox file"
             new_archive.mkdir()
-            job(new_linked_id, "transition", mode="archive")
+            occupied_child = new_archive / "file"
+            occupied_child.mkdir()
+            put(occupied_child / "nested", "unregistered Dropbox folder contents")
+            put(new_archive / "earlier", "untracked archive bytes")
+            failed = job(new_linked_id, "transition", "failed", mode="archive")
+            assert f"Dropbox destination at {occupied_child}" in failed["error"]
+            assert call(state_a, "job_details", job=failed["id"]) == []
+            assert new_linked.readlink() == root / "Managed/new-transition"
+            assert (occupied_child / "nested").read_text() == "unregistered Dropbox folder contents"
+            assert (new_linked / "file").read_text() == "transition bytes"
+            assert not list(local.glob(f".dropboxmate-unlink-{new_linked_id}-*"))
+            saved_folder = occupied_child.rename(local / "saved-transition-folder")
+            put(occupied_child, "earlier archive copy")
+            result = job(new_linked_id, "transition", mode="archive")
             archive_row = next(row for row in call(state_a, "list") if row["item"]["id"] == new_linked_id)
             assert archive_row["status"]["local_verified"] == archive_row["last_run"]
             assert archive_row["status"]["cloud_confirmed"] is None
@@ -660,6 +673,13 @@ def main():
             assert (new_linked / "file").read_text() == "transition bytes"
             assert (root / "Managed/new-transition/file").read_text() == "transition bytes"
             assert (new_archive / "file").read_text() == "transition bytes"
+            assert (new_archive / "earlier").read_text() == "untracked archive bytes"
+            assert (saved_folder / "nested").read_text() == "unregistered Dropbox folder contents"
+            history = call(state_a, "recovery_folder", id=new_linked_id)
+            assert next(Path(history).glob("*/file")).read_text() == "earlier archive copy"
+            transfers = call(state_a, "job_details", job=result["id"])
+            assert any(Path(row["path"]) == new_linked / "file" for row in transfers)
+            assert not any(".dropboxmate-unlink-" in row["path"] for row in transfers)
             plan = call(state_a, "plan", id=new_linked_id, action={"kind": "transition", "mode": "backup"})
             assert Path(plan["destination"]) == root / "Managed/new-transition"
             job(new_linked_id, "transition", mode="backup")

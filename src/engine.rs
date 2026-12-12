@@ -2854,6 +2854,14 @@ impl Engine {
                 let (mut proposal, target) = self.review_transition(managed, mode, &destination)?;
                 self.ensure_current_revision()?;
                 if previous == Mode::Linked {
+                    if mode == Mode::Archive {
+                        files::check_linked_archive_destination(
+                            &destination,
+                            &target,
+                            &Self::exclusions(&proposal.item)?,
+                            self.periodic_checkpoint(),
+                        )?;
+                    }
                     self.unlink(&managed.item.id, source, &destination)?;
                 }
                 if previous == Mode::Archive && !source.exists() {
