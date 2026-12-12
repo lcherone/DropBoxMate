@@ -29,32 +29,37 @@ enum Brand {
     }
 }
 
-/// An original storage mark shared by the app icon and sidebar.
+/// A folder and drive shared by the app icon and sidebar.
 struct BrandMark: View {
     var body: some View {
         GeometryReader { proxy in
             let side = min(proxy.size.width, proxy.size.height)
             ZStack {
                 RoundedRectangle(cornerRadius: side * 0.24)
-                    .fill(Brand.ink)
+                    .fill(LinearGradient(
+                        colors: [Color(red: 38/255, green: 77/255, blue: 63/255), Brand.ink],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ))
                 Path { path in
-                    path.move(to: CGPoint(x: side * 0.24, y: side * 0.47))
-                    path.addLine(to: CGPoint(x: side * 0.34, y: side * 0.29))
-                    path.addLine(to: CGPoint(x: side * 0.66, y: side * 0.29))
-                    path.addLine(to: CGPoint(x: side * 0.76, y: side * 0.47))
-                }.stroke(.white, style: StrokeStyle(lineWidth: side * 0.049, lineCap: .round, lineJoin: .round))
+                    path.move(to: CGPoint(x: side * 0.24, y: side * 0.52))
+                    path.addLine(to: CGPoint(x: side * 0.28, y: side * 0.29))
+                    path.addLine(to: CGPoint(x: side * 0.41, y: side * 0.29))
+                    path.addLine(to: CGPoint(x: side * 0.48, y: side * 0.36))
+                    path.addLine(to: CGPoint(x: side * 0.72, y: side * 0.36))
+                    path.addLine(to: CGPoint(x: side * 0.76, y: side * 0.52))
+                }.stroke(.white, style: StrokeStyle(lineWidth: side * 0.055, lineCap: .round, lineJoin: .round))
                 RoundedRectangle(cornerRadius: side * 0.065)
                     .fill(Brand.mint)
-                    .frame(width: side * 0.55, height: side * 0.27)
-                    .position(x: side * 0.5, y: side * 0.585)
+                    .frame(width: side * 0.61, height: side * 0.25)
+                    .position(x: side * 0.5, y: side * 0.62)
                 Capsule()
                     .fill(Brand.ink)
-                    .frame(width: side * 0.15, height: side * 0.04)
-                    .position(x: side * 0.37, y: side * 0.585)
+                    .frame(width: side * 0.16, height: side * 0.044)
+                    .position(x: side * 0.35, y: side * 0.62)
                 Circle()
                     .fill(Brand.forest)
-                    .frame(width: side * 0.055)
-                    .position(x: side * 0.66, y: side * 0.585)
+                    .frame(width: side * 0.064, height: side * 0.064)
+                    .position(x: side * 0.68, y: side * 0.62)
             }.frame(width: side, height: side)
         }.aspectRatio(1, contentMode: .fit).accessibilityHidden(true)
     }

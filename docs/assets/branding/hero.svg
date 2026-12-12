@@ -1,34 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 342" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 230" role="img" aria-labelledby="title">
   <title id="title">DropBoxMate</title>
-  <desc id="desc">Mint storage mark with a diagram of files moving between a folder and a managed drive.</desc>
   <defs>
-    <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse">
-      <path d="M26 0H0v26" fill="none" stroke="#a9f3cb" stroke-opacity=".12"/>
-    </pattern>
-    <clipPath id="panel"><rect width="1200" height="342" rx="29"/></clipPath>
+    <linearGradient id="panel-fill">
+      <stop stop-color="#152a24"/>
+      <stop offset="1" stop-color="#203d33"/>
+    </linearGradient>
+    <linearGradient id="mark-fill" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#264d3f"/>
+      <stop offset="1" stop-color="#152a24"/>
+    </linearGradient>
   </defs>
-  <g clip-path="url(#panel)">
-    <rect width="1200" height="342" fill="#152a24"/>
-    <path d="M662 0h538v342H581z" fill="#1c382e"/>
-    <path d="M662 0h538v342H581z" fill="url(#grid)"/>
-    <path d="M643 0 561 342" stroke="#47635a" stroke-width="1.5"/>
-    <path d="M669 0 587 342" stroke="#47635a" stroke-width="1.5"/>
-    <rect x="67" y="65" width="77" height="77" rx="19" fill="#233f35" stroke="#47635a"/>
-    <path d="m87 103 7-13h22l8 13" fill="none" stroke="#f1f5f1" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <rect x="86" y="102" width="39" height="17" rx="5" fill="#a9f3cb"/>
-    <path d="M92 110.5h8" stroke="#152a24" stroke-width="2.5" stroke-linecap="round"/>
-    <circle cx="118" cy="110.5" r="2" fill="#17624c"/>
-    <text x="63" y="221" fill="#f1f5f1" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="700" letter-spacing="-3">DropBoxMate</text>
-    <path d="M70 256h65" stroke="#a9f3cb" stroke-width="4" stroke-linecap="round"/>
-    <g transform="translate(712 69)">
-      <rect x="0" y="31" width="131" height="131" rx="21" fill="#182e27" stroke="#668672" stroke-width="2"/>
-      <path d="M31 79v39c0 4 3 7 7 7h56c4 0 7-3 7-7V84c0-4-3-7-7-7H63l-8-9H38c-4 0-7 3-7 7z" fill="none" stroke="#a9f3cb" stroke-width="4" stroke-linejoin="round"/>
-      <path d="M142 93h57m-10-9 10 9-10 9m10 16h-57m10-9-10 9 10 9" fill="none" stroke="#a9f3cb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-      <rect x="213" y="31" width="131" height="131" rx="21" fill="#182e27" stroke="#668672" stroke-width="2"/>
-      <path d="m248 98 11-21h39l11 21" fill="none" stroke="#f1f5f1" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-      <rect x="247" y="96" width="63" height="25" rx="7" fill="#a9f3cb"/>
-      <path d="M255 108.5h13" stroke="#152a24" stroke-width="3" stroke-linecap="round"/>
-      <circle cx="301" cy="108.5" r="2.8" fill="#17624c"/>
+  <rect width="1200" height="230" rx="28" fill="url(#panel-fill)"/>
+  <g transform="translate(60 63) scale(1.04)">
+    <rect width="100" height="100" rx="24" fill="url(#mark-fill)"/>
+    <path d="M24 52 28 29h13l7 7h24l4 16" fill="none" stroke="#fff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="19.5" y="49.5" width="61" height="25" rx="6.5" fill="#a9f3cb"/>
+    <rect x="27" y="59.8" width="16" height="4.4" rx="2.2" fill="#152a24"/>
+    <circle cx="68" cy="62" r="3.2" fill="#17624c"/>
+    <rect x="1" y="1" width="98" height="98" rx="23" fill="none" stroke="#83b59e" stroke-opacity=".5" stroke-width="2"/>
+  </g>
+  <text x="190" y="137" fill="#f1f5f1" font-family="Helvetica, Arial, sans-serif" font-size="67" font-weight="700" letter-spacing="-2.4">DropBoxMate</text>
+  <g transform="translate(799 62)">
+    <rect x="0" y="0" width="106" height="106" rx="22" fill="#264d3f" stroke="#83b59e" stroke-opacity=".5" stroke-width="2"/>
+    <path d="M30 77h46a6 6 0 0 0 6-6V43a6 6 0 0 0-6-6H53l-8-9H30a6 6 0 0 0-6 6v37a6 6 0 0 0 6 6Z" fill="none" stroke="#a9f3cb" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M106 53h113" fill="none" stroke="#83b59e" stroke-opacity=".65" stroke-width="2"/>
+    <circle cx="132" cy="53" r="4" fill="#7db39b"/>
+    <circle cx="162" cy="53" r="4" fill="#8ed0ad"/>
+    <circle cx="192" cy="53" r="4" fill="#a9f3cb"/>
+    <g transform="translate(219) scale(1.06)">
+      <rect width="100" height="100" rx="24" fill="url(#mark-fill)"/>
+      <path d="M24 52 28 29h13l7 7h24l4 16" fill="none" stroke="#fff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="19.5" y="49.5" width="61" height="25" rx="6.5" fill="#a9f3cb"/>
+      <rect x="27" y="59.8" width="16" height="4.4" rx="2.2" fill="#152a24"/>
+      <circle cx="68" cy="62" r="3.2" fill="#17624c"/>
+      <rect x="1" y="1" width="98" height="98" rx="23" fill="none" stroke="#83b59e" stroke-opacity=".5" stroke-width="2"/>
     </g>
   </g>
 </svg>

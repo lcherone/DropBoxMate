@@ -90,6 +90,8 @@ When documenting an issue or preparing a change, include the operation, expected
 
 ## Product artwork
 
-The [brand assets](assets/branding/) include an editable hero, a storage mark, and wordmarks for light and dark backgrounds. The [social preview](assets/branding/social-preview.png) is sized at 1280 × 640 for repository sharing. Upload it in the repository’s GitHub social preview settings to update the image shown when someone shares the repository.
+The [brand assets](assets/branding/) include an editable banner, the folder-and-drive mark, and wordmarks for light and dark backgrounds. The desktop sidebar and bundled macOS icon use `BrandMark` in [Design.swift](../platform/Design.swift).
+
+The [social preview](assets/branding/social-preview.png) is a 1280 × 640 image for GitHub. Edit its [vector source](assets/branding/social-preview.svg) and export at the same size. Upload the image in the repository’s social preview settings.
 
 The screenshots and walkthrough were captured from the running app with synthetic projects, using the same interface code as the local build.

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" role="img" aria-labelledby="title">
+  <title id="title">DropBoxMate</title>
+  <defs>
+    <linearGradient id="mark-fill" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#264d3f"/>
+      <stop offset="1" stop-color="#152a24"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="#152a24"/>
+  <g transform="translate(80 126) scale(1.12)">
+    <rect width="100" height="100" rx="24" fill="url(#mark-fill)"/>
+    <path d="M24 52 28 29h13l7 7h24l4 16" fill="none" stroke="#fff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="19.5" y="49.5" width="61" height="25" rx="6.5" fill="#a9f3cb"/>
+    <rect x="27" y="59.8" width="16" height="4.4" rx="2.2" fill="#152a24"/>
+    <circle cx="68" cy="62" r="3.2" fill="#17624c"/>
+    <rect x="1" y="1" width="98" height="98" rx="23" fill="none" stroke="#83b59e" stroke-opacity=".5" stroke-width="2"/>
+  </g>
+  <text x="80" y="351" fill="#f1f5f1" font-family="Helvetica, Arial, sans-serif" font-size="88" font-weight="700" letter-spacing="-3.5">DropBoxMate</text>
+  <text x="83" y="411" fill="#a9f3cb" font-family="Helvetica, Arial, sans-serif" font-size="35">Back up, sync and archive Mac folders</text>
+  <text x="83" y="458" fill="#a9f3cb" font-family="Helvetica, Arial, sans-serif" font-size="35">with Dropbox.</text>
+  <g transform="translate(814 250) scale(1.16)">
+    <rect x="0" y="0" width="106" height="106" rx="22" fill="#264d3f" stroke="#83b59e" stroke-opacity=".5" stroke-width="2"/>
+    <path d="M30 77h46a6 6 0 0 0 6-6V43a6 6 0 0 0-6-6H53l-8-9H30a6 6 0 0 0-6 6v37a6 6 0 0 0 6 6Z" fill="none" stroke="#a9f3cb" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M106 53h113" fill="none" stroke="#83b59e" stroke-opacity=".65" stroke-width="2"/>
+    <circle cx="132" cy="53" r="4" fill="#7db39b"/>
+    <circle cx="162" cy="53" r="4" fill="#8ed0ad"/>
+    <circle cx="192" cy="53" r="4" fill="#a9f3cb"/>
+    <g transform="translate(219) scale(1.06)">
+      <rect width="100" height="100" rx="24" fill="url(#mark-fill)"/>
+      <path d="M24 52 28 29h13l7 7h24l4 16" fill="none" stroke="#fff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="19.5" y="49.5" width="61" height="25" rx="6.5" fill="#a9f3cb"/>
+      <rect x="27" y="59.8" width="16" height="4.4" rx="2.2" fill="#152a24"/>
+      <circle cx="68" cy="62" r="3.2" fill="#17624c"/>
+      <rect x="1" y="1" width="98" height="98" rx="23" fill="none" stroke="#83b59e" stroke-opacity=".5" stroke-width="2"/>
+    </g>
+  </g>
+</svg>
