@@ -5,7 +5,11 @@ pub mod protocol;
 pub mod storage;
 
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 /// Storage policy attached to one managed item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,26 +159,64 @@ pub enum Resolution {
     Manual,
 }
 
-/// Locate the local Dropbox directory without contacting Dropbox.
+/// Locate an unambiguous Dropbox folder without contacting Dropbox.
 pub fn discover_dropbox() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
+    discover_dropbox_from(&home)
+}
+
+/// The path recorded for one account in Dropbox's local metadata.
+#[derive(Deserialize)]
+struct DropboxLocation {
+    path: PathBuf,
+}
+
+/// Prefer Dropbox's own registration, then check for a single conventional location.
+fn discover_dropbox_from(home: &Path) -> Option<PathBuf> {
+    let info = home.join(".dropbox/info.json");
+    match fs::metadata(&info) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= 64 * 1024 => {
+            let accounts: BTreeMap<String, DropboxLocation> =
+                serde_json::from_slice(&fs::read(info).ok()?).ok()?;
+            if accounts.len() != 1 {
+                return None;
+            }
+            let location = &accounts.values().next()?.path;
+            if !location.is_absolute() {
+                return None;
+            }
+            return storage::Provider::Dropbox.validate_root(location).ok();
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+
     let cloud = home.join("Library/CloudStorage");
-    [cloud.join("Dropbox"), home.join("Dropbox")]
-        .into_iter()
-        .chain(
-            std::fs::read_dir(cloud)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()?
-                        .starts_with("Dropbox-")
-                        .then(|| entry.path())
-                }),
-        )
-        .find_map(|path| path.canonicalize().ok().filter(|path| path.is_dir()))
+    let entries = match fs::read_dir(cloud) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let mut locations = BTreeSet::new();
+    for entry in entries.into_iter().flatten() {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name == "Dropbox" || name.starts_with("Dropbox-"))
+            && let Ok(root) = storage::Provider::Dropbox.validate_root(&entry.path())
+        {
+            locations.insert(root);
+            if locations.len() > 1 {
+                return None;
+            }
+        }
+    }
+    locations.pop_first().or_else(|| {
+        storage::Provider::Dropbox
+            .validate_root(&home.join("Dropbox"))
+            .ok()
+    })
 }
 
 /// Resolve an explicit portable path against this machine.
@@ -190,4 +232,63 @@ pub fn expand_path(path: &Path, dropbox: &Path) -> PathBuf {
 
 fn notifications_enabled() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    /// Prefer the registered folder and leave account ambiguity for the folder chooser.
+    #[test]
+    fn discovers_only_an_unambiguous_dropbox() -> Result<()> {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let result = (|| -> Result<()> {
+            let legacy = home.join("Dropbox");
+            let cloud = home.join("Library/CloudStorage");
+            let personal = cloud.join("Dropbox-Personal");
+            let team = cloud.join("Dropbox-Team");
+            let moved = home.join("Moved Dropbox");
+            fs::create_dir_all(&legacy)?;
+            assert_eq!(discover_dropbox_from(&home), Some(legacy.canonicalize()?));
+            fs::create_dir_all(&personal)?;
+            assert_eq!(discover_dropbox_from(&home), Some(personal.canonicalize()?));
+            fs::create_dir_all(&team)?;
+            assert_eq!(discover_dropbox_from(&home), None);
+            fs::create_dir_all(&moved)?;
+            fs::create_dir_all(home.join(".dropbox"))?;
+            let info = home.join(".dropbox/info.json");
+            fs::write(
+                &info,
+                serde_json::to_vec(&serde_json::json!({
+                    "personal": {"path": &moved, "host": 123}
+                }))?,
+            )?;
+            assert_eq!(discover_dropbox_from(&home), Some(moved.canonicalize()?));
+            fs::write(
+                &info,
+                serde_json::to_vec(&serde_json::json!({
+                    "business": {"path": &team},
+                    "personal": {"path": &moved}
+                }))?,
+            )?;
+            assert_eq!(discover_dropbox_from(&home), None);
+            fs::write(
+                &info,
+                serde_json::to_vec(&serde_json::json!({
+                    "personal": {"path": home.join("Missing account folder")}
+                }))?,
+            )?;
+            assert_eq!(discover_dropbox_from(&home), None);
+            fs::write(&info, b"temporarily incomplete")?;
+            assert_eq!(discover_dropbox_from(&home), None);
+            fs::write(&info, br#"{"personal":{"path":"relative"}}"#)?;
+            assert_eq!(discover_dropbox_from(&home), None);
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(home);
+        result?;
+        cleanup?;
+        Ok(())
+    }
 }
