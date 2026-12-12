@@ -441,6 +441,7 @@ private struct OperationReview: Identifiable {
     let localLabel: String
     let localPath: String?
     let dropboxPath: String?
+    let referenceTarget: String?
     let estimatedSize: String?
     let confirmsUpload: Bool
     let queue: () -> Void
@@ -586,7 +587,10 @@ private struct OperationReviewSheet: View {
                     FormHeading(title: "Review Storage Operation", symbol: "checklist", subtitle: review.effects)
                     Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
                         if let path = review.localPath { row(review.localLabel, path, isPath: true) }
-                        if let path = review.dropboxPath { row("Dropbox", path, isPath: true) }
+                        if let path = review.dropboxPath {
+                            row(review.referenceTarget == nil ? "Dropbox" : "Current Dropbox location", path, isPath: true)
+                        }
+                        if let path = review.referenceTarget { row("New Dropbox location", path, isPath: true) }
                         if let size = review.estimatedSize { row("Estimated size", size, isPath: false) }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 4)
@@ -1709,11 +1713,14 @@ struct DesktopView: View {
                 return
             }
             let target = action["target"] as? String
+            let referenceTarget = action["kind"] as? String == "remap_reference"
+                ? (plan["reference_target"] as? String ?? action["destination"] as? String) : nil
             let review = OperationReview(
                 effects: plan["effects"] as? String ?? "",
                 localLabel: target == nil ? "Local source" : "Local destination",
                 localPath: target ?? plan["source"] as? String,
                 dropboxPath: plan["destination"] as? String,
+                referenceTarget: referenceTarget,
                 estimatedSize: (plan["estimated_bytes"] as? Int64).map {
                     ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
                 },

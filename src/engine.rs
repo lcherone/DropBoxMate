@@ -42,7 +42,7 @@ struct Manifest {
     items: Vec<Item>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Managed {
     item: Item,
     enabled: bool,
@@ -2587,8 +2587,23 @@ impl Engine {
         )
     }
 
+    /// Resolve the proposed Dropbox reference without changing the registered location.
+    fn review_reference_remap(&self, managed: &Managed, target: &Path) -> Result<PathBuf> {
+        ensure!(
+            managed.item.mode == Mode::Reference,
+            "Only Dropbox references can be remapped"
+        );
+        let mut proposal = managed.clone();
+        proposal.item.destination = target.to_owned();
+        let (source, destination) = self.paths(&proposal)?;
+        self.validate_paths(&proposal, source.as_deref(), &destination, None)?;
+        ensure!(destination.exists(), "Choose an existing Dropbox location");
+        Ok(destination)
+    }
+
     fn plan(&self, managed: &Managed, action: &Action) -> Result<Value> {
         let (source, mut destination) = self.paths(managed)?;
+        let mut reference_target = None;
         let effects = match action {
             Action::Reconcile => match managed.item.mode {
                 Mode::Backup => {
@@ -2649,7 +2664,8 @@ impl Engine {
             Action::ConvertReference { .. } => {
                 "Restore a verified local copy and register a managed destination. Retain the existing Dropbox content."
             }
-            Action::RemapReference { .. } => {
+            Action::RemapReference { destination: target } => {
+                reference_target = Some(self.review_reference_remap(managed, target)?);
                 "Point this reference at a different existing Dropbox location. Keep both locations in place."
             }
             Action::Resolve { path, choice } => {
@@ -2693,7 +2709,7 @@ impl Engine {
         Ok(
             json!({"action":action,"source":source,"destination":destination,"effects":effects,
             "estimated_bytes":estimate.map(|value| value.0), "estimated_files":estimate.map(|value| value.1),
-            "target_exists":target_exists}),
+            "target_exists":target_exists, "reference_target":reference_target}),
         )
     }
 
@@ -2847,17 +2863,9 @@ impl Engine {
                 self.export()?;
             }
             Action::RemapReference { destination } => {
-                ensure!(
-                    managed.item.mode == Mode::Reference,
-                    "Only Dropbox references can be remapped"
-                );
                 self.ensure_current_revision()?;
+                self.review_reference_remap(managed, &destination)?;
                 managed.item.destination = destination;
-                self.validate(managed)?;
-                ensure!(
-                    self.paths(managed)?.1.exists(),
-                    "Choose an existing Dropbox location"
-                );
                 self.save(managed)?;
                 self.export()?;
             }

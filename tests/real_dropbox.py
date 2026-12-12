@@ -712,8 +712,22 @@ def main():
             job(id_ref, "restore", target=str(local / "reference-copy"))
             assert (local / "reference-copy").read_text() == "Dropbox only"
             second_reference = root / "second-reference.txt"
+            remap = dict(kind="remap_reference", destination=str(namespace / second_reference.name))
+            assert "Choose an existing Dropbox location" in call(state_a, "plan", ok=False, id=id_ref, action=remap)
+            occupied = dict(remap, destination=str(namespace / "Managed/backup"))
+            assert "Overlaps managed item backup" in call(state_a, "plan", ok=False, id=id_ref, action=occupied)
             put(second_reference, "remapped")
-            job(id_ref, "remap_reference", destination=str(namespace / second_reference.name))
+            review = call(state_a, "plan", id=id_ref, action=remap)
+            assert Path(review["destination"]) == reference_path
+            assert Path(review["reference_target"]) == second_reference
+            second_reference.unlink()
+            stale = call(state_a, "queue", id=id_ref, action=remap)
+            assert "Choose an existing Dropbox location" in finished_job(stale, "failed")["error"]
+            assert reference_path.read_text() == "Dropbox only"
+            reference = next(row["item"] for row in call(state_a, "list") if row["item"]["id"] == id_ref)
+            assert Path(reference["destination"]) == namespace / reference_path.name
+            put(second_reference, "remapped")
+            job(id_ref, "remap_reference", destination=remap["destination"])
             converted = local / "converted-reference.txt"
             job(id_ref, "convert_reference", mode="backup", target=str(converted), destination="converted-reference.txt")
             assert converted.read_text() == "remapped"
