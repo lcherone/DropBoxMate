@@ -75,6 +75,15 @@ impl Managed {
     fn confirmed_archive(&self, archive: Option<(Option<u64>, Option<u64>)>) -> bool {
         matches!(archive, Some((Some(verified), Some(_))) if verified == self.last_run)
     }
+
+    /// Require an archive policy that includes the entire original.
+    fn check_archive_release_exclusions(&self) -> Result<()> {
+        ensure!(
+            self.item.exclusions.is_empty(),
+            "Archive contains exclusions. Remove them and run the archive again before releasing the original."
+        );
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +106,27 @@ impl Conflict {
             "This conflict involves a folder. Make both locations match, then choose Resolved Manually."
         );
         Ok(())
+    }
+}
+
+/// Identify the exact local entry published by an Unmanage operation.
+#[derive(Serialize, Deserialize)]
+struct UnmanagePathChange {
+    source: PathBuf,
+    destination: PathBuf,
+    published: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl UnmanagePathChange {
+    /// Check the publication without following the final entry if it is a link.
+    fn matches_published(&self) -> Result<bool> {
+        match fs::symlink_metadata(&self.published) {
+            Ok(metadata) => Ok(metadata.dev() == self.device && metadata.ino() == self.inode),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -144,10 +174,10 @@ fn paths_overlap_exact(first: &Path, second: &Path) -> bool {
 }
 
 /// Restrict a sorted inventory to the selected relative path and its descendants.
-fn subtree<'a>(
-    inventory: &'a Inventory,
+fn subtree<'a, T>(
+    inventory: &'a BTreeMap<PathBuf, T>,
     path: &'a Path,
-) -> impl Iterator<Item = (&'a PathBuf, &'a String)> {
+) -> impl Iterator<Item = (&'a PathBuf, &'a T)> {
     use std::ops::Bound::{Included, Unbounded};
     inventory
         .range::<Path, _>((Included(path), Unbounded))
@@ -206,9 +236,12 @@ impl Engine {
                 WHERE state IN ('queued','running','paused','cancelling','recovery_required');
             CREATE INDEX IF NOT EXISTS jobs_item_verification ON jobs(item,id)
                 WHERE json_valid(action) AND json_extract(action,'$.kind')='verify';
+            CREATE INDEX IF NOT EXISTS jobs_item_reconciliation ON jobs(item,queued)
+                WHERE json_valid(action) AND json_extract(action,'$.kind') IN ('reconcile','incremental');
             CREATE TABLE IF NOT EXISTS item_stats (item TEXT PRIMARY KEY, logical_bytes INTEGER, files INTEGER);
             CREATE TABLE IF NOT EXISTS archive_release (item TEXT PRIMARY KEY, inventory TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS archive_state (item TEXT PRIMARY KEY, local_verified INTEGER, cloud_confirmed INTEGER);
+            CREATE TABLE IF NOT EXISTS unmanage_path (item TEXT PRIMARY KEY, job INTEGER NOT NULL, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS retained_deletions (
                 item TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL, observed INTEGER NOT NULL,
                 PRIMARY KEY (item,path));
@@ -821,6 +854,7 @@ impl Engine {
                 tx.execute("DELETE FROM item_stats WHERE item=?1", [id])?;
                 tx.execute("DELETE FROM archive_state WHERE item=?1", [id])?;
                 tx.execute("DELETE FROM archive_release WHERE item=?1", [id])?;
+                tx.execute("DELETE FROM unmanage_path WHERE item=?1", [id])?;
             }
         }
         for item in &manifest.items {
@@ -1146,12 +1180,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Poll job control during traversal or hashing without a database query for every entry.
+    /// Poll usual job controls without querying the database for each entry.
     fn periodic_checkpoint(&self) -> impl FnMut() -> Result<()> + '_ {
+        Self::periodic_check(|| self.checkpoint())
+    }
+
+    /// Bound the delay between control checks while avoiding a query for each entry.
+    fn periodic_check(mut check: impl FnMut() -> Result<()>) -> impl FnMut() -> Result<()> {
         let mut next_check = Instant::now();
         move || {
             if Instant::now() >= next_check {
-                self.checkpoint()?;
+                check()?;
                 next_check = Instant::now() + Duration::from_millis(150);
             }
             Ok(())
@@ -1196,6 +1235,41 @@ impl Engine {
         }
     }
 
+    /// Reuse an earlier destination only while both verified hard-link inputs still match.
+    fn reuse_verified_hard_link(
+        &self,
+        original: &Path,
+        source: &Path,
+        target: &Path,
+        expected: &str,
+    ) -> Result<bool> {
+        files::checked(original)?;
+        files::checked(target)?;
+        let mut checkpoint = self.periodic_checkpoint();
+        let (digest, original_fingerprint) =
+            files::hash_with_fingerprint(original, &mut checkpoint)?;
+        if digest != expected {
+            return Ok(false);
+        }
+        let (digest, source_fingerprint) = files::hash_with_fingerprint(source, &mut checkpoint)?;
+        if digest != expected {
+            return Ok(false);
+        }
+        fs::create_dir_all(target.parent().context("No destination parent")?)?;
+        self.checkpoint()?;
+        ensure!(
+            files::matches_entry_fingerprint(source, &source_fingerprint),
+            "The source changed during hard-link verification: {}",
+            source.display()
+        );
+        ensure!(
+            files::matches_entry_fingerprint(original, &original_fingerprint),
+            "The destination changed during hard-link verification: {}",
+            original.display()
+        );
+        Ok(fs::hard_link(original, target).is_ok())
+    }
+
     fn transfer(
         &self,
         source: &Path,
@@ -1238,18 +1312,7 @@ impl Engine {
                     .and_then(|meta| linked.get(&(meta.dev(), meta.ino())))
                     .filter(|(_, original_hash)| original_hash == hash && previous.is_none());
                 let reused = if let Some((original, _)) = alias {
-                    files::checked(original)?;
-                    files::checked(&to)?;
-                    let mut checkpoint = self.periodic_checkpoint();
-                    if files::hash_with_checkpoint(original, &mut checkpoint)? == *hash
-                        && files::hash_with_checkpoint(&from, &mut checkpoint)? == *hash
-                    {
-                        fs::create_dir_all(to.parent().context("No destination parent")?)?;
-                        self.checkpoint()?;
-                        fs::hard_link(original, &to).is_ok()
-                    } else {
-                        false
-                    }
+                    self.reuse_verified_hard_link(original, &from, &to, hash)?
                 } else {
                     false
                 };
@@ -1291,18 +1354,30 @@ impl Engine {
         Ok(())
     }
 
+    /// Read an active job's state and stop before another filesystem operation if cancelled.
+    fn checked_job_state(&self, job: i64) -> Result<String> {
+        let state: String = self
+            .db
+            .query_row("SELECT state FROM jobs WHERE id=?1", [job], |row| row.get(0))?;
+        ensure!(
+            state != "cancelling",
+            "Cancelled between filesystem operations"
+        );
+        Ok(state)
+    }
+
+    /// Check cancellation without waiting on pause during the final release check.
+    fn check_cancellation(&self) -> Result<()> {
+        if let Some(job) = self.active.get() {
+            self.checked_job_state(job)?;
+        }
+        Ok(())
+    }
+
     fn checkpoint(&self) -> Result<()> {
         if let Some(job) = self.active.get() {
             loop {
-                let state: String =
-                    self.db
-                        .query_row("SELECT state FROM jobs WHERE id=?1", [job], |row| {
-                            row.get(0)
-                        })?;
-                ensure!(
-                    state != "cancelling",
-                    "Cancelled between filesystem operations"
-                );
+                let state = self.checked_job_state(job)?;
                 if !self.get::<bool>("paused")?.unwrap_or(false) && !self.battery_pause()? {
                     if state == "paused" {
                         self.db.execute(
@@ -1560,6 +1635,44 @@ impl Engine {
             .transpose()?)
     }
 
+    /// Load conflicts once so reconciliation includes records without a live inventory entry.
+    fn recorded_sync_conflicts(&self, id: &str) -> Result<BTreeMap<PathBuf, Conflict>> {
+        let mut query = self
+            .db
+            .prepare("SELECT path,data FROM conflicts WHERE item=?1")?;
+        query
+            .query_map([id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .map(|row| {
+                let (path, data) = row?;
+                Ok((PathBuf::from(path), serde_json::from_str(&data)?))
+            })
+            .collect()
+    }
+
+    /// Check the recorded conflict and its current exclusions before offering a resolution.
+    fn review_sync_resolution(
+        &self,
+        managed: &Managed,
+        path: &Path,
+        choice: &Resolution,
+    ) -> Result<(Conflict, GlobSet)> {
+        if !path.as_os_str().is_empty() {
+            files::relative(path)?;
+        }
+        let excludes = Self::exclusions(&managed.item)?;
+        ensure!(
+            !files::excluded_path(path, &excludes),
+            "This conflict is excluded. Remove the exclusion to verify and resolve it."
+        );
+        let conflict = self
+            .sync_conflict(&managed.item.id, path)?
+            .context("This sync conflict is no longer recorded.")?;
+        conflict.check_resolution(choice)?;
+        Ok((conflict, excludes))
+    }
+
     fn sync(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
@@ -1570,15 +1683,18 @@ impl Engine {
             !remote.is_empty() || baseline.is_empty(),
             "Dropbox destination is unavailable"
         );
+        let conflicts = self.recorded_sync_conflicts(id)?;
         let keys: BTreeSet<_> = local
             .keys()
             .chain(remote.keys())
             .chain(baseline.keys())
+            .chain(conflicts.keys())
             .collect();
         let mut next = baseline.clone();
         let mut prune = Vec::new();
         let mut blocked = BTreeSet::<PathBuf>::new();
         let mut copied = Vec::new();
+        let mut resolved = Vec::new();
         for key in keys {
             if key
                 .ancestors()
@@ -1588,12 +1704,17 @@ impl Engine {
                 continue;
             }
             self.checkpoint()?;
+            let path = key.to_str().context("Unsupported file name")?;
             let (left, right, old) = (local.get(key), remote.get(key), baseline.get(key));
             let a = Self::entry(source, key);
             let b = Self::entry(destination, key);
             let folder = left.is_some_and(|value| value == "directory")
                 || right.is_some_and(|value| value == "directory");
-            if let Some(recorded) = self.sync_conflict(id, key)? {
+            let recorded = conflicts.get(key);
+            if let Some(recorded) = recorded {
+                if files::excluded_path(key, &exclude) {
+                    continue;
+                }
                 let matches =
                     left == right && (!folder || subtree(&local, key).eq(subtree(&remote, key)));
                 if !matches {
@@ -1609,10 +1730,9 @@ impl Engine {
                 } else {
                     next.remove(key);
                 }
-                self.db.execute(
-                    "DELETE FROM conflicts WHERE item=?1 AND path=?2",
-                    params![id, key.to_str()],
-                )?;
+                if recorded.is_some() {
+                    resolved.push(path);
+                }
             } else if (left != old && right != old)
                 || (left.is_some()
                     && right.is_some()
@@ -1632,7 +1752,7 @@ impl Engine {
                 };
                 self.db.execute(
                     "INSERT INTO conflicts VALUES (?1,?2,?3)",
-                    params![id, key.to_str(), serde_json::to_string(&conflict)?],
+                    params![id, path, serde_json::to_string(&conflict)?],
                 )?;
             } else {
                 let (from, to, root, digest) = if left != old {
@@ -1669,7 +1789,16 @@ impl Engine {
                 next.remove(&key);
             }
         }
+        let transaction = self.db.unchecked_transaction()?;
         self.baseline(id, &next)?;
+        if !resolved.is_empty() {
+            let mut remove =
+                transaction.prepare("DELETE FROM conflicts WHERE item=?1 AND path=?2")?;
+            for path in resolved {
+                remove.execute(params![id, path])?;
+            }
+        }
+        transaction.commit()?;
         self.record_sync_echoes(id, source, destination, copied);
         Ok(())
     }
@@ -1731,20 +1860,13 @@ impl Engine {
         path: &Path,
         choice: &Resolution,
     ) -> Result<()> {
-        if !path.as_os_str().is_empty() {
-            files::relative(path)?;
-        }
         let id = &managed.item.id;
-        let conflict = self
-            .sync_conflict(id, path)?
-            .context("This sync conflict is no longer recorded.")?;
-        conflict.check_resolution(choice)?;
+        let (conflict, excludes) = self.review_sync_resolution(managed, path, choice)?;
         let first = Self::entry(source, path);
         let second = Self::entry(destination, path);
         let mut inventory = self.inventory(id)?;
         inventory.retain(|entry, _| !entry.starts_with(path));
         if matches!(choice, Resolution::Manual) {
-            let excludes = Self::exclusions(&managed.item)?;
             let left = self.scan_optional_scoped(&first, path, &excludes)?;
             let right = self.scan_optional_scoped(&second, path, &excludes)?;
             ensure!(
@@ -1782,17 +1904,33 @@ impl Engine {
                 inventory.insert(path.to_owned(), value);
             }
         }
+        let conflicts = self.recorded_sync_conflicts(id)?;
         let transaction = self.db.unchecked_transaction()?;
         self.baseline(id, &inventory)?;
-        transaction.execute(
-            "DELETE FROM conflicts WHERE item=?1 AND path=?2",
-            params![id, path.to_str().context("Unsupported file name")?],
-        )?;
+        {
+            let mut remove =
+                transaction.prepare("DELETE FROM conflicts WHERE item=?1 AND path=?2")?;
+            for (entry, _) in subtree(&conflicts, path) {
+                if !files::excluded_path(entry, &excludes) {
+                    remove.execute(params![id, entry.to_str().context("Unsupported file name")?])?;
+                }
+            }
+        }
         transaction.commit()?;
         Ok(())
     }
 
     fn restore(&self, destination: &Path, target: &Path) -> Result<()> {
+        self.restore_with_publication(destination, target, files::publish_new)
+    }
+
+    /// Verify the restore stage before handing it to the caller's exclusive publication.
+    fn restore_with_publication(
+        &self,
+        destination: &Path,
+        target: &Path,
+        publish: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
         let target = files::checked(target)?;
         ensure!(
             !storage_paths_overlap(&target, &self.environment()?.dropbox)
@@ -1811,7 +1949,7 @@ impl Engine {
                 "Restore verification failed"
             );
             self.checkpoint()?;
-            files::publish_new(&stage, &target)
+            publish(&stage, &target)
         })();
         if result.is_err() {
             if stage.is_dir() {
@@ -1891,6 +2029,17 @@ impl Engine {
 
     /// Replace a managed link with verified files and preserve the held entry across retries.
     fn unlink(&self, id: &str, source: &Path, destination: &Path) -> Result<()> {
+        self.unlink_with_publication(id, source, destination, files::publish_new)
+    }
+
+    /// Publish a verified reversal while protecting the original link against collisions.
+    fn unlink_with_publication(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        publish: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
         let parent = source.parent().context("Source link has no parent folder")?;
         files::checked(parent)?;
         let held = source.with_file_name(format!(".dropboxmate-link-{id}"));
@@ -1936,7 +2085,7 @@ impl Engine {
                     fs::read_link(&held).ok().as_deref() == Some(destination),
                     "Source link changed during restore"
                 );
-                files::publish_new(&stage, source)
+                publish(&stage, source)
             })();
             if let Err(error) = publish {
                 if interrupted {
@@ -1971,11 +2120,208 @@ impl Engine {
         result
     }
 
+    /// Record a local Unmanage publication before moving the verified entry into place.
+    fn publish_unmanage_path(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        staged: &Path,
+        target: &Path,
+    ) -> Result<()> {
+        let job = self.active.get().context("Operation requires a job")?;
+        let metadata = fs::symlink_metadata(staged)?;
+        if staged == source {
+            ensure!(
+                metadata.is_symlink() && fs::read_link(source)?.as_path() == destination,
+                "The local path no longer contains the expected managed link."
+            );
+        }
+        let change = UnmanagePathChange {
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            published: target.to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        let data = serde_json::to_string(&change)?;
+        let previous: Option<String> = self
+            .db
+            .query_row(
+                "SELECT data FROM unmanage_path WHERE item=?1 AND job=?2",
+                params![id, job],
+                |row| row.get(0),
+            )
+            .optional()?;
+        self.checkpoint()?;
+        ensure!(
+            self.db.execute(
+                "INSERT INTO unmanage_path (item,job,data) VALUES (?1,?2,?3)
+                 ON CONFLICT(item) DO UPDATE SET data=excluded.data WHERE job=excluded.job",
+                params![id, job, data],
+            )? == 1,
+            "Retry the pending Unmanage operation from Activity."
+        );
+        let restore_receipt = || -> Result<()> {
+            if let Some(previous) = &previous {
+                self.db.execute(
+                    "UPDATE unmanage_path SET data=?4 WHERE item=?1 AND job=?2 AND data=?3",
+                    params![id, job, data, previous],
+                )?;
+            } else {
+                self.db.execute(
+                    "DELETE FROM unmanage_path WHERE item=?1 AND job=?2 AND data=?3",
+                    params![id, job, data],
+                )?;
+            }
+            Ok(())
+        };
+        if let Err(error) = files::publish_new(staged, target) {
+            restore_receipt()?;
+            return Err(error)
+                .with_context(|| format!("Could not update the local path {}.", target.display()));
+        }
+        if !change.matches_published()? {
+            if staged == source {
+                files::publish_new(target, staged).with_context(|| {
+                    format!(
+                        "The local path changed. The moved entry is still at {}.",
+                        target.display()
+                    )
+                })?;
+                restore_receipt()?;
+            }
+            anyhow::bail!("The local entry changed during Unmanage.");
+        }
+        Ok(())
+    }
+
+    /// Resume a previously published local path change only for the same job and registration.
+    fn published_unmanage_path(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        published: &Path,
+    ) -> Result<Option<UnmanagePathChange>> {
+        let pending: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT job,data FROM unmanage_path WHERE item=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((job, data)) = pending else {
+            return Ok(None);
+        };
+        let change: UnmanagePathChange = serde_json::from_str(&data)?;
+        ensure!(
+            Some(job) == self.active.get()
+                && change.source == source
+                && change.destination == destination
+                && change.published == published,
+            "The managed paths changed since Unmanage started. Review this item's paths."
+        );
+        Ok(change.matches_published()?.then_some(change))
+    }
+
+    /// Make the requested local path change and remove its registration when export succeeds.
+    fn unmanage_local_path(
+        &self,
+        managed: &Managed,
+        source: &Path,
+        destination: &Path,
+        remove_link: bool,
+    ) -> Result<()> {
+        files::checked(source.parent().context("Local path has no parent folder")?)?;
+        let id = &managed.item.id;
+        let job = self.active.get().context("Operation requires a job")?;
+        let held =
+            remove_link.then(|| source.with_file_name(format!(".dropboxmate-unmanage-{id}-{job}")));
+        let published = held.as_deref().unwrap_or(source);
+        let already_published = self
+            .published_unmanage_path(id, source, destination, published)?
+            .is_some();
+        if let Some(held) = &held {
+            ensure!(
+                managed.item.mode == Mode::Linked && destination.exists(),
+                "The managed link or its destination is unavailable"
+            );
+            if !already_published {
+                self.publish_unmanage_path(id, source, destination, source, held)?;
+            }
+            ensure!(
+                fs::read_link(held).ok().as_deref() == Some(destination)
+                    && fs::symlink_metadata(source)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "The local path changed while removing the link. The held entry is at {}.",
+                held.display()
+            );
+        } else if !already_published {
+            let publish = |staged: &Path, target: &Path| {
+                self.publish_unmanage_path(id, source, destination, staged, target)
+            };
+            if managed.item.mode == Mode::Linked {
+                self.unlink_with_publication(id, source, destination, publish)?;
+            } else {
+                self.restore_with_publication(destination, source, publish)?;
+            }
+        }
+        let change = self
+            .published_unmanage_path(id, source, destination, published)?
+            .context("The local path changed before Unmanage could finish.")?;
+        self.unregister(id).context(
+            "The local path changed. Retry Unmanage after Dropbox configuration can be written.",
+        )?;
+        if let Some(held) = held
+            && change.matches_published().unwrap_or_default()
+            && fs::read_link(&held).ok().as_deref() == Some(destination)
+        {
+            let _ = fs::remove_file(held);
+        }
+        Ok(())
+    }
+
+    /// Recheck both verified locations before the final deletion without another pause wait.
+    fn verify_release_inputs(
+        &self,
+        (dropbox_path, dropbox): (&Path, &files::VerifiedInventory),
+        original: Option<(&Path, &files::VerifiedInventory)>,
+    ) -> Result<()> {
+        self.checkpoint()?;
+        let mut cancel = Self::periodic_check(|| self.check_cancellation());
+        dropbox
+            .confirm(dropbox_path, &mut cancel)
+            .context("The Dropbox copy changed during release.")?;
+        if let Some((path, verification)) = original {
+            verification
+                .confirm(path, &mut cancel)
+                .context("The original changed during release.")?;
+        }
+        self.check_cancellation()
+    }
+
     /// Release the original only after recording the exact inventory approved by the user.
     fn release_archive(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let retained = source.with_file_name(format!(".dropboxmate-archive-{}", managed.item.id));
         let id = &managed.item.id;
-        let remote = self.scan(destination, &GlobSet::empty())?;
+        let excludes = GlobSet::empty();
+        let remote = self.scan(destination, &excludes)?;
+        let verify_remote = |approved: &Inventory,
+                             original: Option<&files::VerifiedInventory>|
+         -> Result<()> {
+            self.checkpoint()?;
+            let archive = files::scan_verified(destination, self.periodic_checkpoint())?;
+            ensure!(
+                &archive.contents == approved,
+                "The Dropbox archive changed during release. Archive it again and confirm the upload before retrying."
+            );
+            self.verify_release_inputs(
+                (destination, &archive),
+                original.map(|verification| (retained.as_path(), verification)),
+            )
+        };
         let approval: Option<String> = self
             .db
             .query_row(
@@ -1984,12 +2330,12 @@ impl Engine {
                 |row| row.get(0),
             )
             .optional()?;
-        if source.exists() {
+        let has_staged_original = if source.exists() {
             ensure!(
                 !retained.exists(),
                 "An earlier archive is retained for recovery"
             );
-            let entries = self.scan(source, &GlobSet::empty())?;
+            let entries = self.scan(source, &excludes)?;
             ensure!(remote == entries, "Archive differs from original");
             self.checkpoint()?;
             self.db.execute(
@@ -1997,14 +2343,25 @@ impl Engine {
                 params![id, serde_json::to_string(&entries)?],
             )?;
             files::publish_new(source, &retained)?;
-            let verified = self.scan(&retained, &GlobSet::empty()).and_then(|current| {
-                ensure!(current == entries, "Original changed while preparing release");
-                self.checkpoint()
-            });
+            let verified =
+                files::scan_verified(&retained, self.periodic_checkpoint()).and_then(|current| {
+                    ensure!(
+                        current.contents == entries,
+                        "Original changed while preparing release"
+                    );
+                    verify_remote(&entries, Some(&current))
+                });
             if let Err(error) = verified {
-                files::publish_new(&retained, source)?;
+                files::publish_new(&retained, source).with_context(|| {
+                    format!(
+                        "Could not return the original from {} to {}",
+                        retained.display(),
+                        source.display()
+                    )
+                })?;
                 return Err(error);
             }
+            true
         } else {
             let approved: Inventory = serde_json::from_str(
                 &approval
@@ -2014,20 +2371,42 @@ impl Engine {
                 remote == approved,
                 "Dropbox changed since the archive release was approved"
             );
-            if retained.exists() {
+            let original = retained
+                .exists()
+                .then(|| files::scan_verified(&retained, self.periodic_checkpoint()))
+                .transpose()?;
+            if let Some(original) = &original {
                 ensure!(
-                    self.scan(&retained, &GlobSet::empty())?
+                    original
+                        .contents
                         .iter()
                         .all(|(path, digest)| approved.get(path) == Some(digest)),
                     "Interrupted release retained files that differ from the approved archive"
                 );
             }
-            self.checkpoint()?;
-        }
-        if retained.is_dir() {
-            fs::remove_dir_all(retained)?;
-        } else if retained.exists() {
-            fs::remove_file(retained)?;
+            verify_remote(&approved, original.as_ref()).with_context(|| {
+                format!(
+                    "Could not finish the interrupted release. Check {} for the staged original.",
+                    retained.display()
+                )
+            })?;
+            original.is_some()
+        };
+        if has_staged_original {
+            if retained.is_dir() {
+                fs::remove_dir_all(retained)?;
+            } else {
+                fs::remove_file(retained)?;
+            }
+        } else {
+            match fs::symlink_metadata(&retained) {
+                Ok(_) => anyhow::bail!(
+                    "An unexpected entry appeared at {} during release and was kept.",
+                    retained.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         self.db.execute(
             "INSERT OR REPLACE INTO archive_state VALUES (?1,?2,?3)",
@@ -2150,6 +2529,9 @@ impl Engine {
             }
             Action::Verify => "Read and compare file contents.",
             Action::CommitArchive { .. } => {
+                if managed.item.mode == Mode::Archive {
+                    managed.check_archive_release_exclusions()?;
+                }
                 "Verify the archive against the original again before removing the original."
             }
             Action::Unlink => {
@@ -2180,10 +2562,7 @@ impl Engine {
                 "Point this reference at a different existing Dropbox location. Keep both locations in place."
             }
             Action::Resolve { path, choice } => {
-                let conflict = self
-                    .sync_conflict(&managed.item.id, path)?
-                    .context("This sync conflict is no longer recorded.")?;
-                conflict.check_resolution(choice)?;
+                self.review_sync_resolution(managed, path, choice)?;
                 if matches!(choice, Resolution::Manual) {
                     "Confirm the tracked content matches in both locations and clear the conflict."
                 } else {
@@ -2295,10 +2674,7 @@ impl Engine {
                     managed.item.mode == Mode::Archive && cloud_confirmed && managed.last_run > 0,
                     "A verified archive and explicit Dropbox confirmation are required"
                 );
-                ensure!(
-                    managed.item.exclusions.is_empty(),
-                    "Archive contains exclusions; original must be retained"
-                );
+                managed.check_archive_release_exclusions()?;
                 self.release_archive(managed, local()?, &destination)?;
             }
             Action::Unlink => {
@@ -2319,12 +2695,13 @@ impl Engine {
                 );
                 let retained =
                     source.with_file_name(format!(".dropboxmate-original-{}", managed.item.id));
-                let exclude = GlobSet::empty();
+                let original = files::scan_verified(&retained, self.periodic_checkpoint())?;
+                let archive = files::scan_verified(&destination, self.periodic_checkpoint())?;
                 ensure!(
-                    self.scan(&retained, &exclude)? == self.scan(&destination, &exclude)?,
+                    original.contents == archive.contents,
                     "The retained original differs from Dropbox. Review both versions before releasing it."
                 );
-                self.checkpoint()?;
+                self.verify_release_inputs((&destination, &archive), Some((&retained, &original)))?;
                 if retained.is_dir() {
                     fs::remove_dir_all(retained)?;
                 } else {
@@ -2340,22 +2717,11 @@ impl Engine {
                     "Choose one action for the local path"
                 );
                 self.ensure_current_revision()?;
-                if remove_link {
-                    ensure!(
-                        managed.item.mode == Mode::Linked
-                            && fs::read_link(local()?)? == destination
-                            && destination.exists(),
-                        "The managed link or its destination is unavailable"
-                    );
-                    fs::remove_file(local()?)?;
-                } else if restore_original {
-                    if managed.item.mode == Mode::Linked {
-                        self.unlink(&managed.item.id, local()?, &destination)?;
-                    } else {
-                        self.restore(&destination, local()?)?;
-                    }
+                if remove_link || restore_original {
+                    self.unmanage_local_path(managed, local()?, &destination, remove_link)?;
+                } else {
+                    self.unregister(&managed.item.id)?;
                 }
-                self.unregister(&managed.item.id)?;
             }
             Action::Transition { mode } => {
                 let previous = managed.item.mode;
@@ -2597,6 +2963,7 @@ impl Engine {
             .db
             .query_row(
                 "SELECT id,action FROM jobs WHERE item=?1 AND state='queued'
+            AND NOT EXISTS(SELECT 1 FROM unmanage_path WHERE item=?1)
             AND json_extract(action,'$.kind') IN ('reconcile','incremental') ORDER BY id LIMIT 1",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2628,7 +2995,9 @@ impl Engine {
         } else {
             self.db.execute(
                 "INSERT INTO jobs(item,action,state,queued) SELECT ?1,?2,'queued',?3
-                WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state='recovery_required')",
+                WHERE EXISTS(SELECT 1 FROM items WHERE id=?1)
+                AND NOT EXISTS(SELECT 1 FROM unmanage_path WHERE item=?1)
+                AND NOT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state='recovery_required')",
                 params![id, serde_json::to_string(&action)?, now()],
             )?;
         }
@@ -2661,7 +3030,8 @@ impl Engine {
         }
         let action = serde_json::to_string(&Action::Reconcile)?;
         self.db.execute("INSERT INTO jobs(item,action,state,queued)
-            SELECT ?1,?2,'queued',?3 WHERE NOT EXISTS
+            SELECT ?1,?2,'queued',?3 WHERE EXISTS(SELECT 1 FROM items WHERE id=?1)
+            AND NOT EXISTS(SELECT 1 FROM unmanage_path WHERE item=?1) AND NOT EXISTS
             (SELECT 1 FROM jobs WHERE item=?1 AND state IN ('queued','running','paused','cancelling','recovery_required'))",
             params![managed.item.id,action,now()])?;
         Ok(())
@@ -2708,7 +3078,7 @@ impl Engine {
                     let floor = if catch_up { 0 } else { started };
                     let last: u64 = self.db.query_row(
                         "SELECT COALESCE(MAX(queued),0) FROM jobs WHERE item=?1
-                         AND json_extract(action,'$.kind') IN ('reconcile','incremental')",
+                         AND json_valid(action) AND json_extract(action,'$.kind') IN ('reconcile','incremental')",
                         [&managed.item.id],
                         |row| row.get(0),
                     )?;
@@ -2731,7 +3101,10 @@ impl Engine {
             .db
             .query_row(
                 "SELECT candidate.id,candidate.item,candidate.action FROM jobs AS candidate
-                 WHERE candidate.state='queued' AND NOT EXISTS (
+                 LEFT JOIN unmanage_path AS held ON held.item=candidate.item
+                 WHERE candidate.state='queued'
+                 AND (held.job IS NULL OR held.job=candidate.id)
+                 AND NOT EXISTS (
                     SELECT 1 FROM jobs AS active WHERE active.state IN ('running','paused','cancelling')
                     AND (active.item=candidate.item
                       OR (json_extract(active.action,'$.kind') IN ('update_policy','exclude_path')
@@ -2740,10 +3113,10 @@ impl Engine {
                       OR EXISTS(SELECT 1 FROM items WHERE id IN (active.item,candidate.item)
                                 AND json_extract(data,'$.item.mode')='linked')
                       OR json_extract(candidate.action,'$.kind') NOT IN ('reconcile','incremental','verify','update_policy','exclude_path')))
-                 AND NOT EXISTS (
+                 AND (held.job IS NOT NULL OR NOT EXISTS (
                     SELECT 1 FROM jobs AS pending WHERE pending.state='queued' AND pending.item=candidate.item
                     AND pending.id<candidate.id
-                    AND json_extract(pending.action,'$.kind') IN ('update_policy','exclude_path'))
+                    AND json_extract(pending.action,'$.kind') IN ('update_policy','exclude_path')))
                  ORDER BY candidate.id LIMIT 1",
                 [],
                 |row| {
@@ -2798,27 +3171,28 @@ impl Engine {
 
     /// Remove only operational registration and keep user content in place.
     fn unregister(&self, id: &str) -> Result<Value> {
-        let managed = self.item(id)?;
-        self.db.execute("DELETE FROM items WHERE id=?1", [id])?;
-        if let Err(error) = self.export() {
-            self.save(&managed)?;
-            return Err(error);
-        }
-        self.db.execute(
+        let transaction = self.db.unchecked_transaction()?;
+        ensure!(
+            transaction.execute("DELETE FROM items WHERE id=?1", [id])? == 1,
+            "The item is no longer registered."
+        );
+        self.export()?;
+        transaction.execute(
             "UPDATE jobs SET state='cancelled' WHERE item=?1 AND state='queued'",
             [id],
         )?;
         for table in [
             "baseline",
             "conflicts",
+            "unmanage_path",
             "item_stats",
             "archive_state",
             "archive_release",
             "retained_deletions",
         ] {
-            self.db
-                .execute(&format!("DELETE FROM {table} WHERE item=?1"), [id])?;
+            transaction.execute(&format!("DELETE FROM {table} WHERE item=?1"), [id])?;
         }
+        transaction.commit()?;
         Ok(Value::Null)
     }
 
@@ -2953,8 +3327,32 @@ impl Engine {
         Ok(())
     }
 
+    /// Direct new work to the existing Retry once Unmanage has changed the local path.
+    fn check_pending_unmanage(&self, request: &Request) -> Result<()> {
+        let id = match request {
+            Request::Enable { id, .. }
+            | Request::Remove { id }
+            | Request::Plan { id, .. }
+            | Request::Queue { id, .. }
+            | Request::ExcludePath { id, .. } => id,
+            Request::UpdateItem { item } => &item.id,
+            _ => return Ok(()),
+        };
+        let pending: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM unmanage_path WHERE item=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !pending,
+            "Retry Unmanage in Activity before starting a new operation on this item."
+        );
+        Ok(())
+    }
+
     /// Handle a service operation without performing long-running transfers.
     pub fn request(&mut self, request: Request) -> Result<Value> {
+        self.check_pending_unmanage(&request)?;
         self.check_configuration_edit(&request)?;
         match request {
             Request::ScanCleanup { include_excluded } => self.scan_cleanup(include_excluded),
@@ -3935,6 +4333,10 @@ mod tests {
                 .db
                 .execute("UPDATE jobs SET state='completed' WHERE id=?1", [check])?;
             let timestamp = now();
+            engine.db.execute(
+                "INSERT INTO jobs(item,action,state,queued) VALUES ('interval','unreadable','completed',?1)",
+                [timestamp],
+            )?;
             engine.schedule(timestamp, false)?;
             let due = engine.claim()?.context("A source check postponed a due backup")?;
             assert!(matches!(

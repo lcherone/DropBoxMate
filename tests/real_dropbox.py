@@ -458,6 +458,67 @@ def main():
             assert (local_shape / "excluded-link").is_symlink()
             assert not (remote_shape / "excluded-link").is_symlink()
 
+            for name, manual in (("stale-shape", True), ("removed-shape", False)):
+                local_parent = sync / name
+                remote_parent = sync_remote.with_name(name)
+                local_parent.mkdir()
+                put(local_parent / "included", "shared child")
+                job(id_sync)
+                put(local_parent / "conflict", "local child")
+                put(remote_parent / "conflict", "Dropbox child")
+                job(id_sync)
+                recorded, = call(state_a, "conflicts", id=id_sync)
+                assert recorded["path"] == f"{name}/conflict"
+                preserved = Path(recorded["versions"]["preserved"])
+                if manual:
+                    excluded = f"{name}/later-excluded"
+                    put(sync / excluded, "local excluded conflict")
+                    put(sync_remote.parent / excluded, "Dropbox excluded conflict")
+                    job(id_sync)
+                    excluded_record = next(conflict for conflict in call(state_a, "conflicts", id=id_sync)
+                                           if conflict["path"] == excluded)
+                    original_policy = next(row["item"] for row in call(state_a, "list")
+                                           if row["item"]["id"] == id_sync)
+                    updated = dict(original_policy, exclusions=[*original_policy["exclusions"], excluded])
+                    call(state_a, "update_item", item=updated)
+                    job(id_sync)
+                    assert excluded_record in call(state_a, "conflicts", id=id_sync)
+                    manual_child = {"kind": "resolve", "path": excluded, "choice": "manual"}
+                    assert "Remove the exclusion" in call(state_a, "plan", ok=False,
+                                                          id=id_sync, action=manual_child)
+                    excluded_job = call(state_a, "queue", id=id_sync, action=manual_child)
+                    assert "Remove the exclusion" in finished_job(excluded_job, "failed")["error"]
+                    assert (sync / excluded).read_text() == "local excluded conflict"
+                    assert (sync_remote.parent / excluded).read_text() == "Dropbox excluded conflict"
+
+                shutil.rmtree(local_parent)
+                if manual:
+                    put(local_parent, "matching replacement")
+                    sibling = f"{name}-sibling"
+                    put(sync / sibling, "local sibling")
+                    put(sync_remote.with_name(sibling), "Dropbox sibling")
+                    job(id_sync)
+                    assert {conflict["path"] for conflict in call(state_a, "conflicts", id=id_sync)} == {
+                        name, f"{name}/conflict", sibling, excluded,
+                    }
+                    shutil.rmtree(remote_parent)
+                    put(remote_parent, "matching replacement")
+                    job(id_sync, "resolve", path=name, choice="manual")
+                    assert {conflict["path"] for conflict in call(state_a, "conflicts", id=id_sync)} == {
+                        sibling, excluded,
+                    }
+                    put(sync_remote.with_name(sibling), "local sibling")
+                    job(id_sync)
+                    assert call(state_a, "conflicts", id=id_sync) == [excluded_record]
+                    call(state_a, "update_item", item=original_policy)
+                else:
+                    shutil.rmtree(remote_parent)
+                job(id_sync)
+                assert not call(state_a, "conflicts", id=id_sync)
+                assert preserved.read_text() == "Dropbox child"
+                if manual:
+                    assert Path(excluded_record["versions"]["preserved"]).read_text() == "Dropbox excluded conflict"
+
             sync_remote.unlink()
             (sync / "dir").mkdir()
             put(sync / "dir/nested", "nested")
@@ -510,6 +571,22 @@ def main():
             assert not archive.exists()
             job(id_archive, "transition", mode="backup")
             assert (archive / "record").read_text() == "changed"
+            partial = directory("partial-archive")
+            put(partial / "included", "archived bytes")
+            put(partial / "omitted", "local-only bytes")
+            partial_id = add("partial-archive", "archive", partial, exclusions=["omitted"])
+            job(partial_id)
+            release = {"kind": "commit_archive", "cloud_confirmed": True}
+            preview_error = call(state_a, "plan", ok=False, id=partial_id, action=release)
+            assert "Archive contains exclusions" in preview_error and "run the archive again" in preview_error
+            queued_release = call(state_a, "queue", id=partial_id, action=release)
+            rejected = finished_job(queued_release, "failed")
+            assert "Archive contains exclusions" in rejected["error"]
+            assert (partial / "omitted").read_text() == "local-only bytes"
+            partial_copy = root / "Archives/partial-archive"
+            assert (partial_copy / "included").read_text() == "archived bytes"
+            assert not (partial_copy / "omitted").exists()
+
             reference_path = root / "reference.txt"
             put(reference_path, "Dropbox only")
             id_ref = add("reference", "reference", destination=namespace / "reference.txt")
@@ -527,6 +604,84 @@ def main():
             assert reference_path.read_text() == "Dropbox only"
             assert second_reference.read_text() == "remapped"
             print("PASS cloud-confirmation guard, archive recovery, reference and unmanage", flush=True)
+
+            if os.geteuid() != 0:
+                def unmanage_attempt(number, attempts):
+                    """Wait for a specific Unmanage attempt to finish."""
+                    return wait(lambda: next((row for row in call(state_a, "jobs")
+                                              if row["id"] == number and row["attempts"] == attempts
+                                              and row["state"] in ("completed", "failed")), None),
+                                f"Unmanage attempt {attempts} did not finish")
+
+                for mode, remove_link in (("linked", True), ("linked", False), ("archive", False)):
+                    name = f"unmanage-{mode}-{'remove-link' if remove_link else 'restore'}"
+                    local_path = directory(name)
+                    put(local_path / "file", "verified copy")
+                    item_id = add(name, mode, local_path)
+                    job(item_id)
+                    if mode == "archive":
+                        job(item_id, "commit_archive", cloud_confirmed=True)
+                    copy = root / ("Archives" if mode == "archive" else "Managed") / name / "file"
+                    retained = local_path.with_name(f".dropboxmate-original-{item_id}")
+                    devices = root / ".dropboxmate/devices"
+                    if remove_link:
+                        call(state_a, "pause", paused=True)
+                        collision = call(state_a, "queue", id=item_id,
+                                         action={"kind": "unmanage", "remove_link": True, "restore_original": False})
+                        holding = local_path.with_name(f".dropboxmate-unmanage-{item_id}-{collision}")
+                        put(holding, "unrelated entry")
+                        call(state_a, "pause", paused=False)
+                        rejected = unmanage_attempt(collision, 1)
+                        assert rejected["state"] == "failed" and "File exists" in rejected["error"]
+                        assert local_path.is_symlink() and holding.read_text() == "unrelated entry"
+                        job(item_id, "verify")
+                        setting = next(row["item"] for row in call(state_a, "list")
+                                       if row["item"]["id"] == item_id)
+                        earlier_policy = job(item_id, "update_policy", "failed",
+                                             item=dict(setting, destination="incorrect"))["id"]
+                    previous = call(state_a, "inspect_configuration")
+                    devices.chmod(0o500)
+                    try:
+                        failed = job(item_id, "unmanage", "failed",
+                                     remove_link=remove_link, restore_original=not remove_link)
+                        assert "Retry Unmanage" in failed["error"] and "Permission denied" in failed["error"]
+                    finally:
+                        devices.chmod(0o700)
+                    assert call(state_a, "inspect_configuration") == previous
+                    assert any(row["item"]["id"] == item_id for row in call(state_a, "list"))
+                    before = {row["id"] for row in call(state_a, "jobs") if row["item"] == item_id}
+                    for command in ("plan", "queue"):
+                        blocked = call(state_a, command, ok=False, id=item_id, action={"kind": "verify"})
+                        assert "Retry Unmanage in Activity" in blocked
+                    assert "Retry Unmanage in Activity" in call(state_a, "enable", ok=False, id=item_id, enabled=False)
+                    assert "Retry Unmanage in Activity" in call(state_a, "remove", ok=False, id=item_id)
+                    assert {row["id"] for row in call(state_a, "jobs") if row["item"] == item_id} == before
+                    if remove_link:
+                        assert not os.path.lexists(local_path)
+                    else:
+                        assert local_path.is_dir() and not local_path.is_symlink()
+                        assert (local_path / "file").read_text() == "verified copy"
+                        put(local_path / "file", "edited after restoration")
+                    first.terminate()
+                    first.wait(timeout=5)
+                    first = start(state_a)
+                    if remove_link:
+                        call(state_a, "retry", job=earlier_policy)
+                    call(state_a, "retry", job=failed["id"])
+                    finished = unmanage_attempt(failed["id"], 2)
+                    assert finished["state"] == "completed", finished
+                    assert not any(row["item"]["id"] == item_id for row in call(state_a, "list"))
+                    assert copy.read_text() == "verified copy"
+                    if mode == "linked":
+                        assert (retained / "file").read_text() == "verified copy"
+                    if remove_link:
+                        assert not os.path.lexists(local_path)
+                        assert holding.read_text() == "unrelated entry"
+                        assert next(row for row in call(state_a, "jobs")
+                                    if row["id"] == earlier_policy)["state"] == "cancelled"
+                    else:
+                        assert (local_path / "file").read_text() == "edited after restoration"
+                print("PASS durable Unmanage retry after configuration publication fails", flush=True)
 
             paced = []
             for number in range(2):
@@ -846,8 +1001,10 @@ def main():
             names = {item["id"]: item["name"] for item in merged["items"]}
             assert names[identifier] == "Head backup edit" and names[id_archive] == "Sibling archive edit"
             assert set(merged["parents"]) == {head["revision"], sibling["revision"]}
-            wait(lambda: call(state_b, "status")["portable_revision"] == merged["revision"],
-                 "second device did not adopt the reconciled revision")
+            # Either service can publish the merged head before the other has adopted it.
+            for state, device in ((state_a, "first"), (state_b, "second")):
+                wait(lambda: call(state, "status")["portable_revision"] == merged["revision"],
+                     f"{device} device did not adopt the reconciled revision")
             rows = {row["item"]["id"]: row for row in call(state_a, "list")}
             assert rows[identifier]["enabled"] and not rows[id_archive]["enabled"]
 

@@ -146,6 +146,13 @@ pub(super) struct Fingerprint {
     changed: (i64, i64),
 }
 
+impl Fingerprint {
+    /// Determine whether this change could share a coarse timestamp with a later write.
+    fn coarse_change_since(&self, since: impl FnOnce() -> u64) -> bool {
+        self.changed.1 == 0 && u64::try_from(self.changed.0).is_ok_and(|changed| changed >= since())
+    }
+}
+
 thread_local! {
     static HASH_CACHE: RefCell<HashMap<PathBuf, (Fingerprint, String)>> = RefCell::default();
 }
@@ -175,7 +182,7 @@ fn inventory_hash(
     path: &Path,
     metadata: &fs::Metadata,
     checkpoint: &mut impl FnMut() -> Result<()>,
-) -> Result<String> {
+) -> Result<(String, Fingerprint)> {
     available(metadata, path)?;
     ensure!(
         metadata.is_file() && !metadata.is_symlink(),
@@ -183,22 +190,30 @@ fn inventory_hash(
         path.display()
     );
     let current = fingerprint(metadata);
+    // A write can keep the same fingerprint within one coarse filesystem clock tick.
+    if current.coarse_change_since(super::now) {
+        HASH_CACHE.with_borrow_mut(|cache| cache.remove(path));
+        return hash_with_fingerprint(path, checkpoint);
+    }
     let cached = HASH_CACHE.with_borrow(|cache| {
-        cache.get(path)
+        cache
+            .get(path)
             .filter(|(previous, _)| *previous == current)
             .map(|(_, digest)| digest.clone())
     });
     if let Some(digest) = cached {
-        return Ok(digest);
+        return Ok((digest, current));
     }
-    let digest = hash_with_checkpoint(path, checkpoint)?;
-    HASH_CACHE.with_borrow_mut(|cache| {
-        if cache.len() >= 100_000 {
-            cache.clear();
-        }
-        cache.insert(path.to_owned(), (current, digest.clone()));
-    });
-    Ok(digest)
+    let (digest, observed) = hash_with_fingerprint(path, checkpoint)?;
+    if !observed.coarse_change_since(super::now) {
+        HASH_CACHE.with_borrow_mut(|cache| {
+            if cache.len() >= 100_000 {
+                cache.clear();
+            }
+            cache.insert(path.to_owned(), (observed.clone(), digest.clone()));
+        });
+    }
+    Ok((digest, observed))
 }
 
 /// Estimate logical size and file count without opening file contents.
@@ -309,11 +324,16 @@ pub(super) fn verify_small_file(path: &Path, expected: &str) -> Result<Option<Fi
 /// Confirm the exact spelling and fingerprint without reading file contents.
 pub(super) fn matches_fingerprint(path: &Path, expected: &Fingerprint) -> bool {
     path_with_disk_spelling(path).is_some_and(|(actual, exact)| exact && actual == path)
-        && fs::symlink_metadata(path).is_ok_and(|metadata| {
-            metadata.is_file()
-                && available(&metadata, path).is_ok()
-                && fingerprint(&metadata) == *expected
-        })
+        && matches_entry_fingerprint(path, expected)
+}
+
+/// Confirm that a previously verified file still has the same identity and metadata.
+pub(super) fn matches_entry_fingerprint(path: &Path, expected: &Fingerprint) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_file()
+            && available(&metadata, path).is_ok()
+            && fingerprint(&metadata) == *expected
+    })
 }
 
 /// Check job control between bounded reads while verifying a file digest.
@@ -321,6 +341,14 @@ pub(super) fn hash_with_checkpoint(
     path: &Path,
     checkpoint: &mut impl FnMut() -> Result<()>,
 ) -> Result<String> {
+    hash_with_fingerprint(path, checkpoint).map(|(digest, _)| digest)
+}
+
+/// Return the digest and metadata observed after verifying the file contents.
+pub(super) fn hash_with_fingerprint(
+    path: &Path,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> Result<(String, Fingerprint)> {
     use std::os::unix::fs::OpenOptionsExt;
     const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
     let mut previous = None;
@@ -364,10 +392,10 @@ pub(super) fn hash_with_checkpoint(
                 "File content changed while reading: {}",
                 path.display()
             );
-            return Ok(digest);
+            return Ok((digest, after));
         }
         if before.changed == after.changed {
-            return Ok(digest);
+            return Ok((digest, after));
         }
         // File Provider can set extended attributes on a newly created file during verification.
         previous = Some(digest);
@@ -389,19 +417,109 @@ pub fn scan_with_checkpoint(
     scan_scoped_with_checkpoint(root, Path::new(""), excludes, checkpoint)
 }
 
+/// Check an entry and its ancestors against the managed item's exclusion rules.
+pub(super) fn excluded_path(path: &Path, excludes: &GlobSet) -> bool {
+    path.ancestors()
+        .any(|path| !path.as_os_str().is_empty() && excludes.is_match(path))
+}
+
 /// Inventory a subtree while applying exclusion patterns from the managed root.
 pub(super) fn scan_scoped_with_checkpoint(
     root: &Path,
     prefix: &Path,
     excludes: &GlobSet,
+    checkpoint: impl FnMut() -> Result<()>,
+) -> Result<BTreeMap<PathBuf, String>> {
+    scan_entries(root, prefix, excludes, checkpoint, |_, _| {})
+}
+
+/// Content and the filesystem entries observed while verifying that content.
+pub(super) struct VerifiedInventory {
+    pub(super) contents: BTreeMap<PathBuf, String>,
+    fingerprints: BTreeMap<PathBuf, Fingerprint>,
+    started: u64,
+}
+
+impl VerifiedInventory {
+    /// Recheck a verification before release, reading content only for ambiguous timestamps.
+    pub(super) fn confirm(
+        &self,
+        root: &Path,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        checked(root)?;
+        let mut count = 0;
+        visit_metadata_tree(root, DirectoryOrder::Native, |entry, metadata| {
+            checkpoint()?;
+            available(metadata, entry)?;
+            let relative = entry.strip_prefix(root)?;
+            let expected = self.contents.get(relative).with_context(|| {
+                format!("Unexpected entry after verification: {}", entry.display())
+            })?;
+            let actual = fingerprint(metadata);
+            let same_kind = if expected == "directory" {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            };
+            ensure!(
+                same_kind && self.fingerprints.get(relative) == Some(&actual),
+                "Entry changed after verification: {}",
+                entry.display()
+            );
+            if metadata.is_file() && actual.coarse_change_since(|| self.started) {
+                let (digest, checked) = hash_with_fingerprint(entry, &mut checkpoint)?;
+                ensure!(
+                    &digest == expected && checked == actual,
+                    "File changed after verification: {}",
+                    entry.display()
+                );
+            }
+            count += 1;
+            Ok(true)
+        })?;
+        ensure!(
+            count == self.fingerprints.len(),
+            "Entries changed after verification"
+        );
+        Ok(())
+    }
+}
+
+/// Verify an entire tree and retain the identity of each entry for a later release check.
+pub(super) fn scan_verified(
+    root: &Path,
+    checkpoint: impl FnMut() -> Result<()>,
+) -> Result<VerifiedInventory> {
+    let started = super::now();
+    let mut fingerprints = BTreeMap::new();
+    let contents = scan_entries(
+        root,
+        Path::new(""),
+        &GlobSet::empty(),
+        checkpoint,
+        |path, observed| {
+            fingerprints.insert(path.to_owned(), observed);
+        },
+    )?;
+    Ok(VerifiedInventory {
+        contents,
+        fingerprints,
+        started,
+    })
+}
+
+/// Build an inventory and report the exact metadata observed for each entry.
+fn scan_entries(
+    root: &Path,
+    prefix: &Path,
+    excludes: &GlobSet,
     mut checkpoint: impl FnMut() -> Result<()>,
+    mut record: impl FnMut(&Path, Fingerprint),
 ) -> Result<BTreeMap<PathBuf, String>> {
     checked(root)?;
     let mut entries = BTreeMap::new();
-    if prefix
-        .ancestors()
-        .any(|path| !path.as_os_str().is_empty() && excludes.is_match(path))
-    {
+    if excluded_path(prefix, excludes) {
         return Ok(entries);
     }
     visit_tree(root, 0, DirectoryOrder::Native, &mut |entry| {
@@ -418,12 +536,13 @@ pub(super) fn scan_scoped_with_checkpoint(
         }
         checkpoint()?;
         let metadata = fs::symlink_metadata(entry)?;
-        let value = if metadata.is_dir() {
+        let (value, observed) = if metadata.is_dir() {
             available(&metadata, entry)?;
-            "directory".to_string()
+            ("directory".to_string(), fingerprint(&metadata))
         } else {
             inventory_hash(entry, &metadata, &mut checkpoint)?
         };
+        record(relative, observed);
         entries.insert(relative.to_owned(), value);
         Ok(metadata.is_dir())
     })?;
@@ -844,6 +963,28 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link)?;
             assert!(checked(&link).is_err());
             assert!(copy(&source, &link, &hash(&source)?, None, |_| Ok(()), || Ok(())).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    /// Refuse an edit or a new entry after verifying the original tree.
+    #[test]
+    fn release_check_rejects_changed_contents() -> Result<()> {
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let file = root.join("file");
+            fs::write(&file, b"before")?;
+            let verified = scan_verified(&root, || Ok(()))?;
+            verified.confirm(&root, || Ok(()))?;
+            fs::write(&file, b"edited")?;
+            assert!(verified.confirm(&root, || Ok(())).is_err());
+
+            let verified = scan_verified(&root, || Ok(()))?;
+            fs::write(root.join("new"), b"preserve")?;
+            assert!(verified.confirm(&root, || Ok(())).is_err());
             Ok(())
         })();
         fs::remove_dir_all(root)?;

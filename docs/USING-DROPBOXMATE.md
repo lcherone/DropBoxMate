@@ -26,6 +26,8 @@ If setup confirms the item was registered and asks you to check **Activity**, lo
 - **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Archive policies with exclusions keep the original. After release, **Verify** and **Restore To…** remain available, and automatic runs wait for the local source to reappear. Use the Dropbox controls in Finder to make the archive online-only if desired.
 - **Dropbox Reference** registers an existing Dropbox location. Use **Restore To** to write a verified local copy at a new path.
 
+Both archive release and linked-original release stop if DropBoxMate detects changes during verification. Check the operation in **Activity** and review the retained original and Dropbox copy before retrying.
+
 Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
 
 ## Resolve a Two-way Sync conflict
@@ -82,7 +84,7 @@ To remove the policy, choose **More → Unmanage** and review what should happen
 - **Restore Original and Unmanage…** keeps the Dropbox copy and writes verified current Dropbox content at the original path. For Linked Storage, this replaces the link with ordinary files. For other policies, the path must be free.
 - **Remove Link and Unmanage…** removes the Linked Storage link from the original path. It keeps the Dropbox copy and any hidden retained original.
 
-Choose **Queue Operation** and check the result in **Activity**.
+Choose **Queue Operation** and check the result in **Activity**. If the local path changed but DropBoxMate couldn’t save the registration change in Dropbox, restore access to the configured Dropbox folder and choose **Retry Job** in Activity.
 
 ## Recover on another Mac
 
