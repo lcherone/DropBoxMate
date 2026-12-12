@@ -1250,10 +1250,10 @@ struct DesktopView: View {
     }
 
     /// Clear filters that would hide the new item when it reaches the storage list.
-    private func revealRegistration(_ draft: Draft) {
-        if filter != "all" && filter != draft.mode { filter = "all" }
-        if !search.isEmpty && !draft.name.localizedCaseInsensitiveContains(search) { search = "" }
-        model.selected = draft.id
+    private func revealRegistration(_ id: String, name: String, mode: String) {
+        if filter != "all" && filter != mode { filter = "all" }
+        if !search.isEmpty && !name.localizedCaseInsensitiveContains(search) { search = "" }
+        model.selected = id
     }
 
     /// Copy the selected job's diagnostic metadata as plain text for support.
@@ -1639,17 +1639,35 @@ struct DesktopView: View {
         let check = value.checksSourceBeforeFirstRun
         let firstRun: Record = ["command":"queue", "id":value.id, "action":["kind":check ? "preflight" : "reconcile"],
                                 "first_run_confirmed":!check]
-        model.send([["command":"add", "item":item, "review_first":true]], onFailure: onFailure) { _ in
+        model.send([["command":"add", "item":item, "review_first":true]], onFailure: { error in
+            recoverRegistration(value, error: error, onFailure: onFailure)
+        }) { _ in
             model.send([firstRun], onFailure: { error in
                 let operation = check ? "the source check" : "the first operation"
                 registrationWarning = "“\(value.name)” was added. DropBoxMate couldn’t confirm \(operation). Check Activity before trying again with Run Now.\n\n\(error)"
-                revealRegistration(value)
+                revealRegistration(value.id, name: value.name, mode: value.mode)
                 draft = nil
             }) { result in
-                revealRegistration(value)
+                revealRegistration(value.id, name: value.name, mode: value.mode)
                 draft = nil
                 if check, let job = result as? Int { reviewAfterCheck = (value.id, job) }
             }
+        }
+    }
+
+    /// Look for the exact registration if Add may have succeeded without a readable reply.
+    private func recoverRegistration(_ value: Draft, error: String, onFailure: @escaping (String) -> Void) {
+        model.send([["command":"list"]], onFailure: { _ in onFailure(error) }) { result in
+            let items = (result as? [Record] ?? []).lazy.compactMap { $0["item"] as? Record }
+            guard let item = items.first(where: { $0["id"] as? String == value.id }) else {
+                onFailure(error)
+                return
+            }
+            let name = item["name"] as? String ?? value.name
+            let mode = item["mode"] as? String ?? value.mode
+            registrationWarning = "“\(name)” is registered. Review its saved policy and check Activity before starting its first operation with Run Now.\n\n\(error)"
+            revealRegistration(value.id, name: name, mode: mode)
+            draft = nil
         }
     }
 
