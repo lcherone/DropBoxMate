@@ -417,31 +417,30 @@ impl Engine {
 
     /// Return stored inventory and current availability without walking watched trees.
     fn listing(&self) -> Result<Value> {
+        let mut query = self.db.prepare(
+            "SELECT items.data, item_stats.logical_bytes, item_stats.files,
+                    archive_state.local_verified, archive_state.cloud_confirmed,
+                    (SELECT state FROM jobs WHERE item=items.id AND json_valid(action)
+                        AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1),
+                    (SELECT COUNT(*) FROM conflicts WHERE item=items.id)
+             FROM items LEFT JOIN item_stats ON item_stats.item=items.id
+             LEFT JOIN archive_state ON archive_state.item=items.id ORDER BY items.id",
+        )?;
+        let mut rows = query.query([])?;
         let mut values = Vec::new();
-        for managed in self.items()? {
-            let id = &managed.item.id;
-            let stats = self
-                .db
-                .query_row(
-                    "SELECT logical_bytes,files FROM item_stats WHERE item=?1",
-                    [id],
-                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
-                )
-                .optional()?;
-            let archive = self.archive_status(id)?;
-            let verification = self.db.query_row(
-                "SELECT state FROM jobs WHERE item=?1 AND json_valid(action)
-                AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
-                [id], |row| row.get::<_,String>(0)).optional()?;
-            let conflicts: u64 = self.db.query_row(
-                "SELECT COUNT(*) FROM conflicts WHERE item=?1",
-                [id],
-                |row| row.get(0),
-            )?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let managed: Managed = serde_json::from_str(&raw)?;
+            let logical_bytes: Option<u64> = row.get(1)?;
+            let files: Option<u64> = row.get(2)?;
+            let local_verified: Option<u64> = row.get(3)?;
+            let cloud_confirmed: Option<u64> = row.get(4)?;
+            let verification: Option<String> = row.get(5)?;
+            let conflicts: u64 = row.get(6)?;
             let paths = self.paths(&managed).ok();
             let local = paths.as_ref().and_then(|(source, _)| source.as_deref());
-            let released =
-                managed.confirmed_archive(archive) && managed.missing_archive_original(local);
+            let released = managed.confirmed_archive(Some((local_verified, cloud_confirmed)))
+                && managed.missing_archive_original(local);
             let overdue = match managed.item.schedule {
                 Schedule::Interval { seconds, .. }
                     if managed.enabled && managed.last_run > 0 && !released =>
@@ -452,13 +451,13 @@ impl Engine {
             };
             let mut value = json!(managed);
             value["status"] = json!({
-                "logical_bytes":stats.map(|value|value.0), "files":stats.map(|value|value.1),
+                "logical_bytes":logical_bytes, "files":files,
                 "local_present":local.map(Path::exists),
                 "dropbox_present":paths.as_ref().is_some_and(|value| value.1.exists()),
                 "dropbox_path":paths.as_ref().map(|value| &value.1),
                 "local_path":local,
-                "local_verified":archive.and_then(|value|value.0),
-                "cloud_confirmed":archive.and_then(|value|value.1),
+                "local_verified":local_verified,
+                "cloud_confirmed":cloud_confirmed,
                 "archive_released":released,
                 "verification":verification, "conflicts":conflicts, "backup_overdue":overdue,
             });
