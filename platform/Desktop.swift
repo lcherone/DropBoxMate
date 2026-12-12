@@ -4,6 +4,17 @@ import UniformTypeIdentifiers
 
 typealias Record = [String: Any]
 
+private let storagePolicyNames = [
+    "backup": "Backup", "sync": "Two-way Sync", "linked": "Linked Storage",
+    "archive": "Cloud Archive", "reference": "Dropbox Reference"
+]
+
+/// Use the same policy names in Managed Storage, Activity and operation reports.
+private func storagePolicyName(_ item: Record?) -> String? {
+    guard let mode = item?["mode"] as? String else { return nil }
+    return storagePolicyNames[mode] ?? mode
+}
+
 /// Describes the live service connection independently of the last dashboard snapshot.
 enum ServiceConnection {
     case starting, connected, disconnected, incompatible
@@ -641,7 +652,6 @@ struct DesktopView: View {
     @State private var settingsCategory: SettingsCategory = .storage
     @State private var preferenceEdits = PreferenceEdits()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-    private let names = ["backup":"Backup", "sync":"Two-way Sync", "linked":"Linked Storage", "archive":"Cloud Archive", "reference":"Dropbox Reference"]
     private var environment: Record? { model.status["environment"] as? Record }
     private var dropboxUnavailable: Bool { model.status["dropbox_available"] as? Bool == false }
     private var storageAvailable: Bool { model.connection == .connected && !dropboxUnavailable }
@@ -867,9 +877,9 @@ struct DesktopView: View {
                     Menu {
                         Button("All Policies") { filter = "all" }
                         ForEach(["backup","sync","linked","archive","reference"], id: \.self) { mode in
-                            Button(names[mode] ?? mode) { filter = mode }
+                            Button(storagePolicyNames[mode] ?? mode) { filter = mode }
                         }
-                    } label: { Label(names[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease") }
+                    } label: { Label(storagePolicyNames[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease") }
                     Spacer()
                     Menu {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
@@ -953,7 +963,7 @@ struct DesktopView: View {
         let selected = model.selected == id
         let name = item["name"] as? String ?? ""
         let path = (value["source_override"] as? String) ?? (item["source"] as? String) ?? (item["destination"] as? String ?? "")
-        let policy = names[item["mode"] as? String ?? ""] ?? ""
+        let policy = storagePolicyName(item) ?? ""
         return Button { model.selected = id } label: {
             HStack(spacing: 10) {
                 Image(systemName: "folder").foregroundStyle(Brand.accent)
@@ -1090,7 +1100,7 @@ struct DesktopView: View {
                         }
                         Menu("Convert Reference") {
                             ForEach(["backup","sync","linked","archive"], id: \.self) { value in
-                                Button(names[value] ?? value) {
+                                Button(storagePolicyNames[value] ?? value) {
                                     enterPlannedPath("Set the new local copy", label: "Local destination", kind: .absolute, item: id) { path in
                                         ["kind":"convert_reference", "mode":value, "target":path,
                                          "destination":URL(fileURLWithPath:path).lastPathComponent]
@@ -1102,7 +1112,7 @@ struct DesktopView: View {
                     if mode != "reference" {
                         Menu("Change Storage Mode") {
                             ForEach(["backup","sync","linked","archive"].filter { $0 != mode }, id: \.self) { value in
-                                Button(names[value] ?? value) { plan(id, ["kind":"transition", "mode":value]) }
+                                Button(storagePolicyNames[value] ?? value) { plan(id, ["kind":"transition", "mode":value]) }
                             }
                         }
                     }
@@ -1231,14 +1241,15 @@ struct DesktopView: View {
     }
 
     private var activity: some View {
-        let names = Dictionary(uniqueKeysWithValues: model.items.compactMap { row -> (String, String)? in
-            guard let item = row["item"] as? Record, let id = item["id"] as? String,
-                  let name = item["name"] as? String else { return nil }
-            return (id, name)
+        let items = Dictionary(uniqueKeysWithValues: model.items.compactMap { row -> (String, Record)? in
+            guard let item = row["item"] as? Record, let id = item["id"] as? String else { return nil }
+            return (id, item)
         })
         let entries = model.jobs.compactMap { job -> ActivityEntry? in
             guard let id = job["id"] as? Int else { return nil }
-            return ActivityEntry(id: id, name: names[job["item"] as? String ?? ""] ?? "Unmanaged item", record: job)
+            let item = items[job["item"] as? String ?? ""]
+            return ActivityEntry(id: id, name: item?["name"] as? String ?? "Unmanaged item",
+                                 policy: storagePolicyName(item) ?? "", record: job)
         }
         return ActivityWorkspace(entries: entries, manage: { section = .storage }, copy: copyReport,
                                  reviewSource: revealManagedItem, model: model, linkedJob: $activityLinkJob)
@@ -1276,7 +1287,7 @@ struct DesktopView: View {
             "Job: \(job["id"] as? Int ?? 0) | Operation: \(action["kind"] as? String ?? "unknown") | Status: \(job["state"] as? String ?? "unknown")",
             "Attempts: \(job["attempts"] as? Int ?? 0)"
         ]
-        if let mode = policy["mode"] as? String { lines.append("Current policy: " + (names[mode] ?? mode)) }
+        if let name = storagePolicyName(policy) { lines.append("Current policy: " + name) }
         if let path = (item?["source_override"] as? String) ?? (policy["source"] as? String) { lines.append("Source: " + path) }
         if let destination = policy["destination"] as? String { lines.append("Dropbox destination: " + destination) }
         if let exclusions = policy["exclusions"] as? [String], !exclusions.isEmpty {
@@ -1612,7 +1623,7 @@ struct DesktopView: View {
 
     /// Present the draft and explicit confirmation before registration.
     private func setup(_ value: Draft) -> some View {
-        SetupView(value: value, names: names) { draft, onFailure in
+        SetupView(value: value, names: storagePolicyNames) { draft, onFailure in
             guard !dropboxUnavailable else { onFailure(dropboxReconnectMessage); return }
             let interval = ["hourly":3600,"daily":86400,"weekly":604800][draft.schedule] ?? Int(draft.seconds) ?? 0
             let schedule: Record = ["hourly","daily","weekly","interval"].contains(draft.schedule)
@@ -1758,6 +1769,7 @@ struct DesktopView: View {
 private struct ActivityEntry: Identifiable {
     let id: Int
     let name: String
+    let policy: String
     let record: Record
 
     var kind: String { (record["action"] as? Record)?["kind"] as? String ?? "" }
@@ -1810,7 +1822,7 @@ private struct ActivityWorkspace: View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.filter { entry in
             guard status == "All statuses" || entry.status == status else { return false }
-            return query.isEmpty || [entry.name, entry.operation, entry.status, String(entry.id),
+            return query.isEmpty || [entry.name, entry.operation, entry.policy, entry.status, String(entry.id),
                 entry.record["error"] as? String ?? "", entry.record["current"] as? String ?? ""]
                 .contains { $0.localizedStandardContains(query) }
         }.sorted(using: sortOrder + [KeyPathComparator(\ActivityEntry.id, order: .reverse)])
@@ -1835,7 +1847,13 @@ private struct ActivityWorkspace: View {
             } else {
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
                     TableColumn("Item", value: \.name) { entry in
-                        Text(entry.name).fontWeight(.semibold).lineLimit(2).help(entry.name)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.name).fontWeight(.semibold).lineLimit(2)
+                            if !entry.policy.isEmpty {
+                                Text(entry.policy).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    .accessibilityLabel("Current policy: \(entry.policy)")
+                            }
+                        }.help(entry.policy.isEmpty ? entry.name : "\(entry.name)\nCurrent policy: \(entry.policy)")
                     }.width(min: 80, ideal: 106)
                     TableColumn("Operation", value: \.operation) { entry in
                         Text(entry.operation).lineLimit(2).help(entry.operation)
@@ -1976,7 +1994,8 @@ private struct ActivityDetail: View {
     @State private var jobUpdateError: String?
 
     private var current: ActivityEntry {
-        ActivityEntry(id: entry.id, name: entry.name, record: model.jobs.first { $0["id"] as? Int == entry.id } ?? entry.record)
+        ActivityEntry(id: entry.id, name: entry.name, policy: entry.policy,
+                      record: model.jobs.first { $0["id"] as? Int == entry.id } ?? entry.record)
     }
 
     var body: some View {
@@ -2042,6 +2061,7 @@ private struct ActivityDetail: View {
                     if let item {
                         GroupBox("Current Storage Policy") {
                             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
+                                if let name = storagePolicyName(policy) { detailRow("Policy", name) }
                                 if let source = (item["source_override"] as? String) ?? (policy["source"] as? String) {
                                     detailRow("Local source", source)
                                 }
