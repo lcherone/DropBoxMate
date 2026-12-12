@@ -12,7 +12,7 @@ Use a Mac with Rust and the macOS command-line tools installed. DropBoxMate targ
 scripts/package.sh
 ```
 
-Open `dist/DropBoxMate.dmg` and drag the app to Applications. For a local app bundle without the disk image, use `scripts/package.sh --app-only`. The default signature is ad hoc. A failed build or verification keeps the previous package in `dist/`.
+Open `dist/DropBoxMate.dmg` and drag DropBoxMate onto the Applications shortcut in the mounted image. For a local app bundle without the disk image, use `scripts/package.sh --app-only`. The default signature is ad hoc. A failed build or verification keeps the previous package in `dist/`.
 
 Set `CARGO_TARGET_DIR` to reuse a Rust build directory. The app bundle and disk image still go in this checkout’s `dist/` directory. Packaging builds the Rust helpers and Swift app for the same Mac architecture.
 

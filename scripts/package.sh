@@ -99,8 +99,12 @@ if [[ "${1:-}" != --app-only ]]; then
         printf 'The disk image output path is a directory: %s\n' "$dist/DropBoxMate.dmg" >&2
         exit 1
     fi
+    layout="$staging/installer"
+    mkdir "$layout"
+    ditto "$app" "$layout/DropBoxMate.app"
+    ln -s /Applications "$layout/Applications"
     image="$staging/DropBoxMate.dmg"
-    hdiutil create -ov -srcfolder "$app" -volname DropBoxMate -format UDZO "$image"
+    hdiutil create -ov -srcfolder "$layout" -volname DropBoxMate -format UDZO "$image"
     if [[ -n "${DROPBOXMATE_NOTARY_PROFILE:-}" ]]; then
         if [[ "$identity" == - ]]; then
             printf 'Notarisation requires a Developer ID signing identity.\n' >&2
