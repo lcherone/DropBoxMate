@@ -68,7 +68,7 @@ Activity explains when processing is paused. Use **Resume Queue** to release a m
 
 DropBoxMate verifies the restored files against Dropbox before placing them at the destination. To replace a Linked Storage item’s symbolic link with ordinary local files at the original path, use **More → Restore Ordinary Files…**.
 
-**Restore To…** uses the current Dropbox copy. For a previous copy of a changed or deleted file, select its managed item and choose **More → Browse Recovery…**. Search the scanned versions by filename and use the **Saved** column to identify the copy. Select it and choose **Show in Finder**. Copy the version from Finder to a new local path.
+**Restore To…** uses the current Dropbox copy. For a previous copy of a changed or deleted file, select its managed item and choose **More → Browse Recovery…**. Search the scanned versions by filename. Choose **Name** or **Saved** to change the sort order. Select it and choose **Show in Finder**. Copy the version from Finder to a new local path.
 
 If the scan is incomplete or the version you need is missing, use **Open Recovery Folder** to check the full history in Finder. If Dropbox reports a folder is online-only, make it available offline and choose **Refresh**.
 
