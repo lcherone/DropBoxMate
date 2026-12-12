@@ -160,6 +160,16 @@ fn overlaps(first: &Path, second: &Path) -> bool {
     paths_overlap_exact(&first, &second)
 }
 
+/// Match reported changes against the registered watch and, when known, its disk spelling.
+fn overlaps_watch(path: &Path, registered: &Path, disk: Option<&(PathBuf, bool)>) -> bool {
+    paths_overlap_exact(registered, path)
+        || match disk {
+            Some((actual, true)) => paths_overlap_exact(actual, path),
+            Some((actual, false)) => overlaps(actual, path),
+            None => overlaps(registered, path),
+        }
+}
+
 /// Compare storage paths with their volume's spelling where it is known.
 fn storage_paths_overlap(first: &Path, second: &Path) -> bool {
     if paths_overlap_exact(first, second) {
@@ -2451,45 +2461,54 @@ impl Engine {
             let Ok((source, destination)) = self.paths(&managed) else {
                 continue;
             };
+            let source = source.as_deref();
+            let sync_destination =
+                (managed.item.mode == Mode::Sync).then_some(destination.as_path());
+            let disk_source = source.and_then(files::path_with_disk_spelling);
+            let disk_destination = sync_destination.and_then(files::path_with_disk_spelling);
             let relevant = paths
                 .iter()
                 .filter(|path| {
-                    source.as_ref().is_some_and(|root| overlaps(root, path))
-                        || (managed.item.mode == Mode::Sync && overlaps(&destination, path))
+                    source.is_some_and(|root| overlaps_watch(path, root, disk_source.as_ref()))
+                        || sync_destination.is_some_and(|root| {
+                            overlaps_watch(path, root, disk_destination.as_ref())
+                        })
                 })
                 .collect::<Vec<_>>();
-            if relevant.is_empty() || self.skip_absent_archive(&managed, source.as_deref())? {
+            if relevant.is_empty() || self.skip_absent_archive(&managed, source)? {
                 continue;
             }
-            if managed.item.mode == Mode::Sync
-                && let Some(source) = &source
+            let source = disk_source
+                .as_ref()
+                .map(|(path, _)| path.as_path())
+                .or(source);
+            let destination = disk_destination
+                .as_ref()
+                .map(|(path, _)| path.as_path())
+                .or(sync_destination);
+            if let (Some(source), Some(destination)) = (source, destination)
                 && self
                     .sync_events_already_reconciled(
                         &managed.item.id,
                         source,
-                        &destination,
+                        destination,
                         &relevant,
                     )
                     .unwrap_or(false)
             {
                 continue;
             }
-            let delta = source
-                .as_ref()
-                .filter(|source| source.is_dir())
-                .and_then(|source| {
-                    relevant
-                        .iter()
-                        .map(|path| {
-                            path.strip_prefix(source)
-                                .ok()
-                                .filter(|relative| {
-                                    !relative.as_os_str().is_empty() && path.is_file()
-                                })
-                                .map(Path::to_path_buf)
-                        })
-                        .collect::<Option<Vec<_>>>()
-                });
+            let delta = source.filter(|source| source.is_dir()).and_then(|source| {
+                relevant
+                    .iter()
+                    .map(|path| {
+                        path.strip_prefix(source)
+                            .ok()
+                            .filter(|relative| !relative.as_os_str().is_empty() && path.is_file())
+                            .map(Path::to_path_buf)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            });
             let action = match delta {
                 Some(paths)
                     if managed.item.mode == Mode::Backup

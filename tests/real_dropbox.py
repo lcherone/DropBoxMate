@@ -620,11 +620,13 @@ def main():
             print("PASS 512-file tree, 256 MiB sparse file, hard links, extended attributes and policy edits", flush=True)
 
             watch_volume = directory("watch-volume")
-            watch = watch_volume / "watch"
+            watch = watch_volume / "watché"
             watch.mkdir()
+            alternate_watch = watch_volume / "watche\u0301"
+            registered_watch = alternate_watch if alternate_watch.exists() else watch
             put(watch / "first", "watch")
             watch_id = str(uuid.uuid4())
-            watch_item = dict(id=watch_id, name="watch", source=str(watch), destination="watch",
+            watch_item = dict(id=watch_id, name="watch", source=str(registered_watch), destination="watch",
                               mode="backup", schedule={"kind": "continuous"})
             if args.local_fixture:
                 previous = call(state_a, "inspect_configuration")
@@ -666,11 +668,12 @@ def main():
             put(watch / "change", "incremental watcher")
             wait(lambda: (root / "Managed/watch/change").read_text() == "incremental watcher",
                  "watcher did not reconcile the modified file")
-            assert any(row["action"]["kind"] == "incremental" for row in call(state_a, "jobs"))
+            assert any(row["item"] == watch_id and row["action"]["kind"] == "incremental"
+                       for row in call(state_a, "jobs"))
             detached_volume = local / "detached-watch-volume"
             watch_volume.rename(detached_volume)
             time.sleep(3)
-            put(detached_volume / "watch/change", "edited while volume was absent")
+            put(detached_volume / watch.name / "change", "edited while volume was absent")
             detached_volume.rename(watch_volume)
             wait(lambda: (root / "Managed/watch/change").read_text() == "edited while volume was absent",
                  "restored continuous watch did not catch up")
