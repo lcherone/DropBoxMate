@@ -212,6 +212,25 @@ fn overlaps_watch(path: &Path, registered: &Path, disk: Option<&(PathBuf, bool)>
         }
 }
 
+/// Retain broad watch events and skip descendants covered by a configured exclusion.
+fn relevant_watch_change(
+    path: &Path,
+    registered: &Path,
+    disk: Option<&(PathBuf, bool)>,
+    exclusions: Option<&GlobSet>,
+) -> bool {
+    if !overlaps_watch(path, registered, disk) {
+        return false;
+    }
+    let Some(exclusions) = exclusions else {
+        return true;
+    };
+    let relative = disk
+        .and_then(|(actual, _)| path.strip_prefix(actual).ok())
+        .or_else(|| path.strip_prefix(registered).ok());
+    !relative.is_some_and(|path| files::excluded_path(path, exclusions))
+}
+
 /// Compare storage paths with their volume's spelling where it is known.
 fn storage_paths_overlap(first: &Path, second: &Path) -> bool {
     if paths_overlap_exact(first, second) {
@@ -2990,8 +3009,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Enqueue a reconciliation for each continuously monitored item.
-    pub fn changed(&self, paths: &[PathBuf]) -> Result<()> {
+    /// Queue relevant watch changes, retaining structural events even inside exclusions.
+    pub fn changed(&self, paths: &[PathBuf], structural_changes: &BTreeSet<PathBuf>) -> Result<()> {
         for managed in self
             .items()?
             .into_iter()
@@ -3005,13 +3024,16 @@ impl Engine {
                 (managed.item.mode == Mode::Sync).then_some(destination.as_path());
             let disk_source = source.and_then(files::path_with_disk_spelling);
             let disk_destination = sync_destination.and_then(files::path_with_disk_spelling);
+            let exclusions = Self::exclusions(&managed.item)?;
             let relevant = paths
                 .iter()
                 .filter(|path| {
-                    source.is_some_and(|root| overlaps_watch(path, root, disk_source.as_ref()))
-                        || sync_destination.is_some_and(|root| {
-                            overlaps_watch(path, root, disk_destination.as_ref())
-                        })
+                    let exclusions = (!structural_changes.contains(*path)).then_some(&exclusions);
+                    source.is_some_and(|root| {
+                        relevant_watch_change(path, root, disk_source.as_ref(), exclusions)
+                    }) || sync_destination.is_some_and(|root| {
+                        relevant_watch_change(path, root, disk_destination.as_ref(), exclusions)
+                    })
                 })
                 .collect::<Vec<_>>();
             if relevant.is_empty() || self.skip_absent_archive(&managed, source)? {
@@ -3043,7 +3065,11 @@ impl Engine {
                     .map(|path| {
                         path.strip_prefix(source)
                             .ok()
-                            .filter(|relative| !relative.as_os_str().is_empty() && path.is_file())
+                            .filter(|relative| {
+                                !relative.as_os_str().is_empty()
+                                    && !structural_changes.contains(*path)
+                                    && path.is_file()
+                            })
                             .map(Path::to_path_buf)
                     })
                     .collect::<Option<Vec<_>>>()
@@ -4238,6 +4264,89 @@ mod tests {
         result
     }
 
+    /// Ignore excluded changes on either side while retaining included changes and rescans.
+    #[test]
+    fn continuous_watches_skip_excluded_changes() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = fixture.join("source");
+            let destination = dropbox.join("namespace/Managed/sync");
+            fs::create_dir_all(&source)?;
+            fs::create_dir_all(&destination)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"sync", "name":"Sync", "source":source, "destination":"sync",
+                    "mode":"sync", "schedule":{"kind":"continuous"},
+                    "exclusions":["temporary", "*.scratch"]
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            engine.save(&managed)?;
+
+            let excluded_local = source.join("temporary/subfolder/deleted.txt");
+            let excluded_remote = destination.join("draft.scratch");
+            let no_structural_changes = BTreeSet::new();
+            engine.changed(
+                &[excluded_local.clone(), excluded_remote.clone()],
+                &no_structural_changes,
+            )?;
+            assert!(
+                engine.claim()?.is_none(),
+                "Excluded changes should leave Activity quiet"
+            );
+
+            let included = destination.join("published.txt");
+            fs::write(&included, b"updated in Dropbox")?;
+            engine.changed(&[excluded_remote, included], &no_structural_changes)?;
+            let job = engine
+                .claim()?
+                .context("A mixed burst must keep included changes")?;
+            assert_eq!(job.item, "sync");
+            engine.execute(job)?;
+            assert_eq!(
+                fs::read(source.join("published.txt"))?,
+                b"updated in Dropbox"
+            );
+
+            fs::create_dir_all(excluded_local.parent().context("Expected a folder")?)?;
+            fs::write(&excluded_local, b"renamed out of an exclusion")?;
+            fs::rename(&excluded_local, source.join("renamed.txt"))?;
+            engine.changed(
+                std::slice::from_ref(&excluded_local),
+                &BTreeSet::from([excluded_local.clone()]),
+            )?;
+            engine.execute(engine.claim()?.context("A rename can cross an exclusion")?)?;
+            assert_eq!(
+                fs::read(destination.join("renamed.txt"))?,
+                b"renamed out of an exclusion"
+            );
+
+            engine.changed(&[excluded_local, source], &no_structural_changes)?;
+            assert!(
+                engine.claim()?.is_some(),
+                "Root coverage requires a full scan"
+            );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
     /// Coalesce a sync echo while retaining real edits, root rescans and in-flight events.
     #[test]
     fn sync_watch_keeps_changes_around_a_completed_copy() -> Result<()> {
@@ -4279,7 +4388,7 @@ mod tests {
             engine.worker()?.sync(&managed, &source, &destination)?;
             assert_eq!(fs::read(&remote)?, b"before");
 
-            engine.changed(std::slice::from_ref(&local))?;
+            engine.changed(std::slice::from_ref(&local), &BTreeSet::new())?;
             assert!(engine.claim()?.is_none());
 
             let renamed = source.join("FOLDER");
@@ -4298,12 +4407,12 @@ mod tests {
                 .write(true)
                 .open(&local)?
                 .set_modified(modified)?;
-            engine.changed(std::slice::from_ref(&local))?;
+            engine.changed(std::slice::from_ref(&local), &BTreeSet::new())?;
             let job = engine
                 .claim()?
                 .context("A same-size edit should queue a sync")?;
             fs::write(&local, b"before")?;
-            engine.changed(std::slice::from_ref(&local))?;
+            engine.changed(std::slice::from_ref(&local), &BTreeSet::new())?;
             let queued: bool = engine.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='queued')",
                 [],
@@ -4315,13 +4424,13 @@ mod tests {
 
             fs::write(&local, b"same on both sides")?;
             fs::write(&remote, b"same on both sides")?;
-            engine.changed(std::slice::from_ref(&local))?;
+            engine.changed(std::slice::from_ref(&local), &BTreeSet::new())?;
             engine.execute(
                 engine
                     .claim()?
                     .context("Both sides changed from their baseline")?,
             )?;
-            engine.changed(&[source])?;
+            engine.changed(&[source], &BTreeSet::new())?;
             assert!(
                 engine.claim()?.is_some(),
                 "Root coverage requires a full scan"
@@ -4615,13 +4724,13 @@ mod tests {
             managed.item.schedule = Schedule::Continuous;
             engine.save(&managed)?;
             engine.schedule(now(), true)?;
-            engine.changed(std::slice::from_ref(&source))?;
+            engine.changed(std::slice::from_ref(&source), &BTreeSet::new())?;
             assert!(engine.claim()?.is_none());
             assert!(engine.watch_roots()?.contains(&source));
 
             fs::write(&source, b"restored local contents")?;
             assert_eq!(engine.listing()?[0]["status"]["archive_released"], false);
-            engine.changed(std::slice::from_ref(&source))?;
+            engine.changed(std::slice::from_ref(&source), &BTreeSet::new())?;
             engine.execute(
                 engine
                     .claim()?
@@ -4639,7 +4748,7 @@ mod tests {
             managed.enabled = false;
             engine.save(&managed)?;
             engine.schedule(now(), true)?;
-            engine.changed(&[source])?;
+            engine.changed(&[source], &BTreeSet::new())?;
             assert!(engine.claim()?.is_none());
             Ok(())
         })();

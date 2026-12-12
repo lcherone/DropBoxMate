@@ -265,6 +265,7 @@ fn main() -> Result<()> {
     let mut watch_coverage = BTreeMap::new();
     let mut watch_roots_unavailable = false;
     let mut events = BTreeSet::<PathBuf>::new();
+    let mut structural_changes = BTreeSet::<PathBuf>::new();
     let mut next_watch = watch_time()?;
     let mut last_event = Instant::now();
     let mut burst_started = Instant::now();
@@ -367,12 +368,20 @@ fn main() -> Result<()> {
                     if event.kind.is_access() {
                         continue;
                     }
-                    events.extend(
-                        event
-                            .paths
-                            .into_iter()
-                            .filter(|path| !is_staging_entry(path)),
-                    );
+                    let paths = event
+                        .paths
+                        .into_iter()
+                        .filter(|path| !is_staging_entry(path));
+                    // A rename may report just one of the paths and cross an exclusion boundary.
+                    if matches!(
+                        event.kind,
+                        EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other)
+                            | EventKind::Any
+                            | EventKind::Other
+                    ) {
+                        structural_changes.extend(paths.clone());
+                    }
+                    events.extend(paths);
                 }
                 _ => events.extend(watched.keys().cloned()),
             }
@@ -399,7 +408,8 @@ fn main() -> Result<()> {
                 || burst_started.elapsed() > Duration::from_secs(5))
         {
             let paths = std::mem::take(&mut events).into_iter().collect::<Vec<_>>();
-            if let Err(error) = engine.changed(&paths) {
+            let structural_changes = std::mem::take(&mut structural_changes);
+            if let Err(error) = engine.changed(&paths, &structural_changes) {
                 eprintln!("{error:#}");
             }
         }
