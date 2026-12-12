@@ -26,12 +26,12 @@ struct RecoveryContents {
     let limited: Bool
     let skipped: Bool
 
-    /// Scan one level of each version directory, with a bound on total entries inspected.
+    /// Inspect a bounded set of version folders, then read their newest copies first.
     static func load(_ folder: URL, limit: Int = 2_000) throws -> Self {
         try checkDirectoryChain(folder.deletingLastPathComponent())
-        _ = try directoryMetadata(folder)
-        var versions: [RecoveryVersion] = []
-        var visited = 0
+        let rootInfo = try directoryMetadata(folder)
+        var folders: [(url: URL, device: dev_t, inode: ino_t, saved: Date)] = []
+        var visitedFolders = 0
         var limited = false
         var skipped = false
         let items = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [],
@@ -39,30 +39,53 @@ struct RecoveryContents {
             skipped = true
             return true
         }
-        scan: while let version = items?.nextObject() as? URL {
+        while let version = items?.nextObject() as? URL {
             try Task.checkCancellation()
-            guard visited < limit else { limited = true; break }
-            visited += 1
+            guard visitedFolders < limit else { limited = true; break }
+            visitedFolders += 1
             guard UUID(uuidString: version.lastPathComponent) != nil else { continue }
             guard let info = try? directoryMetadata(version) else { skipped = true; continue }
             let time = info.st_birthtimespec.tv_sec > 0 ? info.st_birthtimespec : info.st_mtimespec
             let saved = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
-            let files = FileManager.default.enumerator(at: version, includingPropertiesForKeys: [],
+            folders.append((version, info.st_dev, info.st_ino, saved))
+        }
+        folders.sort {
+            if $0.saved != $1.saved { return $0.saved > $1.saved }
+            return $0.url.lastPathComponent < $1.url.lastPathComponent
+        }
+
+        try checkDirectoryChain(folder.deletingLastPathComponent())
+        let currentRoot = try directoryMetadata(folder)
+        guard currentRoot.st_dev == rootInfo.st_dev, currentRoot.st_ino == rootInfo.st_ino else {
+            return Self(versions: [], limited: limited, skipped: true)
+        }
+
+        // Bound saved-copy entries separately so a large folder list cannot use their entire budget.
+        var versions: [RecoveryVersion] = []
+        var visitedCopies = 0
+        scan: for version in folders {
+            try Task.checkCancellation()
+            guard let current = try? directoryMetadata(version.url),
+                  current.st_dev == version.device, current.st_ino == version.inode else {
+                skipped = true
+                continue
+            }
+            let files = FileManager.default.enumerator(at: version.url, includingPropertiesForKeys: [],
                 options: .skipsSubdirectoryDescendants) { _, _ in
                 skipped = true
                 return true
             }
             while let entry = files?.nextObject() as? URL {
                 try Task.checkCancellation()
-                guard visited < limit else { limited = true; break scan }
-                visited += 1
+                guard visitedCopies < limit else { limited = true; break scan }
+                visitedCopies += 1
                 let name = entry.lastPathComponent
                 if name.hasPrefix(".dropboxmate-"), name.hasSuffix(".tmp"),
                    UUID(uuidString: String(name.dropFirst(13).dropLast(4))) != nil { continue }
                 guard let info = try? metadata(entry) else { skipped = true; continue }
                 let kind = info.st_mode & mode_t(S_IFMT)
                 guard kind == mode_t(S_IFREG) || kind == mode_t(S_IFDIR) else { continue }
-                versions.append(RecoveryVersion(url: entry, saved: saved, isDirectory: kind == mode_t(S_IFDIR)))
+                versions.append(RecoveryVersion(url: entry, saved: version.saved, isDirectory: kind == mode_t(S_IFDIR)))
             }
         }
         versions.sort {
