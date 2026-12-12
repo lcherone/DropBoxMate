@@ -222,20 +222,21 @@ final class StorageModel: ObservableObject {
     }
 
     /// Read a page from the completed scan without rewalking the storage folders.
-    fileprivate func readCleanupPaths(token: String, category: String, after: Int,
+    fileprivate func readCleanupPaths(token: String, category: String, query: String, after: Int,
                                        then: @escaping (Result<CleanupPathPage, Error>) -> Void) {
         cleanupQueue.async {
             let result = Result {
                 guard let value = try self.call(["command": "cleanup_preview", "token": token,
-                                                 "category": category, "after": after]) as? Record,
+                                                 "category": category, "query": query, "after": after]) as? Record,
                       let paths = value["paths"] as? [String],
                       let next = value["next"] as? Int, let done = value["done"] as? Bool,
+                      query.isEmpty || after > 0 || (value["total"] as? Int ?? -1) >= paths.count,
                       next >= after, done || (!paths.isEmpty && next > after) else {
                     throw NSError(domain: "DropBoxMate", code: 1, userInfo: [
                         NSLocalizedDescriptionKey: "The service returned an invalid list of cleanup entries. Scan again."
                     ])
                 }
-                return CleanupPathPage(paths: paths, next: next, done: done)
+                return CleanupPathPage(paths: paths, next: next, done: done, total: value["total"] as? Int)
             }
             DispatchQueue.main.async { then(result) }
         }
@@ -243,12 +244,13 @@ final class StorageModel: ObservableObject {
 
     /// Validate and move one batch at a time off the desktop thread.
     func trashCleanup(token: String, categories: [String], progress: Progress,
-                      then: @escaping (Int, Int, Int, String?, Bool) -> Void) {
+                      then: @escaping (Int, Int, Int, Bool, String?, Bool) -> Void) {
         cleanupQueue.async {
             var after = 0
             var moved = 0
             var skipped = 0
             var failed = 0
+            var skippedBackups = false
             var failure: String?
             var trashError: String?
             do {
@@ -263,6 +265,7 @@ final class StorageModel: ObservableObject {
                         ])
                     }
                     skipped += batch["skipped"] as? Int ?? 0
+                    skippedBackups = skippedBackups || (batch["skipped_backups"] as? Int ?? 0) > 0
                     for path in paths {
                         if progress.isCancelled { break }
                         do {
@@ -275,13 +278,17 @@ final class StorageModel: ObservableObject {
                     }
                     after = next
                     if done { break }
-                    DispatchQueue.main.async { [moved, skipped, failed] in then(moved, skipped, failed, nil, false) }
+                    DispatchQueue.main.async { [moved, skipped, failed, skippedBackups] in
+                        then(moved, skipped, failed, skippedBackups, nil, false)
+                    }
                 }
             } catch {
                 failure = error.localizedDescription
             }
             let detail = failure ?? trashError
-            DispatchQueue.main.async { [moved, skipped, failed] in then(moved, skipped, failed, detail, true) }
+            DispatchQueue.main.async { [moved, skipped, failed, skippedBackups] in
+                then(moved, skipped, failed, skippedBackups, detail, true)
+            }
         }
     }
 
@@ -2120,6 +2127,7 @@ private struct CleanupPathPage {
     let paths: [String]
     let next: Int
     let done: Bool
+    let total: Int?
 }
 
 /// Identifies one category and the scan it belongs to.
@@ -2128,6 +2136,7 @@ private struct CleanupPathReview: Identifiable {
     let title: String
     let count: Int
     let token: String
+    let searchAvailable: Bool
 }
 
 /// Show the exact paths included in a cleanup category before it is moved to Trash.
@@ -2141,12 +2150,40 @@ private struct CleanupPathSheet: View {
     @State private var done = false
     @State private var loading = false
     @State private var error: String?
+    @State private var searchText = ""
+    @State private var query = ""
+    @State private var matchingCount: Int?
+
+    private var searchTerm: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var resultCount: String {
+        let shown = paths.count.formatted()
+        if let matchingCount {
+            return "\(shown) of \(matchingCount.formatted()) \(matchingCount == 1 ? "matching entry" : "matching entries")"
+        }
+        return "\(shown) of \(review.count.formatted()) \(review.count == 1 ? "entry" : "entries")"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             FormHeading(title: review.title, symbol: "folder",
                         subtitle: "These paths are from your last scan. Cleanup checks them again before moving anything to Trash.")
                 .padding(20)
+            if review.searchAvailable {
+                HStack {
+                    TextField("Search paths (case-sensitive)", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(applySearch)
+                    Button("Search", action: applySearch)
+                        .disabled(loading || searchTerm == query)
+                    if !searchText.isEmpty || !query.isEmpty {
+                        Button("Clear") {
+                            searchText = ""
+                            applySearch()
+                        }.disabled(loading)
+                    }
+                }.padding(.horizontal, 20).padding(.bottom, 12)
+            }
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -2159,7 +2196,8 @@ private struct CleanupPathSheet: View {
                         Divider()
                     }
                     if done && paths.isEmpty {
-                        Text("No entries in this scan.").foregroundStyle(.secondary).padding(.vertical, 8)
+                        Text(query.isEmpty ? "No entries in this scan." : "No paths match your search.")
+                            .foregroundStyle(.secondary).padding(.vertical, 8)
                     }
                 }.padding(.horizontal, 20)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2170,7 +2208,7 @@ private struct CleanupPathSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }
             FormFooter {
-                Text("\(paths.count.formatted()) of \(review.count.formatted()) \(review.count == 1 ? "entry" : "entries")")
+                Text(resultCount)
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if loading {
@@ -2186,18 +2224,30 @@ private struct CleanupPathSheet: View {
         .onAppear(perform: load)
     }
 
+    /// Start the filter from the beginning of the recorded category.
+    private func applySearch() {
+        guard !loading, searchTerm != query else { return }
+        query = searchTerm
+        paths = []
+        next = 0
+        done = false
+        matchingCount = nil
+        load()
+    }
+
     /// Append the next page and retain the current list if a request fails.
     private func load() {
         guard !loading, !done else { return }
         loading = true
         error = nil
-        model.readCleanupPaths(token: review.token, category: review.id, after: next) { result in
+        model.readCleanupPaths(token: review.token, category: review.id, query: query, after: next) { result in
             loading = false
             switch result {
             case .success(let page):
                 paths.append(contentsOf: page.paths)
                 next = page.next
                 done = page.done
+                if let total = page.total { matchingCount = total }
             case .failure(let failure):
                 error = failure.localizedDescription
             }
@@ -2253,6 +2303,12 @@ private struct CleanupView: View {
         selectedGroups.reduce(0) { $0 + $1.count }
     }
 
+    /// Format the selected entries' combined estimate, including any incomplete group.
+    private var selectedSize: String {
+        let bytes = selectedGroups.reduce(Int64(0)) { $0 + $1.bytes }
+        return size(bytes) + (selectedGroups.contains(where: \.partial) ? "+" : "")
+    }
+
     private var canRun: Bool { !cleanup.running && model.connection == .connected }
     private var previewToken: String? {
         guard cleanup.report?["preview_available"] as? Bool == true else { return nil }
@@ -2293,6 +2349,14 @@ private struct CleanupView: View {
                     Label("Some online-only folders could not be scanned.", systemImage: "icloud")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                if let skippedBackups = report["skipped_backups"] as? Int, skippedBackups > 0 {
+                    Label(skippedBackups == 1
+                          ? "Skipped 1 backup folder whose managed path contains a symbolic link."
+                          : "Skipped \(skippedBackups.formatted()) backup folders whose managed paths contain symbolic links.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(Brand.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if groups.isEmpty {
                     Text("No cleanup entries found in the scanned folders.").foregroundStyle(.secondary)
                     Spacer(minLength: 0)
@@ -2302,10 +2366,15 @@ private struct CleanupView: View {
                          : "Each entry can be a file or folder. Sizes estimate space used on this Mac.")
                         .font(.caption).foregroundStyle(.secondary)
                     results
-                    Text("Dropbox can sync removals to other Macs. Space is reclaimed when you empty the Trash.")
+                    Text("Dropbox can sync removals to other Macs. Emptying the Trash may free space on this Mac.")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Text("\(selectedCount.formatted()) selected").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(selectedCount.formatted()) selected")
+                            if selectedCount > 0 {
+                                Text("\(selectedSize) estimated on this Mac").font(.caption)
+                            }
+                        }.foregroundStyle(.secondary)
                         Spacer()
                         Button("Move Selected to Trash…") { showingConfirmation = true }
                             .disabled(!canRun || selectedCount == 0)
@@ -2329,7 +2398,7 @@ private struct CleanupView: View {
             Button("Move to Trash", role: .destructive, action: clean)
         } message: {
             let categories = selectedGroups.map(\.title).joined(separator: "\n")
-            Text("\(categories)\n\nCheck that you have any files or versions you want to keep. Some selected copies may be the only version.\n\nDropBoxMate rechecks the selected entries before moving them to Trash. Dropbox can sync the removals to other Macs.")
+            Text("\(categories)\n\n\(selectedSize) estimated on this Mac. Check that you have any files or versions you want to keep. Some selected copies may be the only version.\n\nDropBoxMate rechecks the selected entries before moving them to Trash. Dropbox can sync the removals to other Macs.")
         }
     }
 
@@ -2358,7 +2427,8 @@ private struct CleanupView: View {
                             if group.selectable, let token = previewToken {
                                 Button("Review Entries…") {
                                     pathReview = CleanupPathReview(id: group.id, title: group.title,
-                                                                   count: group.count, token: token)
+                                                                   count: group.count, token: token,
+                                                                   searchAvailable: cleanup.report?["preview_search_available"] as? Bool == true)
                                 }.buttonStyle(.link).disabled(!canRun)
                                     .accessibilityLabel("Review entries in \(group.title)")
                             }
@@ -2398,13 +2468,14 @@ private struct CleanupView: View {
         cleanup.error = nil
         let progress = Progress(totalUnitCount: Int64(selectedCount))
         cleanup.progress = progress
-        model.trashCleanup(token: token, categories: cleanup.selected.sorted(), progress: progress) { moved, skipped, failed, error, finished in
+        model.trashCleanup(token: token, categories: cleanup.selected.sorted(), progress: progress) { moved, skipped, failed, skippedBackups, error, finished in
             if !finished {
                 if !progress.isCancelled { cleanup.message = "Moved \(moved.formatted()) to Trash…" }
                 return
             }
             var summary = "Moved \(moved.formatted()) to Trash."
             if skipped > 0 { summary += " Skipped \(skipped.formatted()) changed or unavailable entries." }
+            if skippedBackups { summary += " Some backup folders could not be rechecked because their managed paths contain symbolic links." }
             if failed > 0 { summary += " Couldn’t move \(failed.formatted()) entries." }
             if progress.isCancelled { summary += " Cleanup stopped." }
             cleanup = CleanupState(message: summary, error: error)
