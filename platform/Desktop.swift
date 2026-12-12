@@ -1960,8 +1960,21 @@ private struct ActivityEntry: Identifiable {
 
     var kind: String { (record["action"] as? Record)?["kind"] as? String ?? "" }
     var operation: String {
-        ["preflight":"Source Check", "update_policy":"Policy Change", "exclude_path":"Add Exclusion"][kind]
-            ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
+        switch kind {
+        case "reconcile": return "Policy Run"
+        case "incremental": return "Continuous Backup"
+        case "preflight": return "Source Check"
+        case "update_policy": return "Policy Change"
+        case "exclude_path": return "Add Exclusion"
+        case "commit_archive": return "Release Archived Original"
+        case "unlink": return "Restore Ordinary Files"
+        case "release_linked_original": return "Release Retained Original"
+        case "transition": return "Change Storage Mode"
+        case "convert_reference": return "Convert Dropbox Reference"
+        case "remap_reference": return "Change Dropbox Location"
+        case "resolve": return "Resolve Conflict"
+        default: return kind.replacingOccurrences(of: "_", with: " ").capitalized
+        }
     }
     var state: String { record["state"] as? String ?? "" }
     var status: String { state.replacingOccurrences(of: "_", with: " ").capitalized }

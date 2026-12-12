@@ -178,7 +178,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             if status["dropbox_available"] as? Bool != false,
                let dropbox = environment?["dropbox"] as? String, let namespace = environment?["namespace"] as? String {
                 if snapshot?.items.contains(where: isReadyToReconcile) == true {
-                    append("Reconcile Active Items", #selector(reconcile), to: menu)
+                    append("Run Ready Items", #selector(reconcile), to: menu)
                 }
                 let item = append("Open Managed Folder", #selector(openFolder(_:)), to: menu)
                 item.representedObject = URL(fileURLWithPath: dropbox).appendingPathComponent(namespace)
@@ -251,8 +251,10 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
                     ($0["id"] as? Int ?? id) < id && $0["state"] as? String == "completed"
                 })
             guard state != "completed" || major else { continue }
+            let operation = ["reconcile": "Policy Run", "incremental": "Continuous Backup"][kind]
+                ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
             post("job-\(id)", title: state == "completed" ? "DropBoxMate operation completed" : "DropBoxMate needs attention",
-                body: job["error"] as? String ?? kind.replacingOccurrences(of: "_", with: " ").capitalized,
+                body: job["error"] as? String ?? operation,
                 job: id, canRetry: state != "completed")
         }
     }

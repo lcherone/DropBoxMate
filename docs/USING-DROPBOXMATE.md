@@ -74,6 +74,8 @@ Pending preference edits stay in the current window while you switch pages. Choo
 
 Use **Backup Defaults** for retention and exclusions, and individual item policies for scheduling. Continuous backup coalesces filesystem changes, checks affected files, and rescans after structural changes, missed events or wake. The service can continue after the main window closes. **Settings → Background Service** shows whether login startup is on. Turning it off leaves the current service running. If it needs repair after you move the app, choose **Repair Login Startup** to register the current copy. The menu bar companion provides quick actions and can start at login.
 
+Choose **Run Ready Items** from the menu bar to queue active items that have completed their first-run review. DropBoxMate skips released Cloud Archives.
+
 Choose **Notification Permission…** from the DropBoxMate menu bar icon to check or request macOS permission. The command is **Enable Notifications…** in version 0.4.1. Use **Settings → Notifications → Send operation notifications** in DropBoxMate to control operation alerts.
 
 When an item already has work in progress or queued, **Save Changes** adds the edit to Activity as a **Policy Change**. The edit applies after the earlier work for that item and before its later jobs. You can cancel a queued edit in Activity.
