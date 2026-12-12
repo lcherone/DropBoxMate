@@ -3141,23 +3141,28 @@ impl Engine {
         Ok(self.get::<Environment>("environment")?.map(|env| env.dropbox))
     }
 
-    /// Return the tree roots required by continuous policies with valid paths.
-    pub fn watch_roots(&self) -> Result<BTreeSet<PathBuf>> {
-        let mut monitored = self.items()?.into_iter().filter(Managed::watches_changes).peekable();
+    /// Return each continuous item's watch roots, with unavailable paths marked by item.
+    pub fn watch_roots(&self) -> Result<BTreeMap<String, Option<BTreeSet<PathBuf>>>> {
+        let mut monitored = self
+            .items()?
+            .into_iter()
+            .filter(Managed::watches_changes)
+            .peekable();
         if monitored.peek().is_some() {
             self.root()?;
         }
-        let mut roots = BTreeSet::new();
-        for managed in monitored {
-            let Ok((source, destination)) = self.paths(&managed) else {
-                continue;
-            };
-            roots.extend(source);
-            if managed.item.mode == Mode::Sync {
-                roots.insert(destination);
-            }
-        }
-        Ok(roots)
+        Ok(monitored
+            .map(|managed| {
+                let roots = self.paths(&managed).ok().map(|(source, destination)| {
+                    let mut roots = BTreeSet::from_iter(source);
+                    if managed.item.mode == Mode::Sync {
+                        roots.insert(destination);
+                    }
+                    roots
+                });
+                (managed.item.id, roots)
+            })
+            .collect())
     }
 
     fn queue_watch(&self, id: &str, action: Action) -> Result<()> {
@@ -4256,9 +4261,14 @@ mod tests {
                 })?;
             }
             std::os::unix::fs::symlink(managed.join("replacement"), managed.join("broken"))?;
+            let roots = engine.watch_roots()?;
+            assert_eq!(roots["broken"], None);
             assert_eq!(
-                engine.watch_roots()?,
-                BTreeSet::from([fixture.join("healthy"), managed.join("healthy")])
+                roots["healthy"],
+                Some(BTreeSet::from([
+                    fixture.join("healthy"),
+                    managed.join("healthy"),
+                ]))
             );
             Ok(())
         })();
@@ -4802,7 +4812,10 @@ mod tests {
             engine.schedule(now(), true)?;
             engine.changed(std::slice::from_ref(&source), &BTreeSet::new())?;
             assert!(engine.claim()?.is_none());
-            assert!(engine.watch_roots()?.contains(&source));
+            assert_eq!(
+                engine.watch_roots()?["archive"],
+                Some(BTreeSet::from([source.clone()]))
+            );
 
             fs::write(&source, b"restored local contents")?;
             assert_eq!(engine.listing()?[0]["status"]["archive_released"], false);

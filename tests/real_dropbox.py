@@ -1088,6 +1088,23 @@ def main():
             ))
             provider_copy = temporary_dropbox / "DropBoxMate/Managed/provider-watch/file"
             wait(provider_copy.is_file, "continuous provider test did not begin")
+            provider_destination = provider_copy.parent
+            saved_destination = local / "saved-destination"
+            unrelated_destination = directory("unrelated-destination")
+            put(unrelated_destination / "file", "unrelated bytes")
+            provider_destination.rename(saved_destination)
+            provider_destination.symlink_to(unrelated_destination)
+            try:
+                time.sleep(3)
+                put(provider_source / "file", "edited while destination was invalid")
+                time.sleep(3)
+                assert (saved_destination / "file").read_text() == "before provider outage"
+            finally:
+                provider_destination.unlink()
+                saved_destination.rename(provider_destination)
+            wait(lambda: provider_copy.read_text() == "edited while destination was invalid",
+                 "restored managed destination did not catch up")
+            assert (unrelated_destination / "file").read_text() == "unrelated bytes"
             detached_provider = local / "detached-provider"
             temporary_dropbox.rename(detached_provider)
             try:

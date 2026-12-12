@@ -264,6 +264,7 @@ fn main() -> Result<()> {
     let mut watched = WatchRoots::new();
     let mut watch_coverage = BTreeMap::new();
     let mut watch_roots_unavailable = false;
+    let mut unavailable_items = BTreeSet::new();
     let mut events = BTreeSet::<PathBuf>::new();
     let mut structural_changes = BTreeSet::<PathBuf>::new();
     let mut next_watch = watch_time()?;
@@ -288,7 +289,21 @@ fn main() -> Result<()> {
             if let Err(error) = engine.schedule(schedule_floor, false) {
                 eprintln!("{error:#}");
             }
-            if let Ok(paths) = engine.watch_roots() {
+            if let Ok(item_roots) = engine.watch_roots() {
+                let mut paths = BTreeSet::new();
+                let mut currently_unavailable = BTreeSet::new();
+                for (id, roots) in item_roots {
+                    if let Some(roots) = roots {
+                        // Watches were absent while this path was invalid, so reconcile the gap.
+                        if unavailable_items.contains(&id) {
+                            events.extend(roots.iter().cloned());
+                        }
+                        paths.extend(roots);
+                    } else {
+                        currently_unavailable.insert(id);
+                    }
+                }
+                unavailable_items = currently_unavailable;
                 let provider = engine
                     .configured_dropbox()
                     .ok()
