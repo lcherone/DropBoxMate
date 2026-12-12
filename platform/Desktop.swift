@@ -1320,11 +1320,14 @@ struct DesktopView: View {
                     }
                 }.fixedSize()
             }.controlSize(.small).disabled(!storageAvailable)
-            if pendingPolicy(id) != nil {
+            if let pending = pendingPolicy(id), let job = pending["id"] as? Int {
                 HStack {
                     Label("Policy change pending", systemImage: "clock").foregroundStyle(.secondary)
                     Spacer()
-                    Button("View in Activity") { section = .activity }
+                    Button("View in Activity") {
+                        activityLinkJob = job
+                        section = .activity
+                    }.fixedSize()
                 }.font(.callout)
             }
             if originalReleased {
@@ -1444,7 +1447,7 @@ struct DesktopView: View {
                                  policy: storagePolicyName(item) ?? "", record: job)
         }
         return ActivityWorkspace(entries: entries, manage: { section = .storage }, copy: copyReport,
-                                 reviewSource: revealManagedItem, model: model, linkedJob: $activityLinkJob)
+                                 revealItem: revealManagedItem, model: model, linkedJob: $activityLinkJob)
     }
 
     /// Reveal an item opened from Activity, clearing storage filters if they hide it.
@@ -2036,7 +2039,7 @@ private struct ActivityWorkspace: View {
     let entries: [ActivityEntry]
     let manage: () -> Void
     let copy: (ActivityEntry) -> Bool
-    let reviewSource: (String) -> Void
+    let revealItem: (String) -> Void
     @ObservedObject var model: StorageModel
     @Binding var linkedJob: Int?
     @Environment(\.colorScheme) private var scheme
@@ -2051,6 +2054,7 @@ private struct ActivityWorkspace: View {
         return entries.filter { entry in
             guard status == "All statuses" || entry.status == status else { return false }
             return query.isEmpty || [entry.name, entry.operation, entry.policy, entry.status, String(entry.id),
+                entry.kind.replacingOccurrences(of: "_", with: " "),
                 entry.record["error"] as? String ?? "", entry.record["current"] as? String ?? ""]
                 .contains { $0.localizedStandardContains(query) }
         }.sorted(using: sortOrder + [KeyPathComparator(\ActivityEntry.id, order: .reverse)])
@@ -2082,7 +2086,7 @@ private struct ActivityWorkspace: View {
                                     .accessibilityLabel("Current policy: \(entry.policy)")
                             }
                         }.help(entry.policy.isEmpty ? entry.name : "\(entry.name)\nCurrent policy: \(entry.policy)")
-                    }.width(min: 80, ideal: 106)
+                    }.width(min: 100, ideal: 145)
                     TableColumn("Operation", value: \.operation) { entry in
                         Text(entry.operation).lineLimit(2).help(entry.operation)
                     }.width(min: 85, ideal: 95)
@@ -2113,13 +2117,15 @@ private struct ActivityWorkspace: View {
             if !entries.isEmpty {
                 Divider()
                 HStack {
-                    Text("\(rows.count) of \(entries.count) operations")
+                    Text(rows.count == entries.count
+                         ? "\(rows.count.formatted()) \(rows.count == 1 ? "operation" : "operations")"
+                         : "\(rows.count.formatted()) of \(entries.count.formatted()) operations")
                     Spacer()
                 }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 8)
             }
         }
         .sheet(item: $opened) { entry in
-            ActivityDetail(entry: entry, model: model, copy: copy, reviewSource: reviewSource) { opened = nil }
+            ActivityDetail(entry: entry, model: model, copy: copy, revealItem: revealItem) { opened = nil }
                 .preferredColorScheme(scheme)
                 .id(entry.id)
         }
@@ -2212,7 +2218,7 @@ private struct ActivityDetail: View {
     let entry: ActivityEntry
     @ObservedObject var model: StorageModel
     let copy: (ActivityEntry) -> Bool
-    let reviewSource: (String) -> Void
+    let revealItem: (String) -> Void
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var files: [Record]?
@@ -2235,37 +2241,43 @@ private struct ActivityDetail: View {
         let item = model.items.first { ($0["item"] as? Record)?["id"] as? String == record["item"] as? String }
         let policy = item?["item"] as? Record ?? [:]
         VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: job.statusSymbol)
+                    .font(.system(size: 20, weight: .semibold)).foregroundStyle(job.statusColor)
+                    .frame(width: 42, height: 42)
+                    .background(job.statusColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(job.name).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    HStack(spacing: 6) {
+                        Text(job.operation).foregroundStyle(.secondary)
+                        Text("·").foregroundStyle(.secondary).accessibilityHidden(true)
+                        Text(job.status).fontWeight(.semibold).foregroundStyle(job.statusColor)
+                    }.font(.callout)
+                }
+                Spacer(minLength: 8)
+                if let id = policy["id"] as? String {
+                    Button("Open Managed Item") { close(); revealItem(id) }
+                }
+            }
+            .padding(.horizontal, 24).padding(.vertical, 16)
+            Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    FormHeading(title: job.name, symbol: job.statusSymbol, subtitle: "\(job.operation) · Job #\(job.id)")
-                    Label(job.status, systemImage: job.statusSymbol).font(.callout.weight(.semibold))
-                        .foregroundStyle(job.statusColor)
+                VStack(alignment: .leading, spacing: 14) {
                     if let error = record["error"] as? String {
                         GroupBox("Error") {
                             Text(error).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         }.foregroundStyle(.red)
                     }
-                    GroupBox("Operation Details") {
-                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
-                            detailRow("Queued", timestamp(record["queued"]))
-                            detailRow("Started", timestamp(record["started"]))
-                            detailRow("Finished", timestamp(record["finished"]))
-                            if let started = record["started"] as? Double, let finished = record["finished"] as? Double {
-                                detailRow("Duration", Duration.seconds(max(0, finished - started)).formatted(.units(allowed: [.hours, .minutes, .seconds])))
-                            }
-                            detailRow("Attempts", String(record["attempts"] as? Int ?? 0))
-                            if let total = record["total_files"] as? Int, let count = record["processed_files"] as? Int {
-                                detailRow("Entries checked", "\(count.formatted()) of \(total.formatted())")
-                                if job.canCancel && total > 0 {
-                                    ProgressView(value: Double(count), total: Double(total)).gridCellColumns(2)
-                                }
-                            }
-                            if record["processed_bytes"] is NSNumber { detailRow("Copied", ByteCountFormatter.string(fromByteCount: job.bytes, countStyle: .file)) }
-                            if let path = record["current"] as? String { detailRow(job.canCancel ? "Current path" : "Last path", path) }
-                            if let target = action["target"] as? String { detailRow("Target", target) }
-                            if let path = (action["folder"] as? String) ?? (action["path"] as? String) { detailRow("Selected path", path) }
-                            if let path = result["archive"] as? String { detailRow("Archive", path) }
-                        }.padding(.vertical, 6)
+                    operationSummary(job)
+                    if let target = action["target"] as? String {
+                        locationRow("Destination", target)
+                    }
+                    if let path = (action["folder"] as? String) ?? (action["path"] as? String) {
+                        locationRow("Selected path", path)
+                    }
+                    if let path = result["archive"] as? String {
+                        locationRow("Saved archive", path)
                     }
                     if let archive = result["archive"] as? String {
                         Button("Show Archive in Finder") {
@@ -2281,14 +2293,30 @@ private struct ActivityDetail: View {
                                 if count > (result["issues"] as? [Record] ?? []).count {
                                     Text("Showing the entries recorded by this scan.").font(.caption).foregroundStyle(.secondary)
                                 }
-                                if count > 0, let id = policy["id"] as? String {
-                                    Button("Open Managed Item") { close(); reviewSource(id) }
-                                }
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                         }
                     }
+                    fileActivity
+                    disclosure("Job Details") {
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
+                            detailRow("Job number", job.id.formatted())
+                            detailRow("Queued", timestamp(record["queued"]))
+                            if let started = record["started"] as? Double {
+                                detailRow("Started", timestamp(started))
+                                if let finished = record["finished"] as? Double {
+                                    detailRow("Finished", timestamp(finished))
+                                    detailRow("Duration", Duration.seconds(max(0, finished - started))
+                                        .formatted(.units(allowed: [.hours, .minutes, .seconds])))
+                                }
+                            }
+                            detailRow("Attempts", String(record["attempts"] as? Int ?? 0))
+                            if let path = record["current"] as? String {
+                                detailRow(job.canCancel ? "Current path" : "Last path", path)
+                            }
+                        }
+                    }
                     if let item {
-                        GroupBox("Current Storage Policy") {
+                        disclosure("Current Storage Policy") {
                             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
                                 if let name = storagePolicyName(policy) { detailRow("Policy", name) }
                                 if let source = (item["source_override"] as? String) ?? (policy["source"] as? String) {
@@ -2300,11 +2328,10 @@ private struct ActivityDetail: View {
                                 if let exclusions = policy["exclusions"] as? [String], !exclusions.isEmpty {
                                     detailRow("Exclusions", exclusions.joined(separator: ", "))
                                 }
-                            }.padding(.vertical, 6)
+                            }
                         }
                     }
-                    fileActivity
-                }.padding(24)
+                }.padding(.horizontal, 24).padding(.vertical, 16)
             }
             if let jobUpdateError {
                 Label(jobUpdateError, systemImage: "exclamationmark.circle")
@@ -2331,7 +2358,7 @@ private struct ActivityDetail: View {
             }
         }
         .frame(width: 640, height: 540)
-        .background(Brand.canvas(scheme))
+        .background(Color(nsColor: .textBackgroundColor))
         .onAppear(perform: loadFiles)
         .onChange(of: job.state) { _ in loadFiles() }
         .onReceive(model.$jobs.dropFirst()) { _ in
@@ -2343,6 +2370,58 @@ private struct ActivityDetail: View {
                 jobUpdateError = connection.message
             }
         }
+    }
+
+    /// Show overall counts and live progress before the job's technical details.
+    private func operationSummary(_ job: ActivityEntry) -> some View {
+        let record = job.record
+        let completed = record["processed_files"] as? Int
+        let total = record["total_files"] as? Int
+        let finished = record["finished"] as? Double
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 18) {
+                if let completed, let total {
+                    fact("Entries checked", "\(completed.formatted()) of \(total.formatted())")
+                }
+                if record["processed_bytes"] is NSNumber {
+                    fact("Copied", ByteCountFormatter.string(fromByteCount: job.bytes, countStyle: .file))
+                }
+                fact(finished == nil ? "Queued" : "Finished", timestamp(finished ?? job.queued))
+                Spacer(minLength: 0)
+            }
+            if job.canCancel, let completed, let total, total > 0 {
+                ProgressView(value: Double(min(completed, total)), total: Double(total))
+                    .accessibilityLabel("Entries checked")
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    /// Display a short operation value together with its label.
+    private func fact(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout.weight(.semibold)).monospacedDigit()
+        }.accessibilityElement(children: .combine)
+    }
+
+    /// Keep operational paths visible without showing the full diagnostics panel.
+    private func locationRow(_ title: String, _ path: String) -> some View {
+        LabeledContent(title) {
+            Text(path).textSelection(.enabled).multilineTextAlignment(.trailing)
+        }.font(.callout)
+    }
+
+    /// Keep optional timing and policy metadata available in the sheet.
+    private func disclosure<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        let details = content()
+        return DisclosureGroup {
+            details.padding(.top, 8)
+        } label: {
+            Text(title).font(.callout.weight(.semibold))
+        }
+        .padding(12).background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 9))
     }
 
     /// Render a labelled value that remains selectable for troubleshooting.
@@ -2383,7 +2462,10 @@ private struct ActivityDetail: View {
                         TextField("Search recorded paths", text: $fileSearch)
                         if current.canCancel { Button("Refresh", action: loadFiles) }
                     }
-                    Text("\(matching.count) of \(files.count) recorded · Large jobs show a sample")
+                    Text(matching.count == files.count
+                         ? "\(files.count.formatted()) recorded"
+                         : "\(matching.count.formatted()) of \(files.count.formatted()) recorded")
+                        .help("Large jobs show a sample of recorded transfers.")
                         .font(.caption).foregroundStyle(.secondary)
                     ForEach(Array(matching.enumerated()), id: \.offset) { _, file in
                         HStack(alignment: .firstTextBaseline) {
