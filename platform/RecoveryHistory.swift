@@ -163,6 +163,7 @@ struct RecoveryHistorySheet: View {
     @State private var scan: RecoveryContents?
     @State private var search = ""
     @State private var selection: URL?
+    @State private var sortOrder = [KeyPathComparator(\RecoveryVersion.saved, order: .reverse)]
     @State private var refresh = 0
     @State private var scanError: String?
     @State private var revealError: String?
@@ -204,12 +205,12 @@ struct RecoveryHistorySheet: View {
                             message("No matching filenames", detail: "Try another search.")
                         }
                     } else {
-                        Table(rows, selection: $selection) {
-                            TableColumn("Name") { row in
+                        Table(rows.sorted(using: sortOrder), selection: $selection, sortOrder: $sortOrder) {
+                            TableColumn("Name", value: \.name) { row in
                                 Label(row.name, systemImage: row.isDirectory ? "folder" : "doc")
                                     .lineLimit(1).help(row.name)
                             }
-                            TableColumn("Saved") { row in
+                            TableColumn("Saved", value: \.saved) { row in
                                 let label = repeated[row.id]
                                 let exact = label?.time ?? row.saved.formatted(exactDate)
                                 let detail = label?.copy.map { "\(exact), \($0)" } ?? exact
