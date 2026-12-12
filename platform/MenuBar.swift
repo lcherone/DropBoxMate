@@ -224,7 +224,9 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             let name = item["name"] as? String ?? "Managed item"
             let availability = row["status"] as? [String: Any] ?? [:]
             if (availability["conflicts"] as? Int ?? 0) > 0 { alerts["conflict-\(id)"] = "\(name) has versions that need reconciliation." }
-            if availability["local_verified"] is NSNumber && availability["cloud_confirmed"] is NSNull {
+            if item["mode"] as? String == "archive",
+               (item["exclusions"] as? [String] ?? []).isEmpty,
+               availability["local_verified"] is NSNumber, availability["cloud_confirmed"] is NSNull {
                 alerts["archive-\(id)"] = "\(name) is verified locally and awaits Dropbox confirmation."
             }
             if availability["backup_overdue"] as? Bool == true { alerts["overdue-\(id)"] = "\(name) is overdue for a backup." }
