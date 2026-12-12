@@ -221,6 +221,26 @@ final class StorageModel: ObservableObject {
         }
     }
 
+    /// Read a page from the completed scan without rewalking the storage folders.
+    fileprivate func readCleanupPaths(token: String, category: String, after: Int,
+                                       then: @escaping (Result<CleanupPathPage, Error>) -> Void) {
+        cleanupQueue.async {
+            let result = Result {
+                guard let value = try self.call(["command": "cleanup_preview", "token": token,
+                                                 "category": category, "after": after]) as? Record,
+                      let paths = value["paths"] as? [String],
+                      let next = value["next"] as? Int, let done = value["done"] as? Bool,
+                      next >= after, done || (!paths.isEmpty && next > after) else {
+                    throw NSError(domain: "DropBoxMate", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "The service returned an invalid list of cleanup entries. Scan again."
+                    ])
+                }
+                return CleanupPathPage(paths: paths, next: next, done: done)
+            }
+            DispatchQueue.main.async { then(result) }
+        }
+    }
+
     /// Validate and move one batch at a time off the desktop thread.
     func trashCleanup(token: String, categories: [String], progress: Progress,
                       then: @escaping (Int, Int, Int, String?, Bool) -> Void) {
@@ -2082,11 +2102,102 @@ private struct CleanupState {
     var progress: Progress?
 }
 
+/// A page of paths from the current cleanup plan.
+private struct CleanupPathPage {
+    let paths: [String]
+    let next: Int
+    let done: Bool
+}
+
+/// Identifies one category and the scan it belongs to.
+private struct CleanupPathReview: Identifiable {
+    let id: String
+    let title: String
+    let count: Int
+    let token: String
+}
+
+/// Show the exact paths included in a cleanup category before it is moved to Trash.
+private struct CleanupPathSheet: View {
+    let review: CleanupPathReview
+    let model: StorageModel
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var paths: [String] = []
+    @State private var next = 0
+    @State private var done = false
+    @State private var loading = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FormHeading(title: review.title, symbol: "folder",
+                        subtitle: "These paths are from your last scan. Cleanup checks them again before moving anything to Trash.")
+                .padding(20)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(paths, id: \.self) { path in
+                        Text(path)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 8)
+                        Divider()
+                    }
+                    if done && paths.isEmpty {
+                        Text("No entries in this scan.").foregroundStyle(.secondary).padding(.vertical, 8)
+                    }
+                }.padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+            }
+            FormFooter {
+                Text("\(paths.count.formatted()) of \(review.count.formatted()) \(review.count == 1 ? "entry" : "entries")")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if loading {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading entries")
+                } else if !done {
+                    Button(error == nil ? "Load More" : "Try Again", action: load)
+                }
+                Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
+            }
+        }
+        .frame(width: 560, height: 440)
+        .background(Brand.canvas(scheme))
+        .onAppear(perform: load)
+    }
+
+    /// Append the next page and retain the current list if a request fails.
+    private func load() {
+        guard !loading, !done else { return }
+        loading = true
+        error = nil
+        model.readCleanupPaths(token: review.token, category: review.id, after: next) { result in
+            loading = false
+            switch result {
+            case .success(let page):
+                paths.append(contentsOf: page.paths)
+                next = page.next
+                done = page.done
+            case .failure(let failure):
+                error = failure.localizedDescription
+            }
+        }
+    }
+}
+
 /// Review cleanup categories and move selected groups to Trash in one operation.
 private struct CleanupView: View {
     @ObservedObject var model: StorageModel
     @Binding var cleanup: CleanupState
     @State private var showingConfirmation = false
+    @State private var pathReview: CleanupPathReview?
 
     /// A group of entries governed by the same cleanup rule.
     private struct Group: Identifiable {
@@ -2130,6 +2241,10 @@ private struct CleanupView: View {
     }
 
     private var canRun: Bool { !cleanup.running && model.connection == .connected }
+    private var previewToken: String? {
+        guard cleanup.report?["preview_available"] as? Bool == true else { return nil }
+        return cleanup.report?["token"] as? String
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -2170,7 +2285,7 @@ private struct CleanupView: View {
                     Spacer(minLength: 0)
                 } else {
                     Text(groups.contains(where: \.partial)
-                         ? "Each entry can be a file or folder. On this Mac, a + marks a size that could be larger."
+                         ? "Each entry can be a file or folder. Sizes estimate space used on this Mac. A + marks an incomplete estimate."
                          : "Each entry can be a file or folder. Sizes estimate space used on this Mac.")
                         .font(.caption).foregroundStyle(.secondary)
                     results
@@ -2192,6 +2307,9 @@ private struct CleanupView: View {
             }
         }
         .padding(16)
+        .sheet(item: $pathReview) { review in
+            CleanupPathSheet(review: review, model: model) { pathReview = nil }
+        }
         .confirmationDialog("Move \(selectedCount.formatted()) \(selectedCount == 1 ? "entry" : "entries") to Trash?",
                             isPresented: $showingConfirmation,
                             titleVisibility: .visible) {
@@ -2224,6 +2342,13 @@ private struct CleanupView: View {
                             Text(group.title).font(.callout.weight(.semibold))
                             Text(group.explanation).font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
+                            if group.selectable, let token = previewToken {
+                                Button("Review Entries…") {
+                                    pathReview = CleanupPathReview(id: group.id, title: group.title,
+                                                                   count: group.count, token: token)
+                                }.buttonStyle(.link).disabled(!canRun)
+                                    .accessibilityLabel("Review entries in \(group.title)")
+                            }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         VStack(alignment: .trailing, spacing: 4) {
                             Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()

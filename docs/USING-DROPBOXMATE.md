@@ -83,7 +83,7 @@ Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your 
 - **Recovery copies without a source record** are versions this Mac cannot match to an original path. They may include older copies or copies made on another Mac, and some may be the only remaining version.
 - **Other Recovery history** is kept. **Recovery copies used by conflicts** are protected while the conflict is unresolved.
 
-DropBoxMate preselects groups that match current exclusions. Review the checkboxes, then choose **Move Selected to Trash…** to confirm the categories you want to clean.
+Choose **Review Entries…** beside a selectable group to see the paths recorded by the scan. DropBoxMate preselects groups that match current exclusions. Review the checkboxes, then choose **Move Selected to Trash…** to confirm the categories you want to clean.
 
 Before moving each batch, DropBoxMate checks entries against the preview and current policies. The check includes file and folder metadata inside selected folders. DropBoxMate skips an entry if it detects a change, cannot check the entry completely or finds the cleanup rule no longer applies. Choose **Stop Cleanup** during a run to stop moving further entries. After the run, choose **Scan Cleanup** to review what remains. Dropbox can sync removals to other Macs. Local space from trashed files is reclaimed when the Trash is emptied.
 
