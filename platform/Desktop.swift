@@ -1031,8 +1031,9 @@ struct DesktopView: View {
     }
 
     private func itemState(_ id: String, _ row: Record) -> String {
-        if pendingPolicy(id) != nil { return "Policy change pending" }
         let status = row["status"] as? Record ?? [:]
+        if let job = status["pending_unmanage_job"] as? Int { return unmanageState(job) }
+        if pendingPolicy(id) != nil { return "Policy change pending" }
         if status["archive_released"] as? Bool == true { return "Original released" }
         if row["enabled"] as? Bool == false { return "Suspended" }
         if (status["conflicts"] as? Int ?? 0) > 0 { return "Conflict" }
@@ -1052,7 +1053,40 @@ struct DesktopView: View {
         return state.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
-    private func details(_ id: String, _ row: Record) -> some View {
+    /// Describe the operation identified by the service's durable Unmanage record.
+    private func unmanageState(_ job: Int) -> String {
+        switch model.jobs.first(where: { $0["id"] as? Int == job })?["state"] as? String {
+        case "failed", "cancelled", "recovery_required": return "Unmanage needs a retry"
+        case "running", "cancelling": return "Unmanage in progress"
+        case "paused": return "Unmanage paused"
+        case "queued": return "Unmanage queued"
+        default: return "Unmanage pending"
+        }
+    }
+
+    /// Offer the existing operation while Unmanage owns the item's local path.
+    @ViewBuilder private func details(_ id: String, _ row: Record) -> some View {
+        let status = row["status"] as? Record
+        if let job = status?["pending_unmanage_job"] as? Int {
+            let item = row["item"] as? Record
+            VStack(alignment: .leading, spacing: 10) {
+                Text(item?["name"] as? String ?? "Managed item").font(.headline)
+                Label(unmanageState(job), systemImage: "exclamationmark.circle")
+                    .font(.callout.weight(.semibold)).foregroundStyle(Brand.warning)
+                Text("Unmanage keeps the Dropbox copy. Check Activity for the current status and any action needed.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("Open Unmanage in Activity") {
+                    activityLinkJob = job
+                    section = .activity
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            storageDetails(id, row)
+        }
+    }
+
+    /// Show the item's normal actions when no Unmanage recovery is pending.
+    private func storageDetails(_ id: String, _ row: Record) -> some View {
         let item = row["item"] as? Record ?? [:]
         let mode = item["mode"] as? String ?? ""
         let enabled = row["enabled"] as? Bool ?? false

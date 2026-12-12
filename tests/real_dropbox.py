@@ -799,6 +799,8 @@ def main():
                         rejected = unmanage_attempt(collision, 1)
                         assert rejected["state"] == "failed" and "File exists" in rejected["error"]
                         assert local_path.is_symlink() and holding.read_text() == "unrelated entry"
+                        item_row = next(row for row in call(state_a, "list") if row["item"]["id"] == item_id)
+                        assert item_row["status"]["pending_unmanage_job"] is None
                         job(item_id, "verify")
                         setting = next(row["item"] for row in call(state_a, "list")
                                        if row["item"]["id"] == item_id)
@@ -813,7 +815,18 @@ def main():
                     finally:
                         devices.chmod(0o700)
                     assert call(state_a, "inspect_configuration") == previous
-                    assert any(row["item"]["id"] == item_id for row in call(state_a, "list"))
+                    if remove_link:
+                        history_time = failed["queued"] + 1
+                        with closing(sqlite3.connect(state_a / "local.sqlite3")) as db:
+                            db.executemany(
+                                "INSERT INTO jobs(item,action,state,queued,attempts) VALUES (?,?,?,?,?)",
+                                [("unmanage-history-fixture", '{"kind":"verify"}', "completed", history_time, 1)] * 251,
+                            )
+                            db.commit()
+                    dashboard = call(state_a, "dashboard")
+                    item_row = next(row for row in dashboard["items"] if row["item"]["id"] == item_id)
+                    assert item_row["status"]["pending_unmanage_job"] == failed["id"]
+                    assert sum(row["id"] == failed["id"] for row in dashboard["jobs"]) == 1
                     before = {row["id"] for row in call(state_a, "jobs") if row["item"] == item_id}
                     for command in ("plan", "queue"):
                         blocked = call(state_a, command, ok=False, id=item_id, action={"kind": "verify"})
@@ -831,6 +844,7 @@ def main():
                     first.wait(timeout=5)
                     first = start(state_a)
                     if remove_link:
+                        wait(lambda: int(time.time()) > history_time, "retry must be newer than fixture history")
                         call(state_a, "retry", job=earlier_policy)
                     call(state_a, "retry", job=failed["id"])
                     finished = unmanage_attempt(failed["id"], 2)
@@ -844,6 +858,11 @@ def main():
                         assert holding.read_text() == "unrelated entry"
                         assert next(row for row in call(state_a, "jobs")
                                     if row["id"] == earlier_policy)["state"] == "cancelled"
+                        assert finished["queued"] > history_time
+                        with closing(sqlite3.connect(state_a / "local.sqlite3")) as db:
+                            assert not db.execute("SELECT job FROM unmanage_path WHERE item=?", (item_id,)).fetchone()
+                            db.execute("DELETE FROM jobs WHERE item=?", ("unmanage-history-fixture",))
+                            db.commit()
                     else:
                         assert (local_path / "file").read_text() == "edited after restoration"
                 print("PASS durable Unmanage retry after configuration publication fails", flush=True)

@@ -234,6 +234,7 @@ impl Engine {
                 WHERE state='queued' OR state IN ('running','paused','cancelling');
             CREATE INDEX IF NOT EXISTS jobs_activity_pending ON jobs(id)
                 WHERE state IN ('queued','running','paused','cancelling','recovery_required');
+            CREATE INDEX IF NOT EXISTS jobs_activity_recency ON jobs(queued DESC,id DESC);
             CREATE INDEX IF NOT EXISTS jobs_item_verification ON jobs(item,id)
                 WHERE json_valid(action) AND json_extract(action,'$.kind')='verify';
             CREATE INDEX IF NOT EXISTS jobs_item_reconciliation ON jobs(item,queued)
@@ -422,9 +423,11 @@ impl Engine {
                     archive_state.local_verified, archive_state.cloud_confirmed,
                     (SELECT state FROM jobs WHERE item=items.id AND json_valid(action)
                         AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1),
-                    (SELECT COUNT(*) FROM conflicts WHERE item=items.id)
+                    (SELECT COUNT(*) FROM conflicts WHERE item=items.id),
+                    unmanage_path.job
              FROM items LEFT JOIN item_stats ON item_stats.item=items.id
-             LEFT JOIN archive_state ON archive_state.item=items.id ORDER BY items.id",
+             LEFT JOIN archive_state ON archive_state.item=items.id
+             LEFT JOIN unmanage_path ON unmanage_path.item=items.id ORDER BY items.id",
         )?;
         let mut rows = query.query([])?;
         let mut values = Vec::new();
@@ -441,6 +444,7 @@ impl Engine {
                 };
             let verification: Option<String> = row.get(5)?;
             let conflicts: u64 = row.get(6)?;
+            let pending_unmanage_job: Option<i64> = row.get(7)?;
             let paths = self.paths(&managed).ok();
             let local = paths.as_ref().and_then(|(source, _)| source.as_deref());
             let released = managed.confirmed_archive(Some((local_verified, cloud_confirmed)))
@@ -464,6 +468,7 @@ impl Engine {
                 "cloud_confirmed":cloud_confirmed,
                 "archive_released":released,
                 "verification":verification, "conflicts":conflicts, "backup_overdue":overdue,
+                "pending_unmanage_job":pending_unmanage_job,
             });
             values.push(value);
         }
@@ -3524,9 +3529,9 @@ impl Engine {
             }
             Request::List => self.listing(),
             Request::Jobs => {
-                // Include earlier pending jobs even when the recent history window is full.
+                // Retry refreshes queued. Keep older pending and Unmanage recovery operations as well.
                 let mut statement = self.db.prepare("WITH recent_jobs AS (
-                        SELECT id FROM jobs ORDER BY id DESC LIMIT 250
+                        SELECT id FROM jobs ORDER BY queued DESC,id DESC LIMIT 250
                     )
                     SELECT jobs.id,item,action,state,queued,started,finished,error,attempts,total,files,progress.bytes,current,
                            transfer_estimates.bytes,job_results.data
@@ -3538,7 +3543,8 @@ impl Engine {
                         UNION ALL
                         SELECT id FROM jobs
                         WHERE state IN ('queued','running','paused','cancelling','recovery_required')
-                          AND id < (SELECT MIN(id) FROM recent_jobs)
+                        UNION ALL
+                        SELECT job FROM unmanage_path
                     )
                     ORDER BY jobs.id DESC")?;
                 let rows = statement.query_map([], |row| {
