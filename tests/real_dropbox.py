@@ -940,8 +940,10 @@ def main():
             names = {item["id"]: item["name"] for item in merged["items"]}
             assert names[identifier] == "Head backup edit" and names[id_archive] == "Sibling archive edit"
             assert set(merged["parents"]) == {head["revision"], sibling["revision"]}
-            wait(lambda: call(state_b, "status")["portable_revision"] == merged["revision"],
-                 "second device did not adopt the reconciled revision")
+            # Either service can publish the merged head before the other has adopted it.
+            for state, device in ((state_a, "first"), (state_b, "second")):
+                wait(lambda: call(state, "status")["portable_revision"] == merged["revision"],
+                     f"{device} device did not adopt the reconciled revision")
             rows = {row["item"]["id"]: row for row in call(state_a, "list")}
             assert rows[identifier]["enabled"] and not rows[id_archive]["enabled"]
 
