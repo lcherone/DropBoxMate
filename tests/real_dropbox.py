@@ -979,6 +979,9 @@ def main():
             put(payload / "file", "reserve")
             reserve = add("reserve", "backup", payload)
             assert "reserve" in job(reserve, outcome="failed")["error"]
+            compression = job(reserve, kind="compressed_backup", outcome="failed")
+            assert "temporary disk space" in compression["error"]
+            assert not list(state_a.glob("compressed-*"))
             call(state_a, "preferences", value={})
             job(reserve)
             assert (root / "Managed/reserve/file").read_text() == "reserve"

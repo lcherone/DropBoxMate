@@ -10,7 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::fd::AsRawFd,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
@@ -344,6 +344,7 @@ pub fn free_bytes(path: &Path) -> Result<u64> {
 }
 
 /// Read a stable content digest while allowing metadata-only File Provider updates.
+#[cfg(test)]
 pub fn hash(path: &Path) -> Result<String> {
     hash_with_checkpoint(path, &mut || Ok(()))
 }
@@ -708,17 +709,62 @@ pub fn review_source(
     })
 }
 
+const TEMPORARY_RESERVE_ERROR: &str =
+    "Insufficient temporary disk space above the configured reserve";
+const COMPRESSION_METADATA_ALLOWANCE: u64 = 64 * 1024;
+
+/// Available bytes for temporary files once the user's reserve has been set aside.
+fn compression_budget(path: &Path, reserve: u64) -> Result<Option<u64>> {
+    if reserve == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        free_bytes(path)?
+            .checked_sub(reserve)
+            .context(TEMPORARY_RESERVE_ERROR)?,
+    ))
+}
+
+/// Limit writes by the archive subprocess even during the interval between checkpoints.
+fn limit_archive_size(command: &mut Command, bytes: u64) {
+    // SAFETY: The child hook uses only getrlimit and setrlimit before exec.
+    unsafe {
+        command.pre_exec(move || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_cur.min(bytes);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Create a gzip-compressed tar from the reviewed entries, preserving links as links.
 pub fn compress(
     root: &Path,
     excludes: &GlobSet,
     stage: &Path,
+    reserve: u64,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let started = super::now();
+    // Filesystem allocation and local job updates may also write to the staging volume.
+    let write_floor = if reserve > 0 {
+        reserve.saturating_add(COMPRESSION_METADATA_ALLOWANCE)
+    } else {
+        0
+    };
     let parent = root.parent().context("Source has no parent directory")?;
     let name = root.file_name().context("Source has no file name")?;
     let list = stage.with_extension("entries");
+    let mut entries_budget = compression_budget(&list, write_floor)?;
     let mut entries = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -752,6 +798,11 @@ pub fn compress(
         } else {
             member.join(path)
         };
+        if let Some(remaining) = &mut entries_budget {
+            *remaining = remaining
+                .checked_sub(member.as_os_str().len() as u64 + 1)
+                .context(TEMPORARY_RESERVE_ERROR)?;
+        }
         entries.write_all(member.as_os_str().as_bytes())?;
         entries.write_all(b"\0")?;
         before.insert(path.to_owned(), observed);
@@ -768,20 +819,28 @@ pub fn compress(
         .create_new(true)
         .write(true)
         .open(&diagnostics)?;
-    let mut tar = Command::new("/usr/bin/tar")
+    let mut command = Command::new("/usr/bin/tar");
+    command
         .args(["-czf", "-", "--no-recursion", "--null", "-T", "-"])
         .current_dir(parent)
         .stdin(File::open(list)?)
         .stdout(output)
-        .stderr(stderr)
-        .spawn()?;
+        .stderr(stderr);
+    let archive_budget = compression_budget(stage, write_floor)?;
+    if let Some(bytes) = archive_budget {
+        ensure!(bytes > 0, TEMPORARY_RESERVE_ERROR);
+        limit_archive_size(&mut command, bytes);
+    }
+    let mut tar = command.spawn()?;
     let result = loop {
         match tar.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 // Suspend compression while the shared job checkpoint waits for resume.
                 unsafe { libc::kill(tar.id() as libc::pid_t, libc::SIGSTOP) };
-                if let Err(error) = checkpoint() {
+                if let Err(error) =
+                    checkpoint().and_then(|()| compression_budget(stage, reserve).map(|_| ()))
+                {
                     break Err(error);
                 }
                 unsafe { libc::kill(tar.id() as libc::pid_t, libc::SIGCONT) };
@@ -794,8 +853,13 @@ pub fn compress(
         let _ = tar.kill();
         let _ = tar.wait();
     }
+    let status = result?;
+    if !status.success() && let Some(bytes) = archive_budget {
+        ensure!(fs::metadata(stage)?.len() < bytes, TEMPORARY_RESERVE_ERROR);
+    }
+    compression_budget(stage, reserve)?;
     ensure!(
-        result?.success(),
+        status.success(),
         "Could not compress source: {}",
         fs::read_to_string(diagnostics).unwrap_or_default().trim()
     );

@@ -2663,12 +2663,16 @@ impl Engine {
         let destination = self
             .compressed_folder(managed)?
             .join(format!("{}-{job}.tar.gz", self.device));
+        let reserve = self
+            .preferences()?
+            .minimum_free_mib
+            .saturating_mul(1024 * 1024);
         let stage = self.state.join(format!("compressed-{}", Uuid::new_v4()));
         fs::create_dir(&stage)?;
         let archive = stage.join("backup.tar.gz");
         let result = (|| -> Result<()> {
-            files::compress(source, &exclude, &archive, || self.checkpoint())?;
-            let digest = files::hash(&archive)?;
+            files::compress(source, &exclude, &archive, reserve, || self.checkpoint())?;
+            let digest = files::hash_with_checkpoint(&archive, &mut self.periodic_checkpoint())?;
             self.checkpoint()?;
             self.copy(&archive, &destination, &digest, None)?;
             self.job_result(json!({"archive":destination}))
