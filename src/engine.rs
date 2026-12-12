@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -1429,7 +1429,7 @@ impl Engine {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
         let remote = self.scan_optional(destination, &exclude)?;
-        files::check_destination_spelling(destination, &local, &remote, self.periodic_checkpoint())?;
+        files::check_backup_destination(destination, &local, &remote, self.periodic_checkpoint())?;
         for (key, hash) in &remote {
             if hash != "directory" && local.get(key).is_some_and(|local| local != hash) {
                 self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
@@ -1523,14 +1523,31 @@ impl Engine {
             entries.insert(relative, files::hash_with_checkpoint(&from, &mut checkpoint)?);
         }
         let mut current = Inventory::new();
-        for (relative, hash) in &entries {
-            let target = files::checked(&destination.join(relative))?;
-            if target.exists() {
-                let previous = files::hash_with_checkpoint(&target, &mut checkpoint)?;
-                if &previous != hash {
-                    self.recover_backup_entry(&managed.item.id, destination, relative, &previous)?;
+        for relative in entries.keys() {
+            let target = destination.join(relative);
+            let metadata = files::checked(&target).and_then(|path| Ok(fs::symlink_metadata(path)?));
+            match metadata {
+                Ok(metadata) if metadata.is_dir() => {
+                    return self.backup(managed, source, destination);
                 }
-                current.insert(relative.clone(), previous);
+                Ok(_) => {
+                    current.insert(
+                        relative.clone(),
+                        files::hash_with_checkpoint(&target, &mut checkpoint)?,
+                    );
+                }
+                Err(error) => match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+                    Some(io::ErrorKind::NotFound) => {}
+                    Some(io::ErrorKind::NotADirectory) => {
+                        return self.backup(managed, source, destination);
+                    }
+                    _ => return Err(error),
+                },
+            }
+        }
+        for (relative, previous) in &current {
+            if entries.get(relative) != Some(previous) {
+                self.recover_backup_entry(&managed.item.id, destination, relative, previous)?;
             }
         }
         self.transfer(source, destination, &entries, &current)?;

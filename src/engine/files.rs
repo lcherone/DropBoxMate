@@ -100,8 +100,8 @@ pub fn checked(path: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
-/// Detect collisions with existing destination spellings before a full backup transfers entries.
-pub(super) fn check_destination_spelling(
+/// Check the existing backup destination for type and name collisions before transferring files.
+pub(super) fn check_backup_destination(
     destination: &Path,
     incoming: &BTreeMap<PathBuf, String>,
     existing: &BTreeMap<PathBuf, String>,
@@ -110,9 +110,30 @@ pub(super) fn check_destination_spelling(
     if existing.is_empty() {
         return Ok(());
     }
-    for key in incoming.keys().filter(|key| !existing.contains_key(*key)) {
+    for (key, digest) in incoming {
         checkpoint()?;
-        require_destination_spelling(destination, key)?;
+        match existing.get(key) {
+            Some(previous) if (digest == "directory") != (previous == "directory") => {
+                let (source_kind, dropbox_kind) = if digest == "directory" {
+                    ("folder", "file")
+                } else {
+                    ("file", "folder")
+                };
+                let path = if key.as_os_str().is_empty() {
+                    destination.to_path_buf()
+                } else {
+                    destination.join(key)
+                };
+                bail!(
+                    "The source has a {source_kind} at this path. A {dropbox_kind} occupies the \
+                     Dropbox destination at {}. Move the Dropbox copy to a safe location outside \
+                     managed storage in Finder before retrying.",
+                    path.display()
+                );
+            }
+            None => require_destination_spelling(destination, key)?,
+            Some(_) => {}
+        }
     }
     Ok(())
 }
@@ -1035,7 +1056,7 @@ mod tests {
             fs::write(root.join("Documents/Résumé.txt"), b"previous")?;
             let existing = scan(&root, &GlobSet::empty())?;
             let incoming = BTreeMap::from([(PathBuf::from("Documents/RÉSUMÉ.txt"), "new".into())]);
-            let validation = check_destination_spelling(&root, &incoming, &existing, || Ok(()));
+            let validation = check_backup_destination(&root, &incoming, &existing, || Ok(()));
             if root.join("Documents/RÉSUMÉ.txt").is_file() {
                 assert!(validation.unwrap_err().to_string().contains("distinct name"));
                 assert_eq!(fs::read(root.join("Documents/Résumé.txt"))?, b"previous");
@@ -1043,7 +1064,7 @@ mod tests {
                 validation?;
             }
             let incoming = BTreeMap::from([(PathBuf::from("Documents/Another.txt"), "new".into())]);
-            check_destination_spelling(&root, &incoming, &existing, || Ok(()))
+            check_backup_destination(&root, &incoming, &existing, || Ok(()))
         })();
         fs::remove_dir_all(root)?;
         result

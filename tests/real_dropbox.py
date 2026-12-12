@@ -172,6 +172,44 @@ def main():
             assert next((root / "Recovery" / id_retained).glob("*/deleted")).read_text() == "retained"
             print("PASS backup, exclusions, versions, timed retention, deletion policies, restore and unavailable source", flush=True)
 
+            for previous_kind in ("file", "folder"):
+                name = f"backup-shape-{previous_kind}"
+                source = directory(name)
+                shape = source / "shape"
+                previous = Path("shape")
+                incoming = Path("shape/child")
+                if previous_kind == "folder":
+                    shape.mkdir()
+                    previous, incoming = incoming, previous
+                put(source / previous, "prior Dropbox bytes")
+                put(source / "a-sibling", "prior sibling")
+                item_id = add(name, "backup", source)
+                job(item_id)
+                (source / previous).unlink()
+                if previous_kind == "folder":
+                    shape.rmdir()
+                else:
+                    shape.mkdir()
+                put(source / incoming, "new source bytes")
+                put(source / "a-sibling", "new sibling")
+                managed = root / "Managed" / name
+                # Sort the sibling first so an incremental check sees it before the collision.
+                actions = ("reconcile", "incremental", "reconcile")
+                for action in actions:
+                    options = {"paths": ["a-sibling", str(incoming)]} if action == "incremental" else {}
+                    failure = job(item_id, action, "failed", **options)["error"]
+                    assert f"Dropbox destination at {managed / 'shape'}" in failure
+                    assert "outside managed storage" in failure
+                    assert (managed / previous).read_text() == "prior Dropbox bytes"
+                    assert (managed / "a-sibling").read_text() == "prior sibling"
+                    assert call(state_a, "recovery_folder", id=item_id) is None
+                saved = (managed / "shape").rename(local / f"{name}-saved")
+                saved_entry = saved / "child" if previous_kind == "folder" else saved
+                job(item_id)
+                assert saved_entry.read_text() == "prior Dropbox bytes"
+                assert (managed / incoming).read_text() == "new source bytes"
+            print("PASS backup file and folder collisions preserve both copies and unrelated files", flush=True)
+
             clean_source = directory("cleanup")
             (clean_source / "target/nested").mkdir(parents=True)
             put(clean_source / "target/nested/build-output", "old")
