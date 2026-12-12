@@ -355,6 +355,44 @@ def main():
             assert call(state_a, "job_details", job=first_job["id"])
             print("PASS cleanup inventory, legacy copies, excluded backup validation and database compaction", flush=True)
 
+            reference_history = root / "Recovery" / str(uuid.uuid4())
+            referenced_version = reference_history / str(uuid.uuid4())
+            other_version = reference_history / str(uuid.uuid4())
+            for version in (referenced_version, other_version):
+                version.mkdir(parents=True)
+                put(version / "document", "Recovery reference fixture")
+            initial_versions = {Path(row["path"]): row for row in
+                                call(state_a, "scan_cleanup", include_excluded=True)["versions"]}
+            assert not initial_versions[referenced_version]["protected"]
+            plan = call(state_a, "plan_cleanup")
+            assert plan["reference_protection"]
+            reference_path = referenced_version / "document"
+            id_recovery_reference = add("recovery-reference", "reference", destination=reference_path.relative_to(dropbox))
+            call(state_a, "enable", id=id_recovery_reference, enabled=False)
+            assert "Dropbox Reference" in call(state_a, "review_cleanup_version", ok=False,
+                path=str(referenced_version), identity=initial_versions[referenced_version]["identity"])
+            after, eligible = 0, set()
+            while True:
+                batch = call(state_a, "cleanup_batch", token=plan["token"], categories=["untracked"], after=after)
+                eligible.update(map(Path, batch["paths"]))
+                if batch["done"]:
+                    break
+                after = batch["next"]
+            assert other_version in eligible and referenced_version not in eligible
+            protections = {Path(row["path"]): row.get("protected", False) for row in
+                           call(state_a, "scan_cleanup", include_excluded=True)["versions"]}
+            assert protections[referenced_version] and not protections[other_version]
+            call(state_a, "remove", id=id_recovery_reference)
+            id_recovery_reference = add("recovery-history", "reference", destination=reference_history.relative_to(dropbox))
+            protections = {Path(row["path"]): row.get("protected", False) for row in
+                           call(state_a, "scan_cleanup", include_excluded=True)["versions"]}
+            assert protections[referenced_version] and protections[other_version]
+            for version in (referenced_version, other_version):
+                assert (version / "document").read_text() == "Recovery reference fixture"
+            call(state_a, "remove", id=id_recovery_reference)
+            shutil.rmtree(reference_history)
+            print("PASS Cleanup protection for suspended, new and ancestor Dropbox References", flush=True)
+
             project = directory("project")
             put(project / ".ignore.tmp", "excluded")
             (project / ".build").mkdir()

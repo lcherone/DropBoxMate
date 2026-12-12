@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 const TRASH_CATEGORIES: [&str; 3] = ["excluded_backup", "excluded_recovery", "untracked"];
 const PREVIEW_PAGE_SIZE: usize = 64;
+const RECOVERY_VERSION_DEPTH: usize = 2;
 const RECENT_COARSE_PREFIX: &str = "recent-coarse:";
 
 /// Coverage of candidates that could not be inspected in a Cleanup scan.
@@ -104,7 +105,8 @@ impl Engine {
         };
         transaction.commit()?;
         Ok(
-            json!({"token": token, "preview_available": true, "preview_search_available": true, "groups": groups,
+            json!({"token": token, "preview_available": true, "preview_search_available": true,
+                  "reference_protection": true, "groups": groups,
                   "skipped_offline": coverage.skipped_offline, "skipped_backups": coverage.skipped_backups,
                   "database": self.cleanup_database_size()?}),
         )
@@ -272,6 +274,13 @@ impl Engine {
                 Err(_) => skipped += 1,
             }
         }
+        if paths.iter().any(|path| path.starts_with(&root)) {
+            // An item may have been registered while the batch was checking the filesystem.
+            let references = self.cleanup_reference_paths(&root, &self.items()?)?;
+            let before = paths.len();
+            paths.retain(|path| !has_recovery_reference(&references, path));
+            skipped += before - paths.len();
+        }
         Ok(
             json!({"paths": paths, "skipped": skipped, "skipped_backups": skipped_backups,
                    "next": next, "done": count < 128}),
@@ -290,6 +299,7 @@ impl Engine {
             let root = self.cleanup_root()?;
             let items = self.items()?;
             let conflicts = self.cleanup_conflicts()?;
+            let references = self.cleanup_reference_paths(&root, &items)?;
             let mut query = self
                 .db
                 .prepare("SELECT source FROM recovery_sources WHERE version=?1")?;
@@ -332,6 +342,7 @@ impl Engine {
                         "source": source, "excluded": excluded, "names": names,
                         "local_bytes": inventory.bytes, "incomplete": inventory.incomplete,
                         "protected": has_conflict_copy(&conflicts, &path)
+                            || has_recovery_reference(&references, &path)
                     }))?;
                 }
             }
@@ -405,7 +416,8 @@ impl Engine {
     ) -> Result<Value> {
         self.ensure_cleanup_idle()?;
         let path = checked_selection(path, reviewed_identity)?;
-        if let Ok(relative) = path.strip_prefix(self.cleanup_root()?) {
+        let root = self.cleanup_root()?;
+        if let Ok(relative) = path.strip_prefix(&root) {
             ensure!(
                 fs::symlink_metadata(&path)?.is_dir() && valid_recovery(relative),
                 "Select an individual Recovery version."
@@ -413,6 +425,11 @@ impl Engine {
             ensure!(
                 !has_conflict_copy(&self.cleanup_conflicts()?, &path),
                 "Resolve the conflict before removing its Recovery copy."
+            );
+            let references = self.cleanup_reference_paths(&root, &self.items()?)?;
+            ensure!(
+                !has_recovery_reference(&references, &path),
+                "Remove or remap the Dropbox Reference before removing this Recovery copy."
             );
         } else {
             let (rules, _) = self.cleanup_backup_rules(&self.items()?)?;
@@ -508,6 +525,38 @@ impl Engine {
             .collect()
     }
 
+    /// Index registered references by the Recovery version or ancestor they cover.
+    fn cleanup_reference_paths(&self, root: &Path, items: &[Managed]) -> Result<BTreeSet<PathBuf>> {
+        let mut items = items
+            .iter()
+            .filter(|item| item.item.mode == Mode::Reference)
+            .peekable();
+        let mut references = BTreeSet::new();
+        if items.peek().is_none() {
+            return Ok(references);
+        }
+        let dropbox = self.environment()?.dropbox;
+        let disk_root = files::path_with_disk_spelling(root)
+            .map(|(path, _)| path)
+            .unwrap_or_else(|| root.to_owned());
+        let depth = root.components().count() + RECOVERY_VERSION_DEPTH;
+        for item in items {
+            let target = dropbox.join(&item.item.destination);
+            // Resolving only the version prefix also covers a reference to a missing child.
+            let prefix: PathBuf = target.components().take(depth).collect();
+            let disk_path = files::path_with_disk_spelling(&prefix)
+                .map(|(path, _)| path)
+                .unwrap_or(prefix);
+            if disk_root.starts_with(&disk_path) {
+                return Ok(BTreeSet::from([root.to_owned()]));
+            }
+            if let Ok(relative) = disk_path.strip_prefix(&disk_root) {
+                references.insert(root.join(relative));
+            }
+        }
+        Ok(references)
+    }
+
     /// Report database and write-ahead log sizes alongside unused database pages.
     fn cleanup_database_size(&self) -> Result<Value> {
         let page_size: u64 = self
@@ -534,6 +583,15 @@ fn has_conflict_copy(conflicts: &BTreeSet<PathBuf>, version: &Path) -> bool {
         .range::<Path, _>((Included(version), Unbounded))
         .next()
         .is_some_and(|entry| entry.starts_with(version))
+}
+
+/// Check the version, its item directory and the Recovery root for a registered reference.
+fn has_recovery_reference(references: &BTreeSet<PathBuf>, version: &Path) -> bool {
+    !references.is_empty()
+        && version
+            .ancestors()
+            .take(RECOVERY_VERSION_DEPTH + 1)
+            .any(|ancestor| references.contains(ancestor))
 }
 
 /// Totals for a single cleanup category.
@@ -584,7 +642,7 @@ fn matches_backup_exclusion(path: &Path, rules: &[(PathBuf, globset::GlobSet)]) 
 
 /// Recognise a version directory directly under a Recovery item.
 fn valid_recovery(relative: &Path) -> bool {
-    relative.iter().count() == 2 && relative.iter().all(is_uuid)
+    relative.iter().count() == RECOVERY_VERSION_DEPTH && relative.iter().all(is_uuid)
 }
 
 /// Stream Recovery directories and skip missing or evicted parents.
