@@ -138,7 +138,7 @@ Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your 
 - **Excluded files in Dropbox backups** are backup copies that now match an exclusion, such as `target` or `dist`. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy.
 - **Recovery copies matching exclusions** are previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery.
 - **Recovery copies without a source record** are versions this Mac cannot match to an original path. They may include older copies or copies made on another Mac, and some may be the only remaining version.
-- **Other Recovery history** is kept. **Recovery copies used by conflicts** are protected while the conflict is unresolved.
+- **Other Recovery history** is kept. **Protected Recovery copies** are versions used by unresolved conflicts or covered by a registered Dropbox Reference, including suspended references. Older background services show **Recovery copies used by conflicts** and protect the conflict versions.
 
 Choose **Review Entries…** beside a selectable group to see the paths recorded by the scan. Enter part of a path and choose **Search** to filter the list. Search matches letter case and recognises equivalent Unicode forms of the same accented letter. The checkbox on the Cleanup page selects the whole group. If an entry could be your only copy, use its reviewed path to find it in Finder and copy it to a safe location before cleaning up. DropBoxMate preselects groups that match current exclusions. Review the checkboxes and the combined local size estimate, then choose **Move Selected to Trash…** to confirm.
 
