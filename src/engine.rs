@@ -174,10 +174,10 @@ fn paths_overlap_exact(first: &Path, second: &Path) -> bool {
 }
 
 /// Restrict a sorted inventory to the selected relative path and its descendants.
-fn subtree<'a>(
-    inventory: &'a Inventory,
+fn subtree<'a, T>(
+    inventory: &'a BTreeMap<PathBuf, T>,
     path: &'a Path,
-) -> impl Iterator<Item = (&'a PathBuf, &'a String)> {
+) -> impl Iterator<Item = (&'a PathBuf, &'a T)> {
     use std::ops::Bound::{Included, Unbounded};
     inventory
         .range::<Path, _>((Included(path), Unbounded))
@@ -1634,6 +1634,28 @@ impl Engine {
             .collect()
     }
 
+    /// Check the recorded conflict and its current exclusions before offering a resolution.
+    fn review_sync_resolution(
+        &self,
+        managed: &Managed,
+        path: &Path,
+        choice: &Resolution,
+    ) -> Result<(Conflict, GlobSet)> {
+        if !path.as_os_str().is_empty() {
+            files::relative(path)?;
+        }
+        let excludes = Self::exclusions(&managed.item)?;
+        ensure!(
+            !files::excluded_path(path, &excludes),
+            "This conflict is excluded. Remove the exclusion to verify and resolve it."
+        );
+        let conflict = self
+            .sync_conflict(&managed.item.id, path)?
+            .context("This sync conflict is no longer recorded.")?;
+        conflict.check_resolution(choice)?;
+        Ok((conflict, excludes))
+    }
+
     fn sync(&self, managed: &Managed, source: &Path, destination: &Path) -> Result<()> {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
@@ -1673,6 +1695,9 @@ impl Engine {
                 || right.is_some_and(|value| value == "directory");
             let recorded = conflicts.get(key);
             if let Some(recorded) = recorded {
+                if files::excluded_path(key, &exclude) {
+                    continue;
+                }
                 let matches =
                     left == right && (!folder || subtree(&local, key).eq(subtree(&remote, key)));
                 if !matches {
@@ -1818,20 +1843,13 @@ impl Engine {
         path: &Path,
         choice: &Resolution,
     ) -> Result<()> {
-        if !path.as_os_str().is_empty() {
-            files::relative(path)?;
-        }
         let id = &managed.item.id;
-        let conflict = self
-            .sync_conflict(id, path)?
-            .context("This sync conflict is no longer recorded.")?;
-        conflict.check_resolution(choice)?;
+        let (conflict, excludes) = self.review_sync_resolution(managed, path, choice)?;
         let first = Self::entry(source, path);
         let second = Self::entry(destination, path);
         let mut inventory = self.inventory(id)?;
         inventory.retain(|entry, _| !entry.starts_with(path));
         if matches!(choice, Resolution::Manual) {
-            let excludes = Self::exclusions(&managed.item)?;
             let left = self.scan_optional_scoped(&first, path, &excludes)?;
             let right = self.scan_optional_scoped(&second, path, &excludes)?;
             ensure!(
@@ -1869,18 +1887,18 @@ impl Engine {
                 inventory.insert(path.to_owned(), value);
             }
         }
+        let conflicts = self.recorded_sync_conflicts(id)?;
         let transaction = self.db.unchecked_transaction()?;
         self.baseline(id, &inventory)?;
-        let path = path.to_str().context("Unsupported file name")?;
-        let descendants = if path.is_empty() {
-            String::new()
-        } else {
-            format!("{path}/")
-        };
-        transaction.execute(
-            "DELETE FROM conflicts WHERE item=?1 AND (path=?2 OR substr(path,1,length(?3))=?3)",
-            params![id, path, descendants],
-        )?;
+        {
+            let mut remove =
+                transaction.prepare("DELETE FROM conflicts WHERE item=?1 AND path=?2")?;
+            for (entry, _) in subtree(&conflicts, path) {
+                if !files::excluded_path(entry, &excludes) {
+                    remove.execute(params![id, entry.to_str().context("Unsupported file name")?])?;
+                }
+            }
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -2460,10 +2478,7 @@ impl Engine {
                 "Point this reference at a different existing Dropbox location. Keep both locations in place."
             }
             Action::Resolve { path, choice } => {
-                let conflict = self
-                    .sync_conflict(&managed.item.id, path)?
-                    .context("This sync conflict is no longer recorded.")?;
-                conflict.check_resolution(choice)?;
+                self.review_sync_resolution(managed, path, choice)?;
                 if matches!(choice, Resolution::Manual) {
                     "Confirm the tracked content matches in both locations and clear the conflict."
                 } else {

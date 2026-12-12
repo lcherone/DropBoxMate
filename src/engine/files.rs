@@ -409,6 +409,12 @@ pub fn scan_with_checkpoint(
     scan_scoped_with_checkpoint(root, Path::new(""), excludes, checkpoint)
 }
 
+/// Check an entry and its ancestors against the managed item's exclusion rules.
+pub(super) fn excluded_path(path: &Path, excludes: &GlobSet) -> bool {
+    path.ancestors()
+        .any(|path| !path.as_os_str().is_empty() && excludes.is_match(path))
+}
+
 /// Inventory a subtree while applying exclusion patterns from the managed root.
 pub(super) fn scan_scoped_with_checkpoint(
     root: &Path,
@@ -418,10 +424,7 @@ pub(super) fn scan_scoped_with_checkpoint(
 ) -> Result<BTreeMap<PathBuf, String>> {
     checked(root)?;
     let mut entries = BTreeMap::new();
-    if prefix
-        .ancestors()
-        .any(|path| !path.as_os_str().is_empty() && excludes.is_match(path))
-    {
+    if excluded_path(prefix, excludes) {
         return Ok(entries);
     }
     visit_tree(root, 0, DirectoryOrder::Native, &mut |entry| {

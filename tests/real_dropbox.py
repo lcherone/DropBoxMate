@@ -470,6 +470,26 @@ def main():
                 recorded, = call(state_a, "conflicts", id=id_sync)
                 assert recorded["path"] == f"{name}/conflict"
                 preserved = Path(recorded["versions"]["preserved"])
+                if manual:
+                    excluded = f"{name}/later-excluded"
+                    put(sync / excluded, "local excluded conflict")
+                    put(sync_remote.parent / excluded, "Dropbox excluded conflict")
+                    job(id_sync)
+                    excluded_record = next(conflict for conflict in call(state_a, "conflicts", id=id_sync)
+                                           if conflict["path"] == excluded)
+                    original_policy = next(row["item"] for row in call(state_a, "list")
+                                           if row["item"]["id"] == id_sync)
+                    updated = dict(original_policy, exclusions=[*original_policy["exclusions"], excluded])
+                    call(state_a, "update_item", item=updated)
+                    job(id_sync)
+                    assert excluded_record in call(state_a, "conflicts", id=id_sync)
+                    manual_child = {"kind": "resolve", "path": excluded, "choice": "manual"}
+                    assert "Remove the exclusion" in call(state_a, "plan", ok=False,
+                                                          id=id_sync, action=manual_child)
+                    excluded_job = call(state_a, "queue", id=id_sync, action=manual_child)
+                    assert "Remove the exclusion" in finished_job(excluded_job, "failed")["error"]
+                    assert (sync / excluded).read_text() == "local excluded conflict"
+                    assert (sync_remote.parent / excluded).read_text() == "Dropbox excluded conflict"
 
                 shutil.rmtree(local_parent)
                 if manual:
@@ -479,19 +499,25 @@ def main():
                     put(sync_remote.with_name(sibling), "Dropbox sibling")
                     job(id_sync)
                     assert {conflict["path"] for conflict in call(state_a, "conflicts", id=id_sync)} == {
-                        name, f"{name}/conflict", sibling,
+                        name, f"{name}/conflict", sibling, excluded,
                     }
                     shutil.rmtree(remote_parent)
                     put(remote_parent, "matching replacement")
                     job(id_sync, "resolve", path=name, choice="manual")
-                    sibling_conflict, = call(state_a, "conflicts", id=id_sync)
-                    assert sibling_conflict["path"] == sibling
+                    assert {conflict["path"] for conflict in call(state_a, "conflicts", id=id_sync)} == {
+                        sibling, excluded,
+                    }
                     put(sync_remote.with_name(sibling), "local sibling")
+                    job(id_sync)
+                    assert call(state_a, "conflicts", id=id_sync) == [excluded_record]
+                    call(state_a, "update_item", item=original_policy)
                 else:
                     shutil.rmtree(remote_parent)
                 job(id_sync)
                 assert not call(state_a, "conflicts", id=id_sync)
                 assert preserved.read_text() == "Dropbox child"
+                if manual:
+                    assert Path(excluded_record["versions"]["preserved"]).read_text() == "Dropbox excluded conflict"
 
             sync_remote.unlink()
             (sync / "dir").mkdir()
