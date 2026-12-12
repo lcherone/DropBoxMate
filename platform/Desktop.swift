@@ -4,9 +4,14 @@ import UniformTypeIdentifiers
 
 typealias Record = [String: Any]
 
+private let storagePolicyOrder = ["backup", "sync", "linked", "archive", "reference"]
 private let storagePolicyNames = [
     "backup": "Backup", "sync": "Two-way Sync", "linked": "Linked Storage",
     "archive": "Cloud Archive", "reference": "Dropbox Reference"
+]
+private let storagePolicySymbols = [
+    "backup": "arrow.up.doc", "sync": "arrow.triangle.2.circlepath", "linked": "link",
+    "archive": "archivebox", "reference": "folder"
 ]
 
 /// Use the same policy names in Managed Storage, Activity and operation reports.
@@ -920,21 +925,32 @@ struct DesktopView: View {
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
                     .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
                     Button { descending.toggle() } label: { Label("Name", systemImage: descending ? "arrow.down" : "arrow.up") }
+                        .accessibilityLabel(descending ? "Sort by name, Z to A" : "Sort by name, A to Z")
+                        .help(descending ? "Sort A to Z" : "Sort Z to A")
                     Menu {
-                        Button("All Policies") { filter = "all" }
-                        ForEach(["backup","sync","linked","archive","reference"], id: \.self) { mode in
-                            Button(storagePolicyNames[mode] ?? mode) { filter = mode }
+                        Picker("Storage policy", selection: $filter) {
+                            Text("All Policies").tag("all")
+                            ForEach(storagePolicyOrder, id: \.self) { mode in
+                                Text(storagePolicyNames[mode] ?? mode).tag(mode)
+                            }
                         }
-                    } label: { Label(storagePolicyNames[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease") }
-                    Spacer()
+                    } label: {
+                        Label(storagePolicyNames[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease")
+                    }.help("Filter by storage policy")
+                    Spacer(minLength: 2)
                     Menu {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
                         Button("Enter Path…", action: enterItemPath)
-                    } label: { Label("Add Item", systemImage: "plus") }
+                    } label: {
+                        Label("Add Item", systemImage: "plus")
+                    } primaryAction: {
+                        choose(folder: false, then: begin)
+                    }
                     .menuStyle(.borderedButton)
                     .disabled(!storageAvailable)
-                }.padding(16).background(Brand.canvas(scheme))
-                overview.padding(.horizontal, 16).padding(.vertical, 10)
+                }.padding(.horizontal, 16).padding(.vertical, 13)
+                Divider()
+                storageSummary(visibleCount: rows.count)
                 Divider()
                 if rows.isEmpty {
                     PageMessage(title: "No matching items", symbol: "magnifyingglass",
@@ -942,29 +958,45 @@ struct DesktopView: View {
                         Button("Clear Filters") { search = ""; filter = "all" }.buttonStyle(BrandPrimaryButton())
                     }
                 } else {
-                    ScrollViewReader { scroll in
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                ForEach(rows, id: \.key) { row in
-                                    VStack(spacing: 0) {
-                                        storageRow(id: row.key, item: row.item, value: row.value)
-                                        Divider().padding(.horizontal, 10)
-                                    }.id(row.key)
+                    GeometryReader { geometry in
+                        let wide = geometry.size.width >= 805
+                        let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+                        layout {
+                            ScrollViewReader { scroll in
+                                ScrollView {
+                                    LazyVStack(spacing: 2) {
+                                        ForEach(rows, id: \.key) { row in
+                                            storageRow(id: row.key, item: row.item, value: row.value).id(row.key)
+                                        }
+                                    }.padding(10)
+                                }
+                                .onAppear {
+                                    if let key = selection?.key { scroll.scrollTo(key) }
+                                }
+                                .onChange(of: selection?.key) { key in
+                                    if let key { scroll.scrollTo(key) }
                                 }
                             }
-                            .padding(12)
+                            if wide || selection != nil {
+                                Rectangle()
+                                    .fill(Color(nsColor: .separatorColor))
+                                    .frame(width: wide ? 1 : nil, height: wide ? nil : 1)
+                                    .accessibilityHidden(true)
+                                Group {
+                                    if let selection {
+                                        ScrollView { details(selection.key, selection.value).padding(18) }
+                                            .accessibilityLabel("Managed item details")
+                                    } else {
+                                        Label("Select an item to see its details", systemImage: "sidebar.right")
+                                            .font(.callout).foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                }
+                                .frame(width: wide ? 350 : nil)
+                                .frame(maxHeight: wide ? .infinity : 208)
+                                .background(Brand.canvas(scheme))
+                            }
                         }
-                        .onAppear {
-                            if let key = selection?.key { scroll.scrollTo(key) }
-                        }
-                        .onChange(of: selection?.key) { key in
-                            if let key { scroll.scrollTo(key) }
-                        }
-                    }
-                    if let selection {
-                        Divider()
-                        ScrollView { details(selection.key, selection.value).padding(18) }
-                            .frame(maxHeight: 190).background(Brand.canvas(scheme))
                     }
                 }
             }
@@ -1054,10 +1086,13 @@ struct DesktopView: View {
         let name = item["name"] as? String ?? ""
         let path = (value["source_override"] as? String) ?? (item["source"] as? String) ?? (item["destination"] as? String ?? "")
         let policy = storagePolicyName(item) ?? ""
+        let symbol = storagePolicySymbols[item["mode"] as? String ?? ""] ?? "folder"
         return Button { model.selected = id } label: {
             HStack(spacing: 10) {
-                Image(systemName: "folder").foregroundStyle(Brand.accent)
-                    .frame(width: 26).accessibilityHidden(true)
+                Image(systemName: symbol).foregroundStyle(Brand.accent)
+                    .frame(width: 32, height: 32)
+                    .background(Brand.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(name).font(.body.weight(.semibold)).lineLimit(1)
                     Text(path).font(.caption).foregroundStyle(.secondary).truncationMode(.middle).lineLimit(1)
@@ -1074,8 +1109,8 @@ struct DesktopView: View {
             .help(path)
     }
 
-    /// Summarize known logical sizes independently of free and allocated disk space.
-    private var overview: some View {
+    /// Show the match count beside known file sizes.
+    private func storageSummary(visibleCount: Int) -> some View {
         let rows = model.items.compactMap { row -> (String, Int64)? in
             guard let item = row["item"] as? Record, let mode = item["mode"] as? String,
                   let status = row["status"] as? Record, let size = status["logical_bytes"] as? Int64 else { return nil }
@@ -1085,12 +1120,25 @@ struct DesktopView: View {
         let archived = rows.filter { $0.0 == "archive" }.reduce(Int64(0)) { $0 + $1.1 }
         let duplicated = rows.filter { $0.0 == "backup" || $0.0 == "sync" }.reduce(Int64(0)) { $0 + $1.1 }
         return HStack(spacing: 12) {
-            Label("\(model.items.count) managed", systemImage: "folder")
-            Text(ByteCountFormatter.string(fromByteCount: total, countStyle:.file) + " logical")
-            Text(ByteCountFormatter.string(fromByteCount: archived, countStyle:.file) + " archived")
-            Text(ByteCountFormatter.string(fromByteCount: duplicated, countStyle:.file) + " estimated duplicates")
-            Spacer()
-        }.font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.82)
+            Text(visibleCount == model.items.count
+                 ? "\(visibleCount.formatted()) \(visibleCount == 1 ? "item" : "items")"
+                 : "\(visibleCount.formatted()) of \(model.items.count.formatted()) items")
+                .fontWeight(.semibold)
+            Spacer(minLength: 4)
+            if !rows.isEmpty {
+                Text(ByteCountFormatter.string(fromByteCount: total, countStyle: .file) + " managed")
+                    .help("Known file size across all items before compression.")
+                if archived > 0 {
+                    Text(ByteCountFormatter.string(fromByteCount: archived, countStyle: .file) + " in archives")
+                }
+                if duplicated > 0 {
+                    Text(ByteCountFormatter.string(fromByteCount: duplicated, countStyle: .file) + " estimated duplicates")
+                        .help("Known file size for Backup and Two-way Sync items.")
+                }
+            }
+        }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            .padding(.horizontal, 16).padding(.vertical, 9)
+            .background(Brand.canvas(scheme))
     }
 
     private var filtered: [(key: String, item: Record, value: Record)] {
@@ -1182,15 +1230,24 @@ struct DesktopView: View {
         let check = sourceCheck(id)
         let checking = ["queued", "running", "paused", "cancelling"].contains(check?["state"] as? String ?? "")
         return VStack(alignment: .leading, spacing: 10) {
-            Text(item["name"] as? String ?? "").font(.headline)
-            Text("Destination: \(item["destination"] as? String ?? "")").font(.caption).foregroundStyle(.secondary)
-            if let bytes = status["logical_bytes"] as? Int64, let count = status["files"] as? Int {
-                Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) logical · \(count.formatted()) \(count == 1 ? "file" : "files")")
-                    .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item["name"] as? String ?? "").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 6) {
+                    Text(storagePolicyName(item) ?? "")
+                    if let bytes = status["logical_bytes"] as? Int64, let count = status["files"] as? Int {
+                        Text("·").accessibilityHidden(true)
+                        Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)), \(count.formatted()) \(count == 1 ? "file" : "files")")
+                    }
+                }.font(.callout).foregroundStyle(.secondary)
             }
-            HStack {
+            Label(item["destination"] as? String ?? "", systemImage: "externaldrive")
+                .font(.callout).textSelection(.enabled)
+                .accessibilityLabel("Dropbox destination: \(item["destination"] as? String ?? "")")
+            HStack(spacing: 7) {
                 if !originalReleased {
-                    Button("Run Now") { reviewRun(id, checksSource: canCheck) }.disabled(!enabled || (canCheck && checking))
+                    Button("Run Now") { reviewRun(id, checksSource: canCheck) }
+                        .buttonStyle(BrandPrimaryButton()).fixedSize()
+                        .disabled(!enabled || (canCheck && checking))
                 }
                 Button("Verify") { plan(id, ["kind":"verify"]) }
                 Button("Restore To…") {
@@ -1251,7 +1308,7 @@ struct DesktopView: View {
                         }
                     }
                 }.fixedSize()
-            }.disabled(!storageAvailable)
+            }.controlSize(.small).disabled(!storageAvailable)
             if pendingPolicy(id) != nil {
                 HStack {
                     Label("Policy change pending", systemImage: "clock").foregroundStyle(.secondary)
@@ -3071,8 +3128,6 @@ struct SetupView: View {
     @State private var saving = false
     @State private var failure: String?
 
-    private let symbols = ["backup":"arrow.up.doc", "sync":"arrow.triangle.2.circlepath",
-                           "linked":"link", "archive":"archivebox", "reference":"cloud"]
     private let summaries = ["backup":"Keep a copy of local changes.", "sync":"Keep both locations in sync.",
                              "linked":"Link the original path to Dropbox. Keep a recovery copy.",
                              "archive":"Remove the original only after you confirm the Dropbox upload.",
@@ -3115,7 +3170,7 @@ struct SetupView: View {
     private var valid: Bool {
         [nameIssue, destinationIssue, intervalIssue, retentionIssue, exclusionIssue].allSatisfy { $0 == nil }
     }
-    private var policySymbol: String { symbols[value.mode] ?? "folder" }
+    private var policySymbol: String { storagePolicySymbols[value.mode] ?? "folder" }
     private var primaryActionTitle: String {
         if !value.preview { return "Review Policy" }
         if value.editing { return "Save Changes" }
@@ -3275,7 +3330,7 @@ struct SetupView: View {
             value.mode = policy
         } label: {
             HStack(alignment: .top, spacing: 9) {
-                Image(systemName: symbols[policy] ?? "folder").frame(width: 18).foregroundStyle(Brand.accent)
+                Image(systemName: storagePolicySymbols[policy] ?? "folder").frame(width: 18).foregroundStyle(Brand.accent)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(names[policy] ?? policy).font(.subheadline.weight(.semibold))
                     Text(summaries[policy] ?? "").font(.caption).foregroundStyle(.secondary)
@@ -3387,7 +3442,7 @@ struct DropBoxMateApp: App {
                 .onAppear { delegate.openMainWindow = { openWindow(id: "main") } }
         }
             .handlesExternalEvents(matching: ["dropboxmate://activity"])
-            .defaultSize(width: 920, height: 650)
+            .defaultSize(width: 1050, height: 670)
             .windowStyle(.titleBar)
             .commands {
                 CommandGroup(replacing: .appSettings) {
