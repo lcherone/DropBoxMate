@@ -70,6 +70,18 @@ DropBoxMate verifies the restored files against Dropbox before placing them at t
 
 If the scan is incomplete or the version you need is missing, use **Open Recovery Folder** to check the full history in Finder. If Dropbox reports a folder is online-only, make it available offline and choose **Refresh**.
 
+## Stop managing an item
+
+In **Managed Storage**, choose **More → Suspend** to pause an item's automatic schedule and keep its policy. Choose **More → Activate** to resume it.
+
+To remove the policy, choose **More → Unmanage** and review what should happen at the original path.
+
+- **Keep Current Files…** leaves the local and Dropbox content in place. For Linked Storage, the original path remains a link to Dropbox.
+- **Restore Original and Unmanage…** keeps the Dropbox copy and writes verified current Dropbox content at the original path. For Linked Storage, this replaces the link with ordinary files. For other policies, the path must be free.
+- **Remove Link and Unmanage…** removes the Linked Storage link from the original path. It keeps the Dropbox copy and any hidden retained original.
+
+Choose **Queue Operation** and check the result in **Activity**.
+
 ## Recover on another Mac
 
 1. Under **Settings → Storage**, connect the local folder for the same Dropbox account. If you used a custom managed directory on the previous Mac, choose **Change Managed Directory…** and enter that same Dropbox-relative path before importing.
