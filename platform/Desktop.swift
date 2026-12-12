@@ -1867,7 +1867,8 @@ private struct ActivityWorkspace: View {
                     }.width(min: 85, ideal: 95)
                     TableColumn("Status", value: \.status) { entry in
                         Label(entry.status, systemImage: entry.statusSymbol)
-                            .foregroundStyle(entry.statusColor).lineLimit(2).help(entry.status)
+                            .foregroundStyle(selection == entry.id ? AnyShapeStyle(.primary) : AnyShapeStyle(entry.statusColor))
+                            .lineLimit(2).help(entry.status)
                     }.width(min: 95, ideal: 123)
                     TableColumn("Queued", value: \.queued) { entry in
                         Text(Date(timeIntervalSince1970: entry.queued), format: .dateTime.month(.abbreviated).day().hour().minute())
