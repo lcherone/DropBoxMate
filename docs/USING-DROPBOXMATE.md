@@ -80,6 +80,8 @@ If the source issues are symbolic links you want to keep, choose **Create Compre
 
 Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your files in place. Each result explains what the group contains and shows its count and estimated space on this Mac. An entry can be a file or a folder.
 
+**Review Entries…** and path search were added after version 0.4.1. If you installed that release, follow its [Cleanup instructions](https://github.com/lcherone/DropBoxMate/blob/v0.4.1/docs/USING-DROPBOXMATE.md#review-and-clean-up-storage).
+
 ![Cleanup settings showing what each category contains, which ones are protected, and the selected entries' estimated local size](assets/screenshots/cleanup-review.webp)
 
 - **Excluded files in Dropbox backups** are backup copies that now match an exclusion, such as `target` or `dist`. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy.
@@ -93,7 +95,7 @@ Before moving each batch, DropBoxMate checks entries against the preview and cur
 
 The scan reports how many backup folders it skipped because their managed paths contain symbolic links. DropBoxMate continues checking the other backups.
 
-**Compact Database** reclaims unused pages on this Mac while keeping job history and backup state. Run it when operations are idle.
+When operations are idle, scan Cleanup and choose **Compact Database** above the results. It reclaims unused space in the local database while keeping job history and backup state.
 
 ## Inspect a problem
 
