@@ -414,13 +414,13 @@ struct RecoveryDraft: Identifiable {
     let conflicting: Bool
 }
 
-/// A path field that routes a confirmed value to the requested operation.
+/// A path field that prepares the next action before dismissal.
 struct PathEntry: Identifiable {
     let id = UUID()
     let title: String
     let label: String
     let kind: PathInputKind
-    let complete: (String) -> Void
+    let prepare: (String, @escaping (PathSubmission) -> Void) -> Void
 }
 
 /// A service plan awaiting explicit confirmation.
@@ -763,8 +763,9 @@ struct DesktopView: View {
             pathCompletion = nil
             complete?()
         }) { entry in
-            LocalPathView(title: entry.title, label: entry.label, kind: entry.kind) { path in
-                pathCompletion = { entry.complete(path) }
+            LocalPathView(title: entry.title, label: entry.label, kind: entry.kind, prepare: entry.prepare) { complete in
+                guard pathEntry?.id == entry.id else { return }
+                pathCompletion = complete
                 pathEntry = nil
             } cancel: { pathEntry = nil }
                 .preferredColorScheme(preferredScheme)
@@ -1058,7 +1059,11 @@ struct DesktopView: View {
                     Button("Run Now") { reviewRun(id, checksSource: canCheck) }.disabled(!enabled || (canCheck && checking))
                 }
                 Button("Verify") { plan(id, ["kind":"verify"]) }
-                Button("Restore To…") { enter("Restore to a new location", label: "Restore destination", kind: .absolute) { plan(id, ["kind":"restore", "target":$0]) } }
+                Button("Restore To…") {
+                    enterPlannedPath("Restore to a new location", label: "Restore destination", kind: .absolute, item: id) {
+                        ["kind":"restore", "target":$0]
+                    }
+                }
                 Menu("More") {
                     if let path = status["dropbox_path"] as? String, status["dropbox_present"] as? Bool == true {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
@@ -1079,16 +1084,16 @@ struct DesktopView: View {
                     }
                     if mode == "reference" {
                         Button("Change Dropbox Location…") {
-                            enter("Change Dropbox location", label: "Dropbox-relative path", kind: .relative) { path in
-                                plan(id, ["kind":"remap_reference", "destination":path])
+                            enterPlannedPath("Change Dropbox location", label: "Dropbox-relative path", kind: .relative, item: id) {
+                                ["kind":"remap_reference", "destination":$0]
                             }
                         }
                         Menu("Convert Reference") {
                             ForEach(["backup","sync","linked","archive"], id: \.self) { value in
                                 Button(names[value] ?? value) {
-                                    enter("Set the new local copy", label: "Local destination", kind: .absolute) { path in
-                                        plan(id, ["kind":"convert_reference", "mode":value, "target":path,
-                                            "destination":URL(fileURLWithPath:path).lastPathComponent])
+                                    enterPlannedPath("Set the new local copy", label: "Local destination", kind: .absolute, item: id) { path in
+                                        ["kind":"convert_reference", "mode":value, "target":path,
+                                         "destination":URL(fileURLWithPath:path).lastPathComponent]
                                     }
                                 }
                             }
@@ -1679,15 +1684,21 @@ struct DesktopView: View {
 
     /// Review the service plan before queueing it.
     private func plan(_ id: String, _ action: Record) {
-        guard !dropboxUnavailable else { model.error = dropboxReconnectMessage; return }
-        model.send([["command":"plan", "id":id, "action":action]]) { result in
+        requestReview(id, action, onFailure: { model.error = $0 }) { operationReview = $0 }
+    }
+
+    /// Prepare the operation review so its caller can place any rejection next to the input.
+    private func requestReview(_ id: String, _ action: Record, onFailure: @escaping (String) -> Void,
+                               then: @escaping (OperationReview) -> Void) {
+        guard !dropboxUnavailable else { onFailure(dropboxReconnectMessage); return }
+        model.send([["command":"plan", "id":id, "action":action]], onFailure: onFailure) { result in
             let plan = result as? Record ?? [:]
             if plan["target_exists"] as? Bool == true {
-                model.error = "The chosen destination already exists. Choose a different local path."
+                onFailure("The chosen destination already exists. Choose a different local path.")
                 return
             }
             let target = action["target"] as? String
-            operationReview = OperationReview(
+            let review = OperationReview(
                 effects: plan["effects"] as? String ?? "",
                 localLabel: target == nil ? "Local source" : "Local destination",
                 localPath: target ?? plan["source"] as? String,
@@ -1701,6 +1712,7 @@ struct DesktopView: View {
                 model.send([["command":"queue", "id":id, "action":action,
                              "first_run_confirmed":action["kind"] as? String == "reconcile"]])
             }
+            then(review)
         }
     }
 
@@ -1725,7 +1737,19 @@ struct DesktopView: View {
 
     /// Present the shared path field for a storage action.
     private func enter(_ title: String, label: String, kind: PathInputKind, _ action: @escaping (String) -> Void) {
-        pathEntry = PathEntry(title: title, label: label, kind: kind, complete: action)
+        pathEntry = PathEntry(title: title, label: label, kind: kind) { path, prepared in
+            prepared(.ready { action(path) })
+        }
+    }
+
+    /// Present a path field that keeps service validation errors editable.
+    private func enterPlannedPath(_ title: String, label: String, kind: PathInputKind, item: String,
+                                  _ request: @escaping (String) -> Record) {
+        pathEntry = PathEntry(title: title, label: label, kind: kind) { path, prepared in
+            requestReview(item, request(path), onFailure: { prepared(.rejected($0)) }) { review in
+                prepared(.ready { operationReview = review })
+            }
+        }
     }
 
 }
