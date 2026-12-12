@@ -510,6 +510,22 @@ def main():
             assert not archive.exists()
             job(id_archive, "transition", mode="backup")
             assert (archive / "record").read_text() == "changed"
+            partial = directory("partial-archive")
+            put(partial / "included", "archived bytes")
+            put(partial / "omitted", "local-only bytes")
+            partial_id = add("partial-archive", "archive", partial, exclusions=["omitted"])
+            job(partial_id)
+            release = {"kind": "commit_archive", "cloud_confirmed": True}
+            preview_error = call(state_a, "plan", ok=False, id=partial_id, action=release)
+            assert "Archive contains exclusions" in preview_error and "run the archive again" in preview_error
+            queued_release = call(state_a, "queue", id=partial_id, action=release)
+            rejected = finished_job(queued_release, "failed")
+            assert "Archive contains exclusions" in rejected["error"]
+            assert (partial / "omitted").read_text() == "local-only bytes"
+            partial_copy = root / "Archives/partial-archive"
+            assert (partial_copy / "included").read_text() == "archived bytes"
+            assert not (partial_copy / "omitted").exists()
+
             reference_path = root / "reference.txt"
             put(reference_path, "Dropbox only")
             id_ref = add("reference", "reference", destination=namespace / "reference.txt")

@@ -75,6 +75,15 @@ impl Managed {
     fn confirmed_archive(&self, archive: Option<(Option<u64>, Option<u64>)>) -> bool {
         matches!(archive, Some((Some(verified), Some(_))) if verified == self.last_run)
     }
+
+    /// Require an archive policy that includes the entire original.
+    fn check_archive_release_exclusions(&self) -> Result<()> {
+        ensure!(
+            self.item.exclusions.is_empty(),
+            "Archive contains exclusions. Remove them and run the archive again before releasing the original."
+        );
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2383,6 +2392,9 @@ impl Engine {
             }
             Action::Verify => "Read and compare file contents.",
             Action::CommitArchive { .. } => {
+                if managed.item.mode == Mode::Archive {
+                    managed.check_archive_release_exclusions()?;
+                }
                 "Verify the archive against the original again before removing the original."
             }
             Action::Unlink => {
@@ -2528,10 +2540,7 @@ impl Engine {
                     managed.item.mode == Mode::Archive && cloud_confirmed && managed.last_run > 0,
                     "A verified archive and explicit Dropbox confirmation are required"
                 );
-                ensure!(
-                    managed.item.exclusions.is_empty(),
-                    "Archive contains exclusions; original must be retained"
-                );
+                managed.check_archive_release_exclusions()?;
                 self.release_archive(managed, local()?, &destination)?;
             }
             Action::Unlink => {
