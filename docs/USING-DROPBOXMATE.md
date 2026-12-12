@@ -28,7 +28,7 @@ If setup confirms the item was registered and asks you to check **Activity**, lo
 
 Both archive release and linked-original release stop if DropBoxMate detects changes during verification. Check the operation in **Activity** and review the retained original and Dropbox copy before retrying.
 
-Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
+Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space. The displayed Backup size and file count update after a full run, which you can start with **Run Now** after continuous updates.
 
 ## Choose how backups handle deletions
 
