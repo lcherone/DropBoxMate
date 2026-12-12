@@ -11,6 +11,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 use uuid::Uuid;
 
 const TRASH_CATEGORIES: [&str; 3] = ["excluded_backup", "excluded_recovery", "untracked"];
@@ -55,7 +56,8 @@ impl Engine {
             "PRAGMA temp_store=FILE;
              CREATE TEMP TABLE IF NOT EXISTS cleanup_plan (token TEXT NOT NULL);
              CREATE TEMP TABLE IF NOT EXISTS cleanup_entries (
-                 id INTEGER PRIMARY KEY, category TEXT NOT NULL, path TEXT NOT NULL, identity TEXT NOT NULL
+                 id INTEGER PRIMARY KEY, category TEXT NOT NULL, path TEXT NOT NULL,
+                 identity TEXT NOT NULL, search_path TEXT
              );
              CREATE INDEX IF NOT EXISTS temp.cleanup_entries_by_category ON cleanup_entries(category,id);",
         )?;
@@ -65,8 +67,9 @@ impl Engine {
         transaction.execute("INSERT INTO cleanup_plan VALUES (?1)", [&token])?;
         let mut groups = BTreeMap::<&str, CleanupGroup>::new();
         let coverage = {
-            let mut save = transaction
-                .prepare("INSERT INTO cleanup_entries(category,path,identity) VALUES (?1,?2,?3)")?;
+            let mut save = transaction.prepare(
+                "INSERT INTO cleanup_entries(category,path,identity,search_path) VALUES (?1,?2,?3,?4)",
+            )?;
             self.visit_cleanup(true, false, |entry| {
                 let category = if entry["protected"] == true {
                     "protected"
@@ -86,10 +89,13 @@ impl Engine {
                     .saturating_add(entry["local_bytes"].as_u64().unwrap_or_default());
                 group.partial |= entry["incomplete"] == true;
                 if TRASH_CATEGORIES.contains(&category) {
+                    let path = entry["path"].as_str().context("Missing Cleanup path")?;
+                    let search_path: Option<String> = (!is_nfc(path)).then(|| path.nfc().collect());
                     save.execute(params![
                         category,
-                        entry["path"].as_str(),
-                        entry["identity"].as_str()
+                        path,
+                        entry["identity"].as_str(),
+                        search_path
                     ])?;
                 }
                 Ok(())
@@ -128,6 +134,7 @@ impl Engine {
             "Choose a cleanup category."
         );
         ensure!(after >= 0, "Choose a valid Cleanup page.");
+        let query: String = query.nfc().collect();
         let mut statement = if query.is_empty() {
             self.db.prepare(
                 "SELECT id,path FROM cleanup_entries
@@ -136,7 +143,8 @@ impl Engine {
         } else {
             self.db.prepare(
                 "SELECT id,path FROM cleanup_entries
-                 WHERE category=?1 AND id>?2 AND instr(path,?4)>0 ORDER BY id LIMIT ?3",
+                 WHERE category=?1 AND id>?2 AND instr(coalesce(search_path,path),?4)>0
+                 ORDER BY id LIMIT ?3",
             )?
         };
         let limit = PREVIEW_PAGE_SIZE + 1;
@@ -156,7 +164,8 @@ impl Engine {
         let mut page = json!({"paths": paths, "next": next, "done": done});
         if !query.is_empty() && after == 0 {
             let total: u64 = self.db.query_row(
-                "SELECT COUNT(*) FROM cleanup_entries WHERE category=?1 AND instr(path,?2)>0",
+                "SELECT COUNT(*) FROM cleanup_entries
+                 WHERE category=?1 AND instr(coalesce(search_path,path),?2)>0",
                 params![category, query],
                 |row| row.get(0),
             )?;
@@ -677,6 +686,7 @@ fn existing_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Environment;
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -778,6 +788,50 @@ mod tests {
                 engine.cleanup_preview(token, "untracked", 0, "%_MATCH")?,
                 json!({"paths": [], "next": 0, "done": true, "total": 0})
             );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(temp)?;
+        result
+    }
+
+    /// Match canonical Unicode spellings while retaining the reviewed path's original bytes.
+    #[test]
+    fn cleanup_preview_matches_canonical_unicode_spellings() -> Result<()> {
+        let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let temp = files::system_alias(&temp);
+        let engine = Engine::open(&temp.join("state"))?;
+        let result = (|| -> Result<()> {
+            let dropbox = temp.join("Dropbox");
+            let namespace = PathBuf::from("Me\u{301}moire-ﬁ");
+            let version = dropbox
+                .join(&namespace)
+                .join("Recovery")
+                .join(Uuid::new_v4().to_string())
+                .join(Uuid::new_v4().to_string());
+            fs::create_dir_all(&version)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace,
+                    provider: Default::default(),
+                },
+            )?;
+
+            let plan = engine.plan_cleanup()?;
+            let token = plan["token"].as_str().context("Expected plan token")?;
+            for query in ["Mémoire", "Me\u{301}moire"] {
+                let page = engine.cleanup_preview(token, "untracked", 0, query)?;
+                assert_eq!(page["paths"], json!([version]));
+                assert_eq!(page["total"], 1);
+            }
+            for query in ["mémoire", "Mémoire-fi"] {
+                let page = engine.cleanup_preview(token, "untracked", 0, query)?;
+                assert_eq!(page["total"], 0);
+            }
+            let batch = engine.cleanup_batch(token, &["untracked".to_owned()], 0)?;
+            assert_eq!(batch["paths"], json!([version]));
             Ok(())
         })();
         drop(engine);
