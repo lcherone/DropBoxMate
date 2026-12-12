@@ -183,6 +183,13 @@ fn inventory_hash(
         path.display()
     );
     let current = fingerprint(metadata);
+    // A write can keep the same fingerprint within one coarse filesystem clock tick.
+    if current.changed.1 == 0
+        && u64::try_from(current.changed.0).is_ok_and(|changed| changed >= super::now())
+    {
+        HASH_CACHE.with_borrow_mut(|cache| cache.remove(path));
+        return hash_with_checkpoint(path, checkpoint);
+    }
     let cached = HASH_CACHE.with_borrow(|cache| {
         cache.get(path)
             .filter(|(previous, _)| *previous == current)
