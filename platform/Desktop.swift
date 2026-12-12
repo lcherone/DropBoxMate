@@ -2880,25 +2880,21 @@ private struct CleanupView: View {
 
     /// Separate selectable copies from versions that Cleanup keeps.
     private func results(available: [Group], kept: [Group]) -> some View {
-        ScrollView {
+        let estimate = (available + kept).contains(where: \.partial)
+            ? "Estimated space on this Mac. A + marks an incomplete estimate."
+            : "Estimated space on this Mac."
+        return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if !available.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Copies Available to Review")
-                            .font(.headline).accessibilityAddTraits(.isHeader)
-                        Text(available.contains(where: \.partial)
-                             ? "Estimated space on this Mac. A + marks an incomplete estimate."
-                             : "Estimated space on this Mac.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    groupRows(available)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(available.isEmpty ? "Kept in Recovery" : "Copies Available to Review")
+                        .font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(estimate).font(.caption).foregroundStyle(.secondary)
                 }
-                if !kept.isEmpty {
-                    if available.isEmpty {
-                        Label("Kept in Recovery", systemImage: "lock")
-                            .font(.headline).accessibilityAddTraits(.isHeader)
-                        groupRows(kept)
-                    } else {
+                if available.isEmpty {
+                    groupRows(kept)
+                } else {
+                    groupRows(available)
+                    if !kept.isEmpty {
                         let count = kept.reduce(0) { $0 + $1.count }
                         DisclosureGroup(isExpanded: $showingKeptGroups) {
                             groupRows(kept).padding(.top, 8)
