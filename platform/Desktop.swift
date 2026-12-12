@@ -3117,7 +3117,7 @@ private struct SettingsWorkspace<Actions: View>: View {
                     }
                 }.padding(10)
             }
-            .frame(width: 184).background(Brand.canvas(scheme))
+            .frame(width: 196).background(Brand.canvas(scheme))
             .accessibilityLabel("Settings sections")
             Divider()
             VStack(spacing: 0) {
