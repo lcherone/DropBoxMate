@@ -19,12 +19,21 @@ Use **Review Policy** to check the destination and what DropBoxMate will do. For
 If setup confirms the item was registered and asks you to check **Activity**, look for its first operation there. If no operation was queued, select the item in **Managed Storage** and choose **Run Now**.
 
 - **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. Continuous backups check expired retention even when the source has no new changes. Other schedules check retention when a backup runs.
-- **Two-way Sync** reconciles changes from either location. When both versions change independently, review the conflict and choose a version, preserve both, or resolve it manually.
+- **Two-way Sync** reconciles changes from either location. When both versions change independently, [review the conflict](#resolve-a-two-way-sync-conflict) and choose what to keep.
 - **Linked Storage** verifies a managed copy, then links the original path to it. Clear any exclusion patterns under **Scheduling and file rules** so the managed copy includes every file. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
 - **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Archive policies with exclusions keep the original. After release, **Verify** and **Restore To…** remain available, and automatic runs wait for the local source to reappear. Use the Dropbox controls in Finder to make the archive online-only if desired.
 - **Dropbox Reference** registers an existing Dropbox location. Use **Restore To** to write a verified local copy at a new path.
 
 Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
+
+## Resolve a Two-way Sync conflict
+
+In **Managed Storage**, select the item marked **Conflict**. Find the affected path in the item details and open **Resolve**.
+
+- For conflicting files, **Use Local** or **Use Dropbox** keeps the chosen version at the original path in both locations. When both files exist, **Keep Both** syncs the local version at the original path and leaves the recorded Dropbox version in Recovery. Use **More → Browse Recovery…** to find it.
+- For conflicts involving a folder, first make the affected path match in your original location and the Dropbox copy. Copy or merge the files you want to keep, then choose **Resolve → Resolved Manually** if the conflict is still listed. DropBoxMate checks the files and folders covered by the item’s rules before clearing the conflict.
+
+Review the operation, then choose **Queue Operation** and check the result in **Activity**. If manual resolution fails because the two locations still differ, finish matching them, then open the failed operation and choose **Retry Job**.
 
 ## Use DropBoxMate from Finder
 

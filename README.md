@@ -24,7 +24,7 @@
 | Policy | When to use it |
 | :-- | :-- |
 | **Backup** | Keep working from the original folder while DropBoxMate copies updates to Dropbox. Choose how backups handle deleted files. |
-| **Two-way Sync** | Work from either location. When copies change independently, review the conflict and decide what to keep. |
+| **Two-way Sync** | Work from either location. When copies change independently, [review the conflict](docs/USING-DROPBOXMATE.md#resolve-a-two-way-sync-conflict) and decide what to keep. |
 | **Linked Storage** | Move files into managed storage while keeping their original path usable. |
 | **Cloud Archive** | File away finished work and reclaim local space after confirming Dropbox has uploaded the verified copy. |
 | **Dropbox Reference** | Register a file or folder already in Dropbox so you can restore a verified local copy when you need it. |
