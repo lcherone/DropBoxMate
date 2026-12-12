@@ -258,6 +258,46 @@ def main():
             assert changed["paths"] == [] and changed["skipped"] == 2
 
             assert legacy.is_dir() and clean_dest.is_dir()
+            if args.local_fixture:
+                item["exclusions"] = ["target"]
+                call(state_a, "update_item", item=item)
+                linked_source = directory("cleanup-linked-destination")
+                (linked_source / "target").mkdir()
+                put(linked_source / "target/only", "must stay outside the managed root")
+                linked_id = add("cleanup-linked-destination", "backup", linked_source)
+                job(linked_id)
+                linked_item = next(row["item"] for row in call(state_a, "list") if row["item"]["id"] == linked_id)
+                linked_item["exclusions"] = ["target"]
+                call(state_a, "update_item", item=linked_item)
+                planned = call(state_a, "plan_cleanup")
+                assert planned["groups"]["excluded_backup"]["count"] == 2
+                managed = root / "Managed"
+                linked = managed / "cleanup-linked-destination"
+                parked = local / "parked-cleanup-copy"
+                linked.rename(parked)
+                linked.symlink_to(parked, target_is_directory=True)
+                batch = call(state_a, "cleanup_batch", token=planned["token"], categories=["excluded_backup"], after=0)
+                assert batch["paths"] == [str(clean_dest)] and batch["skipped"] == batch["skipped_backups"] == 1
+                after_link = call(state_a, "plan_cleanup")
+                assert after_link["groups"]["excluded_backup"]["count"] == after_link["skipped_backups"] == 1
+                preview = call(state_a, "cleanup_preview", token=after_link["token"],
+                               category="excluded_backup", after=0)
+                assert preview["paths"] == [str(clean_dest)]
+                assert (parked / "target/only").read_text() == "must stay outside the managed root"
+                moved_managed = managed.with_name("moved-managed")
+                managed.rename(moved_managed)
+                try:
+                    managed.symlink_to(moved_managed, target_is_directory=True)
+                    assert "Symbolic link" in call(state_a, "plan_cleanup", ok=False)
+                    assert "Symbolic link" in call(
+                        state_a, "cleanup_batch", ok=False, token=after_link["token"],
+                        categories=["excluded_backup"], after=0)
+                finally:
+                    if managed.is_symlink():
+                        managed.unlink()
+                    moved_managed.rename(managed)
+                    linked.unlink()
+                    parked.rename(linked)
             assert call(state_a, "compact_database")["unused_bytes"] == 0
             assert call(state_a, "job_details", job=first_job["id"])
             print("PASS cleanup inventory, legacy copies, excluded backup validation and database compaction", flush=True)

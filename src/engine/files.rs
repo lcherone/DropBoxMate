@@ -62,6 +62,19 @@ pub fn path_with_disk_spelling(path: &Path) -> Option<(PathBuf, bool)> {
     None
 }
 
+/// Identify the alias rejected while checking an operation path.
+#[derive(Debug)]
+pub(super) struct SymbolicLink(pub PathBuf);
+
+impl std::fmt::Display for SymbolicLink {
+    /// Name the component that prevented the path from being used.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Symbolic link: {}", self.0.display())
+    }
+}
+
+impl std::error::Error for SymbolicLink {}
+
 /// Resolve a path lexically and reject aliases along every existing component.
 pub fn checked(path: &Path) -> Result<PathBuf> {
     ensure!(
@@ -78,7 +91,8 @@ pub fn checked(path: &Path) -> Result<PathBuf> {
             _ => bail!("Invalid path: {}", path.display()),
         }
         match fs::symlink_metadata(&current) {
-            Ok(meta) => ensure!(!meta.is_symlink(), "Symbolic link: {}", current.display()),
+            Ok(meta) if meta.is_symlink() => return Err(SymbolicLink(current).into()),
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }

@@ -1,6 +1,6 @@
 //! Recovery inventory and local database maintenance.
 
-use super::{Conflict, Engine, Mode, files};
+use super::{Conflict, Engine, Managed, Mode, files};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
@@ -16,6 +16,13 @@ use uuid::Uuid;
 const TRASH_CATEGORIES: [&str; 3] = ["excluded_backup", "excluded_recovery", "untracked"];
 const PREVIEW_PAGE_SIZE: usize = 64;
 
+/// Coverage of candidates that could not be inspected in a Cleanup scan.
+#[derive(Default)]
+struct CleanupCoverage {
+    skipped_offline: bool,
+    skipped_backups: usize,
+}
+
 impl Engine {
     /// Return the existing history folder for Finder without creating or enumerating it.
     pub(super) fn existing_recovery_folder(&self, id: &str) -> Result<Value> {
@@ -29,13 +36,14 @@ impl Engine {
     /// Return individual entries for existing clients.
     pub(super) fn scan_cleanup(&self, include_excluded: bool) -> Result<Value> {
         let mut versions = Vec::new();
-        let skipped_offline = self.visit_cleanup(include_excluded, true, |entry| {
+        let coverage = self.visit_cleanup(include_excluded, true, |entry| {
             versions.push(entry);
             Ok(())
         })?;
         versions.sort_by_key(|version| std::cmp::Reverse(version["modified"].as_i64()));
         Ok(
-            json!({"versions": versions, "skipped_offline": skipped_offline,
+            json!({"versions": versions, "skipped_offline": coverage.skipped_offline,
+                  "skipped_backups": coverage.skipped_backups,
                   "database": self.cleanup_database_size()?}),
         )
     }
@@ -55,7 +63,7 @@ impl Engine {
         let token = Uuid::new_v4().to_string();
         transaction.execute("INSERT INTO cleanup_plan VALUES (?1)", [&token])?;
         let mut groups = BTreeMap::<&str, CleanupGroup>::new();
-        let skipped_offline = {
+        let coverage = {
             let mut save = transaction
                 .prepare("INSERT INTO cleanup_entries(category,path,identity) VALUES (?1,?2,?3)")?;
             self.visit_cleanup(true, false, |entry| {
@@ -88,7 +96,8 @@ impl Engine {
         };
         transaction.commit()?;
         Ok(
-            json!({"token": token, "preview_available": true, "groups": groups, "skipped_offline": skipped_offline,
+            json!({"token": token, "preview_available": true, "groups": groups,
+                  "skipped_offline": coverage.skipped_offline, "skipped_backups": coverage.skipped_backups,
                   "database": self.cleanup_database_size()?}),
         )
     }
@@ -157,10 +166,17 @@ impl Engine {
         let mut next = after;
         let mut skipped = 0;
         let mut count = 0;
-        let rules = self.cleanup_backup_rules()?;
         let root = self.cleanup_root()?;
         let conflicts = self.cleanup_conflicts()?;
         let items = self.items()?;
+        let (rules, skipped_backups) = if categories
+            .iter()
+            .any(|category| category == "excluded_backup")
+        {
+            self.cleanup_backup_rules(&items)?
+        } else {
+            (Vec::new(), 0)
+        };
         let mut recovery_sources = self
             .db
             .prepare("SELECT source FROM recovery_sources WHERE version=?1")?;
@@ -218,7 +234,10 @@ impl Engine {
                 Err(_) => skipped += 1,
             }
         }
-        Ok(json!({"paths": paths, "skipped": skipped, "next": next, "done": count < 128}))
+        Ok(
+            json!({"paths": paths, "skipped": skipped, "skipped_backups": skipped_backups,
+                   "next": next, "done": count < 128}),
+        )
     }
 
     /// Visit Recovery and excluded backup entries without retaining each result in memory.
@@ -227,8 +246,8 @@ impl Engine {
         include_excluded: bool,
         include_names: bool,
         mut visit: impl FnMut(Value) -> Result<()>,
-    ) -> Result<bool> {
-        let mut skipped_offline = false;
+    ) -> Result<CleanupCoverage> {
+        let mut coverage = CleanupCoverage::default();
         if self.get::<super::Environment>("environment")?.is_some() {
             let root = self.cleanup_root()?;
             let items = self.items()?;
@@ -236,7 +255,7 @@ impl Engine {
             let mut query = self
                 .db
                 .prepare("SELECT source FROM recovery_sources WHERE version=?1")?;
-            for item in directories(&root, &mut skipped_offline)? {
+            for item in directories(&root, &mut coverage.skipped_offline)? {
                 let item = item?;
                 let managed = items
                     .iter()
@@ -244,7 +263,7 @@ impl Engine {
                 let rules = managed
                     .map(|managed| Self::exclusions(&managed.item))
                     .transpose()?;
-                for version in directories(&item.path(), &mut skipped_offline)? {
+                for version in directories(&item.path(), &mut coverage.skipped_offline)? {
                     let version = version?;
                     let path = version.path();
                     let info = version.metadata()?;
@@ -279,10 +298,15 @@ impl Engine {
                 }
             }
             if include_excluded {
+                let managed_root = self.root()?.join("Managed");
                 for managed in items.iter().filter(|managed| {
                     managed.item.mode == Mode::Backup && !managed.item.exclusions.is_empty()
                 }) {
-                    let (_, destination) = self.paths(managed)?;
+                    let Some(destination) = self.cleanup_backup_path(managed, &managed_root)?
+                    else {
+                        coverage.skipped_backups += 1;
+                        continue;
+                    };
                     let Some(info) = existing_metadata(&destination)? else {
                         continue;
                     };
@@ -305,7 +329,7 @@ impl Engine {
                             return Ok(false);
                         }
                         if info.is_dir() && offline(info) {
-                            skipped_offline = true;
+                            coverage.skipped_offline = true;
                             return Ok(false);
                         }
                         Ok(true)
@@ -313,7 +337,7 @@ impl Engine {
                 }
             }
         }
-        Ok(skipped_offline)
+        Ok(coverage)
     }
 
     /// Record the original relative path for newly preserved backup copies.
@@ -356,21 +380,55 @@ impl Engine {
                 "Resolve the conflict before removing its Recovery copy."
             );
         } else {
+            let (rules, _) = self.cleanup_backup_rules(&self.items()?)?;
             ensure!(
-                matches_backup_exclusion(&path, &self.cleanup_backup_rules()?),
+                matches_backup_exclusion(&path, &rules),
                 "This entry no longer matches an exclusion on a backup item."
             );
         }
         Ok(json!(path))
     }
 
+    /// Isolate individual linked backup destinations while preserving shared and I/O errors.
+    fn cleanup_backup_path(
+        &self,
+        managed: &Managed,
+        managed_root: &Path,
+    ) -> Result<Option<PathBuf>> {
+        match self.paths(managed) {
+            Ok((_, destination)) => Ok(Some(destination)),
+            Err(error)
+                if error
+                    .downcast_ref::<files::SymbolicLink>()
+                    .is_some_and(|link| {
+                        link.0 != managed_root && link.0.starts_with(managed_root)
+                    }) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Resolve the current destinations and rules for backups that can be cleaned up.
-    fn cleanup_backup_rules(&self) -> Result<Vec<(PathBuf, globset::GlobSet)>> {
-        self.items()?
+    fn cleanup_backup_rules(
+        &self,
+        items: &[Managed],
+    ) -> Result<(Vec<(PathBuf, globset::GlobSet)>, usize)> {
+        let managed_root = self.root()?.join("Managed");
+        let mut rules = Vec::new();
+        let mut skipped = 0;
+        for entry in items
             .iter()
             .filter(|entry| entry.item.mode == Mode::Backup && !entry.item.exclusions.is_empty())
-            .map(|entry| Ok((self.paths(entry)?.1, Self::exclusions(&entry.item)?)))
-            .collect()
+        {
+            if let Some(destination) = self.cleanup_backup_path(entry, &managed_root)? {
+                rules.push((destination, Self::exclusions(&entry.item)?));
+            } else {
+                skipped += 1;
+            }
+        }
+        Ok((rules, skipped))
     }
 
     /// Compact unused pages while no operation is using the database.
