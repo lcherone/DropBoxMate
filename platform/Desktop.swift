@@ -2225,7 +2225,7 @@ private struct CleanupPathSheet: View {
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(paths, id: \.self) { path in
+                    ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
                         Text(path)
                             .font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled)
