@@ -91,6 +91,8 @@ When an item already has work in progress or queued, **Save Changes** adds the e
 
 Activity explains when processing is paused. Use **Resume Queue** to release a manual pause. If processing is paused on battery, connect the Mac to power.
 
+Press **Command–F** in Managed Storage or Activity to jump to the search field.
+
 ## Restore a local copy
 
 1. In **Managed Storage**, select an item with a Dropbox copy and choose **Restore To…**.

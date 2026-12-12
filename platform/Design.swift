@@ -289,6 +289,66 @@ struct WorkspaceNavigationButton: View {
     }
 }
 
+/// Allows the active workspace's search field to receive the Find command.
+private struct WorkspaceFindKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
+extension FocusedValues {
+    fileprivate var workspaceFind: (() -> Void)? {
+        get { self[WorkspaceFindKey.self] }
+        set { self[WorkspaceFindKey.self] = newValue }
+    }
+}
+
+/// Exposes Find when the current workspace has a search field.
+struct WorkspaceSearchCommands: Commands {
+    @FocusedValue(\.workspaceFind) private var find
+
+    var body: some Commands {
+        CommandGroup(after: .textEditing) {
+            Button("Find…") { find?() }
+                .keyboardShortcut("f")
+                .disabled(find == nil)
+        }
+    }
+}
+
+/// A workspace search field with consistent focus and a keyboard-accessible clear action.
+struct WorkspaceSearchField: View {
+    let title: String
+    let prompt: String
+    @Binding var query: String
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField(title, text: $query, prompt: Text(prompt))
+                .textFieldStyle(.plain)
+                .accessibilityLabel(title)
+                .focused($focused)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    focused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 6)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(focused ? Brand.accent : Brand.border(scheme), lineWidth: focused ? 1.5 : 1)
+                .allowsHitTesting(false)
+        }
+        .focusedSceneValue(\.workspaceFind) { focused = true }
+    }
+}
+
 /// A visible next step when a page has no rows to show.
 struct PageMessage<Actions: View>: View {
     let title: String

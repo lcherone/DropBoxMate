@@ -917,18 +917,7 @@ struct DesktopView: View {
                 }
             } else {
                 HStack(spacing: 10) {
-                    HStack(spacing: 7) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                        TextField("Search managed storage", text: $search, prompt: Text("Search items"))
-                            .textFieldStyle(.plain)
-                        if !search.isEmpty {
-                            Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                                .buttonStyle(.plain).accessibilityLabel("Clear search")
-                        }
-                    }
-                    .padding(.horizontal, 9).padding(.vertical, 6)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-                    .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+                    WorkspaceSearchField(title: "Search managed storage", prompt: "Search items", query: $search)
                     Button { descending.toggle() } label: { Label("Name", systemImage: descending ? "arrow.down" : "arrow.up") }
                         .accessibilityLabel(descending ? "Sort by name, Z to A" : "Sort by name, A to Z")
                         .help(descending ? "Sort A to Z" : "Sort Z to A")
@@ -2146,17 +2135,7 @@ private struct ActivityWorkspace: View {
     /// Keep selection and filter controls available when active filters hide all operations.
     private func toolbar(_ rows: [ActivityEntry]) -> some View {
         HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("Search activity", text: $search).textFieldStyle(.plain)
-                if !search.isEmpty {
-                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                        .buttonStyle(.plain).accessibilityLabel("Clear activity search")
-                }
-            }
-            .padding(.horizontal, 9).padding(.vertical, 6)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+            WorkspaceSearchField(title: "Search activity", prompt: "Search activity", query: $search)
             Picker("Status", selection: $status) {
                 Text("All statuses").tag("All statuses")
                 ForEach(["Queued", "Running", "Paused", "Completed", "Failed", "Recovery Required", "Cancelling", "Cancelled"], id: \.self) {
@@ -3711,6 +3690,7 @@ struct DropBoxMateApp: App {
             .defaultSize(width: 1050, height: 670)
             .windowStyle(.titleBar)
             .commands {
+                WorkspaceSearchCommands()
                 CommandGroup(replacing: .appSettings) {
                     Button("Settings…") {
                         NotificationCenter.default.post(name: .openDropBoxMateSettings, object: nil)
