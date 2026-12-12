@@ -1230,8 +1230,12 @@ impl Engine {
                 let reused = if let Some((original, _)) = alias {
                     files::checked(original)?;
                     files::checked(&to)?;
-                    if files::hash(original)? == *hash && files::hash(&from)? == *hash {
+                    let mut checkpoint = self.periodic_checkpoint();
+                    if files::hash_with_checkpoint(original, &mut checkpoint)? == *hash
+                        && files::hash_with_checkpoint(&from, &mut checkpoint)? == *hash
+                    {
                         fs::create_dir_all(to.parent().context("No destination parent")?)?;
+                        self.checkpoint()?;
                         fs::hard_link(original, &to).is_ok()
                     } else {
                         false
