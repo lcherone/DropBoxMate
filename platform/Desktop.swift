@@ -585,11 +585,15 @@ private struct OperationReviewSheet: View {
     let cancel: () -> Void
     @Environment(\.colorScheme) private var scheme
 
+    @State private var uploadConfirmed = false
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    FormHeading(title: "Review Storage Operation", symbol: "checklist", subtitle: review.effects)
+                VStack(alignment: .leading, spacing: 15) {
+                    FormHeading(title: review.confirmsUpload ? "Release Local Original" : "Review Storage Operation",
+                                symbol: review.confirmsUpload ? "archivebox" : "checklist",
+                                subtitle: review.effects)
                     Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
                         if let path = review.localPath { row(review.localLabel, path, isPath: true) }
                         if let path = review.dropboxPath {
@@ -599,28 +603,30 @@ private struct OperationReviewSheet: View {
                         if let size = review.estimatedSize { row("Estimated size", size, isPath: false) }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 4)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
-                    .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
-                    if review.confirmsUpload {
-                        Label("Confirm that Dropbox shows the upload has completed.", systemImage: "exclamationmark.triangle")
-                            .font(.callout).foregroundStyle(Brand.warning)
-                    }
+                    .background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 10))
                     if let blockedMessage {
                         Label(blockedMessage, systemImage: "exclamationmark.icloud")
-                            .font(.callout).foregroundStyle(.secondary)
+                            .font(.callout).foregroundStyle(Brand.warning)
                     }
                 }.padding(24)
+            }
+            if review.confirmsUpload {
+                Toggle("Dropbox shows the upload is complete", isOn: $uploadConfirmed)
+                    .toggleStyle(.checkbox)
+                    .padding(.horizontal, 24).padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             FormFooter {
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Queue Operation", action: review.queue)
-                    .buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
-                    .disabled(blockedMessage != nil)
+                Button(review.confirmsUpload ? "Release Original" : "Queue Operation", action: review.queue)
+                    .buttonStyle(BrandPrimaryButton())
+                    .keyboardShortcut(review.confirmsUpload ? nil : .defaultAction)
+                    .disabled(blockedMessage != nil || (review.confirmsUpload && !uploadConfirmed))
             }
         }
-        .frame(width: 590, height: 345)
-        .background(Brand.canvas(scheme))
+        .frame(width: 590, height: review.confirmsUpload ? 324 : 298)
+        .background(Color(nsColor: .textBackgroundColor))
     }
 
     /// Align the label and keep the full value selectable as it wraps.
@@ -637,7 +643,6 @@ private struct OperationReviewSheet: View {
     }
 }
 
-/// Native navigation, item details, activity and first-run recovery.
 /// Presents the next setup action in the Managed Storage workspace.
 private struct StorageWelcome<Actions: View, Detail: View>: View {
     let title: String
@@ -676,6 +681,7 @@ private struct StorageWelcome<Actions: View, Detail: View>: View {
     }
 }
 
+/// Native navigation, item details, activity and first-run recovery.
 struct DesktopView: View {
     @EnvironmentObject private var desktop: DesktopDelegate
     @StateObject var model = StorageModel()
@@ -3361,23 +3367,31 @@ struct SetupView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 19) {
-                    FormHeading(
-                        title: value.preview ? "Review Storage Policy" : value.editing ? "Edit Storage Policy" : "Add Managed Item",
-                        symbol: value.preview ? "checklist" : "folder.badge.plus",
-                        subtitle: value.preview ? "" : "Choose what DropBoxMate should do with this item."
-                    )
-                    if !value.path.isEmpty {
-                        Label(value.path, systemImage: "folder")
-                            .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-                            .lineLimit(2).textSelection(.enabled)
-                    }
-                    if value.preview { review } else { fields }
-                    if let failure {
-                        Label(failure, systemImage: "exclamationmark.circle.fill")
-                            .foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 16) {
+                    if value.preview {
+                        FormHeading(title: "Review \(names[value.mode] ?? "Storage Policy")",
+                                    symbol: policySymbol, subtitle: effect)
+                        review
+                    } else {
+                        FormHeading(title: value.editing ? "Edit Storage Policy" : "Add Managed Item",
+                                    symbol: value.editing ? "slider.horizontal.3" : "folder.badge.plus",
+                                    subtitle: value.editing ? "" : "Choose how this item is stored in Dropbox.")
+                        if !value.path.isEmpty {
+                            Label(value.path, systemImage: "folder")
+                                .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                                .help(value.path)
+                        }
+                        fields
                     }
                 }.padding(24)
+            }.id(value.preview)
+            if let failure {
+                Label(failure, systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(Brand.warning).font(.callout).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24).padding(.vertical, 10)
             }
             FormFooter {
                 Button(value.preview ? "Back" : "Cancel") {
@@ -3400,8 +3414,8 @@ struct SetupView: View {
                 }.buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
                     .disabled(!valid || saving)
             }
-        }.frame(width: 590, height: value.preview ? 500 : (value.advanced ? 580 : 492))
-            .background(Brand.canvas(scheme)).interactiveDismissDisabled(saving)
+        }.frame(width: 590, height: value.preview ? 420 : (value.advanced ? 580 : 492))
+            .background(Color(nsColor: .textBackgroundColor)).interactiveDismissDisabled(saving)
     }
 
     private var fields: some View {
@@ -3419,7 +3433,7 @@ struct SetupView: View {
             }
             if let exclusionIssue {
                 Label(exclusionIssue, systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.callout).foregroundStyle(Brand.warning).fixedSize(horizontal: false, vertical: true)
             }
             HStack(alignment: .top, spacing: 12) {
                 LabelledField(title: "Name", placeholder: "Design files", text: $value.name, issue: nameIssue)
@@ -3509,6 +3523,7 @@ struct SetupView: View {
         let selected = value.mode == policy
         return Button {
             value.mode = policy
+            if exclusionIssue != nil { value.advanced = true }
         } label: {
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: storagePolicySymbols[policy] ?? "folder").frame(width: 18).foregroundStyle(Brand.accent)
@@ -3527,13 +3542,12 @@ struct SetupView: View {
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
+    /// Summarize the exact source, destination, and rules that will be saved.
     private var review: some View {
-        var fields = [
-            ("Name", value.name),
-            ("Policy", names[value.mode] ?? value.mode),
-            ("Dropbox destination", value.destination),
-            ("Schedule", scheduleSummary)
-        ]
+        var fields = [("Name", value.name)]
+        if !value.path.isEmpty { fields.append(("Local source", value.path)) }
+        fields.append(("Dropbox destination", value.destination))
+        fields.append(("Schedule", scheduleSummary))
         if timedSchedules.contains(value.schedule) {
             fields.append(("Catch up", value.catchUp ? "On" : "Off"))
         }
@@ -3541,35 +3555,23 @@ struct SetupView: View {
             fields.append(("Deleted files", deletionRules[value.deletion] ?? value.deletion))
             if value.deletion == "retain" { fields.append(("Retention", "\(value.retentionDays) days")) }
         }
-        if !value.exclusions.isEmpty { fields.append(("Exclusions", value.exclusions)) }
+        if !value.exclusionPatterns.isEmpty { fields.append(("Exclusions", value.exclusions)) }
         fields.append(("Notifications", value.notifications ? "On" : "Off"))
 
-        return VStack(alignment: .leading, spacing: 0) {
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
-                ForEach(fields.indices, id: \.self) { index in
-                    GridRow {
-                        Text(fields[index].0)
-                            .font(.subheadline.weight(.semibold))
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text(fields[index].1)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.vertical, 10)
-                    Divider().gridCellUnsizedAxes(.horizontal)
-                }
+        return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 0) {
+            ForEach(fields.indices, id: \.self) { index in
+                GridRow {
+                    Text(fields[index].0).font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                    Text(fields[index].1).font(.callout).foregroundStyle(.secondary)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(.vertical, 8)
+                if index < fields.count - 1 { Divider().gridCellUnsizedAxes(.horizontal) }
             }
-            Label(effect, systemImage: policySymbol)
-                .font(.callout)
-                .foregroundStyle(Brand.accent)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 12)
-        }.padding(.horizontal, 16).padding(.vertical, 8)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
-            .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Brand.border(scheme)) }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 10))
     }
 
 }
