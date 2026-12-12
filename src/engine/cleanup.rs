@@ -6,8 +6,9 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
+    ops::Bound::{Included, Unbounded},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
@@ -240,8 +241,7 @@ impl Engine {
                 } else {
                     let relative = checked.strip_prefix(&root)?;
                     ensure!(
-                        valid_recovery(relative)
-                            && !conflicts.iter().any(|entry| entry.starts_with(&checked)),
+                        valid_recovery(relative) && !has_conflict_copy(&conflicts, &checked),
                         "The Recovery copy is no longer eligible."
                     );
                     let source: Option<String> = recovery_sources
@@ -331,7 +331,7 @@ impl Engine {
                         "item": managed.map(|managed| &managed.item.name),
                         "source": source, "excluded": excluded, "names": names,
                         "local_bytes": inventory.bytes, "incomplete": inventory.incomplete,
-                        "protected": conflicts.iter().any(|conflict| conflict.starts_with(&path))
+                        "protected": has_conflict_copy(&conflicts, &path)
                     }))?;
                 }
             }
@@ -411,10 +411,7 @@ impl Engine {
                 "Select an individual Recovery version."
             );
             ensure!(
-                !self
-                    .cleanup_conflicts()?
-                    .iter()
-                    .any(|entry| entry.starts_with(&path)),
+                !has_conflict_copy(&self.cleanup_conflicts()?, &path),
                 "Resolve the conflict before removing its Recovery copy."
             );
         } else {
@@ -503,7 +500,7 @@ impl Engine {
     }
 
     /// Read copies referenced by unresolved local conflicts.
-    fn cleanup_conflicts(&self) -> Result<Vec<PathBuf>> {
+    fn cleanup_conflicts(&self) -> Result<BTreeSet<PathBuf>> {
         let mut query = self.db.prepare("SELECT data FROM conflicts")?;
         query
             .query_map([], |row| row.get::<_, String>(0))?
@@ -529,6 +526,14 @@ impl Engine {
             "unused_bytes": page_size * unused
         }))
     }
+}
+
+/// Find a protected path at or below the version without scanning other versions.
+fn has_conflict_copy(conflicts: &BTreeSet<PathBuf>, version: &Path) -> bool {
+    conflicts
+        .range::<Path, _>((Included(version), Unbounded))
+        .next()
+        .is_some_and(|entry| entry.starts_with(version))
 }
 
 /// Totals for a single cleanup category.
@@ -688,6 +693,23 @@ fn existing_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 mod tests {
     use super::super::Environment;
     use super::*;
+
+    /// Only a protected copy in the selected version can keep that version out of Cleanup.
+    #[test]
+    fn conflict_lookup_matches_path_components() {
+        let conflicts = BTreeSet::from([
+            PathBuf::from("/Recovery/item/a-history/file.txt"),
+            PathBuf::from("/Recovery/item/a/deep/file.txt"),
+            PathBuf::from("/Recovery/item/b"),
+        ]);
+        assert!(has_conflict_copy(&conflicts, Path::new("/Recovery/item/a")));
+        assert!(has_conflict_copy(&conflicts, Path::new("/Recovery/item/b")));
+        assert!(!has_conflict_copy(&conflicts, Path::new("/Recovery/item/a-h")));
+        assert!(!has_conflict_copy(
+            &conflicts,
+            Path::new("/Recovery/item/b/deep")
+        ));
+    }
     use std::os::unix::fs::symlink;
 
     /// An ambiguous review remains unusable after the timestamp interval passes.
