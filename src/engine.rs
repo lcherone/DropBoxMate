@@ -3066,8 +3066,11 @@ impl Engine {
                         path.strip_prefix(source)
                             .ok()
                             .filter(|relative| {
+                                // A reported rename to an excluded name can hide a managed deletion.
+                                let ambiguous_rename = structural_changes.contains(*path)
+                                    && files::excluded_path(relative, &exclusions);
                                 !relative.as_os_str().is_empty()
-                                    && !structural_changes.contains(*path)
+                                    && !ambiguous_rename
                                     && path.is_file()
                             })
                             .map(Path::to_path_buf)
@@ -4340,6 +4343,79 @@ mod tests {
                 engine.claim()?.is_some(),
                 "Root coverage requires a full scan"
             );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Keep a single included replacement incremental and check ambiguous excluded renames.
+    #[test]
+    fn watched_backup_keeps_atomic_saves_incremental() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = fixture.join("source");
+            let destination = dropbox.join("namespace/Managed/backup");
+            fs::create_dir_all(&source)?;
+            fs::create_dir_all(&destination)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"backup", "name":"Backup", "source":source, "destination":"backup",
+                    "mode":"backup", "schedule":{"kind":"continuous"},
+                    "exclusions":["*.scratch"]
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            engine.save(&managed)?;
+            let included = source.join("report.txt");
+            fs::write(&included, b"original")?;
+            engine.backup(&managed, &source, &destination)?;
+
+            let staged = source.join("save-in-progress.scratch");
+            fs::write(&staged, b"replacement")?;
+            fs::rename(staged, &included)?;
+            engine.changed(
+                std::slice::from_ref(&included),
+                &BTreeSet::from([included.clone()]),
+            )?;
+            let job = engine
+                .claim()?
+                .context("An atomic save must queue a backup")?;
+            assert!(matches!(
+                serde_json::from_str(&job.action)?,
+                Action::Incremental { .. }
+            ));
+            engine.execute(job)?;
+            assert_eq!(fs::read(destination.join("report.txt"))?, b"replacement");
+
+            let excluded = source.join("report.scratch");
+            fs::rename(included, &excluded)?;
+            engine.changed(
+                std::slice::from_ref(&excluded),
+                &BTreeSet::from([excluded.clone()]),
+            )?;
+            let job = engine
+                .claim()?
+                .context("An ambiguous rename needs a full scan")?;
+            assert!(matches!(
+                serde_json::from_str(&job.action)?,
+                Action::Reconcile
+            ));
             Ok(())
         })();
         drop(engine);
