@@ -333,7 +333,12 @@ pub fn free_bytes(path: &Path) -> Result<u64> {
         .ancestors()
         .find(|path| path.exists())
         .context("Storage volume is unavailable")?;
-    let name = CString::new(ancestor.as_os_str().as_bytes())?;
+    volume_free_bytes(ancestor)
+}
+
+/// Read the available bytes on an existing path's volume without checking any parent.
+pub(super) fn volume_free_bytes(path: &Path) -> Result<u64> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
     let mut output = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // The path is NUL-terminated and statvfs initializes the result on success.
     if unsafe { libc::statvfs(name.as_ptr(), output.as_mut_ptr()) } != 0 {

@@ -3580,6 +3580,13 @@ impl Engine {
             Request::RecoveryFolder { id } => self.existing_recovery_folder(&id),
             Request::Status => {
                 let env = self.get::<Environment>("environment")?;
+                let dropbox_folder = env
+                    .as_ref()
+                    .and_then(|environment| files::checked(&environment.dropbox).ok())
+                    .filter(|path| path.is_dir());
+                let dropbox_free_bytes = dropbox_folder
+                    .as_deref()
+                    .and_then(|path| files::volume_free_bytes(path).ok());
                 let manifest = env
                     .as_ref()
                     .and_then(|_| self.read_manifest().ok().flatten());
@@ -3593,7 +3600,8 @@ impl Engine {
                     "device":self.device,"environment":env,
                     "discovered":crate::storage::Provider::Dropbox.discover(),"free_bytes":files::free_bytes(&self.state).ok(),"paused":self.get::<bool>("paused")?.unwrap_or(false),
                     "portable_configuration":manifest.is_some(), "recovery_folders":true,
-                    "dropbox_available":env.as_ref().map(|environment| environment.dropbox.is_dir()),
+                    "dropbox_available":env.as_ref().map(|_| dropbox_folder.is_some()),
+                    "dropbox_free_bytes":dropbox_free_bytes,
                     "preferences":self.preferences()?, "battery_paused":self.battery_pause()?,
                     "configuration_changed":!divergent.is_empty() || manifest.as_ref().map(|value| &value.revision) != portable.as_ref(),
                     "divergent_revisions":divergent,
@@ -3867,6 +3875,43 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Report the Dropbox volume only while its configured folder remains available.
+    #[test]
+    fn status_reports_available_dropbox_volume_space() -> Result<()> {
+        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let status = engine.request(Request::Status)?;
+            assert_eq!(status.get("dropbox_free_bytes"), Some(&Value::Null));
+            assert!(status["free_bytes"].is_u64());
+
+            let dropbox = fixture.join("dropbox");
+            fs::create_dir(&dropbox)?;
+            let status = engine.request(Request::Configure {
+                dropbox: dropbox.clone(),
+                namespace: "DropBoxMate".into(),
+            })?;
+            assert!(status["dropbox_free_bytes"].is_u64());
+            let dashboard = engine.request(Request::Dashboard { selected: None })?;
+            assert!(dashboard["status"]["dropbox_free_bytes"].is_u64());
+
+            let detached = fixture.join("detached");
+            fs::rename(&dropbox, &detached)?;
+            let status = engine.request(Request::Status)?;
+            assert_eq!(status.get("dropbox_free_bytes"), Some(&Value::Null));
+            assert!(status["free_bytes"].is_u64());
+
+            symlink(&detached, &dropbox)?;
+            let status = engine.request(Request::Status)?;
+            assert_eq!(status.get("dropbox_free_bytes"), Some(&Value::Null));
+            assert_eq!(status["dropbox_available"], false);
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
 
     /// Respect aliases of existing directories and retain safe fallbacks for other paths.
     #[test]
