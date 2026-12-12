@@ -290,15 +290,21 @@ fn main() -> Result<()> {
                 eprintln!("{error:#}");
             }
             if let Ok(item_roots) = engine.watch_roots() {
-                let mut paths = BTreeSet::new();
+                let mut paths = BTreeMap::new();
                 let mut currently_unavailable = BTreeSet::new();
                 for (id, roots) in item_roots {
                     if let Some(roots) = roots {
-                        // Watches were absent while this path was invalid, so reconcile the gap.
                         if unavailable_items.contains(&id) {
-                            events.extend(roots.iter().cloned());
+                            events.extend(
+                                roots.source.iter().chain(&roots.sync_destination).cloned(),
+                            );
                         }
-                        paths.extend(roots);
+                        if let Some(source) = roots.source {
+                            paths.insert(source, true);
+                        }
+                        if let Some(destination) = roots.sync_destination {
+                            paths.entry(destination).or_insert(false);
+                        }
                     } else {
                         currently_unavailable.insert(id);
                     }
@@ -326,7 +332,7 @@ fn main() -> Result<()> {
                 let mut roots = BTreeMap::new();
                 let paths = paths
                     .into_iter()
-                    .filter_map(|path| {
+                    .filter_map(|(path, is_source)| {
                         let metadata = path.metadata().ok();
                         let present = metadata.is_some();
                         let (watch, root) = if metadata.as_ref().is_some_and(|entry| entry.is_dir())
@@ -340,7 +346,7 @@ fn main() -> Result<()> {
                         if let Some(root) = root {
                             roots.insert(watch.clone(), (root.dev(), root.ino()));
                         }
-                        Some((path, (watch, present)))
+                        Some((path, (watch, present, is_source)))
                     })
                     .collect::<BTreeMap<_, _>>();
                 // A replacement directory can appear at the same path between polls.
@@ -350,9 +356,10 @@ fn main() -> Result<()> {
                     eprintln!("Could not refresh filesystem watches: {error}");
                 }
                 watch_coverage.retain(|path, _| paths.contains_key(path));
-                for (path, (watch, present)) in paths {
-                    // A sync destination may not exist until its first reconciliation.
-                    if !present && !watch_coverage.contains_key(&path) {
+                for (path, (watch, present, is_source)) in paths {
+                    // Remember an absent source on startup, including when its parent volume is missing.
+                    // A new sync destination can wait for the first reconciliation to create it.
+                    if !present && !is_source && !watch_coverage.contains_key(&path) {
                         continue;
                     }
                     let covered = watched

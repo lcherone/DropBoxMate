@@ -154,6 +154,12 @@ pub struct Work {
     action: String,
 }
 
+/// Source and Dropbox paths to monitor for a continuous item.
+pub struct ItemWatchPaths {
+    pub source: Option<PathBuf>,
+    pub sync_destination: Option<PathBuf>,
+}
+
 /// Recently verified file pairs produced by one completed sync.
 struct SyncEchoes {
     recorded: Instant,
@@ -3157,7 +3163,7 @@ impl Engine {
     }
 
     /// Return each continuous item's watch roots, with unavailable paths marked by item.
-    pub fn watch_roots(&self) -> Result<BTreeMap<String, Option<BTreeSet<PathBuf>>>> {
+    pub fn watch_roots(&self) -> Result<BTreeMap<String, Option<ItemWatchPaths>>> {
         let mut monitored = self
             .items()?
             .into_iter()
@@ -3169,11 +3175,10 @@ impl Engine {
         Ok(monitored
             .map(|managed| {
                 let roots = self.paths(&managed).ok().map(|(source, destination)| {
-                    let mut roots = BTreeSet::from_iter(source);
-                    if managed.item.mode == Mode::Sync {
-                        roots.insert(destination);
+                    ItemWatchPaths {
+                        source,
+                        sync_destination: (managed.item.mode == Mode::Sync).then_some(destination),
                     }
-                    roots
                 });
                 (managed.item.id, roots)
             })
@@ -4322,14 +4327,12 @@ mod tests {
             }
             std::os::unix::fs::symlink(managed.join("replacement"), managed.join("broken"))?;
             let roots = engine.watch_roots()?;
-            assert_eq!(roots["broken"], None);
-            assert_eq!(
-                roots["healthy"],
-                Some(BTreeSet::from([
-                    fixture.join("healthy"),
-                    managed.join("healthy"),
-                ]))
-            );
+            assert!(roots["broken"].is_none());
+            let healthy = roots["healthy"]
+                .as_ref()
+                .context("Missing healthy watch paths")?;
+            assert_eq!(healthy.source, Some(fixture.join("healthy")));
+            assert_eq!(healthy.sync_destination, Some(managed.join("healthy")));
             Ok(())
         })();
         drop(engine);
@@ -4879,10 +4882,11 @@ mod tests {
             engine.schedule(now(), true)?;
             engine.changed(std::slice::from_ref(&source), &BTreeSet::new())?;
             assert!(engine.claim()?.is_none());
-            assert_eq!(
-                engine.watch_roots()?["archive"],
-                Some(BTreeSet::from([source.clone()]))
-            );
+            let roots = engine.watch_roots()?;
+            let archive_paths = roots["archive"]
+                .as_ref()
+                .context("Missing archive watch paths")?;
+            assert_eq!(archive_paths.source.as_deref(), Some(source.as_path()));
 
             fs::write(&source, b"restored local contents")?;
             assert_eq!(engine.listing()?[0]["status"]["archive_released"], false);

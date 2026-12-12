@@ -1093,7 +1093,9 @@ def main():
             wait(lambda: (root / "Managed/watch/change").read_text() == "edited while volume was absent",
                  "restored continuous watch did not catch up")
             temporary_dropbox = directory("temporary-provider")
-            provider_source = directory("provider-watch")
+            provider_volume = directory("provider-volume")
+            provider_source = provider_volume / "provider-watch"
+            provider_source.mkdir()
             put(provider_source / "file", "before provider outage")
             provider_state = local / "provider"
             provider_service = start(provider_state)
@@ -1157,6 +1159,20 @@ def main():
                 detached_provider.rename(temporary_dropbox)
             wait(lambda: provider_copy.read_text() == "edited before Dropbox was ready at startup",
                  "Backup never caught up after an unavailable Dropbox startup")
+            latest_job = max(row["id"] for row in call(provider_state, "jobs"))
+            provider_service.terminate()
+            provider_service.wait(timeout=5)
+            detached_source_volume = provider_volume.rename(local / "detached-provider-volume")
+            try:
+                put(detached_source_volume / "provider-watch/file", "edited before the source volume returned")
+                provider_service = start(provider_state)
+                wait(lambda: any(row["item"] == provider_id and row["id"] > latest_job and row["state"] == "failed"
+                                 for row in call(provider_state, "jobs")), "startup Backup did not see the absent source")
+                time.sleep(2.5)
+            finally:
+                detached_source_volume.rename(provider_volume)
+            wait(lambda: provider_copy.read_text() == "edited before the source volume returned",
+                 "Backup never caught up after its source volume returned")
             swap_source = directory("swap-sync-source")
             put(swap_source / "file", "before replacement")
             call(provider_state, "add", review_first=False, item=dict(
