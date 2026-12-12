@@ -528,6 +528,53 @@ def main():
             assert second_reference.read_text() == "remapped"
             print("PASS cloud-confirmation guard, archive recovery, reference and unmanage", flush=True)
 
+            if os.geteuid() != 0:
+                for mode, remove_link in (("linked", True), ("linked", False), ("archive", False)):
+                    name = f"unmanage-{mode}-{'remove-link' if remove_link else 'restore'}"
+                    local_path = directory(name)
+                    put(local_path / "file", "verified copy")
+                    item_id = add(name, mode, local_path)
+                    job(item_id)
+                    if mode == "archive":
+                        job(item_id, "commit_archive", cloud_confirmed=True)
+                    copy = root / ("Archives" if mode == "archive" else "Managed") / name / "file"
+                    retained = local_path.with_name(f".dropboxmate-original-{item_id}")
+                    devices = root / ".dropboxmate/devices"
+                    previous = call(state_a, "inspect_configuration")
+                    devices.chmod(0o500)
+                    try:
+                        failed = job(item_id, "unmanage", "failed",
+                                     remove_link=remove_link, restore_original=not remove_link)
+                        assert "Retry Unmanage" in failed["error"] and "Permission denied" in failed["error"]
+                    finally:
+                        devices.chmod(0o700)
+                    assert call(state_a, "inspect_configuration") == previous
+                    assert any(row["item"]["id"] == item_id for row in call(state_a, "list"))
+                    if remove_link:
+                        assert not os.path.lexists(local_path)
+                    else:
+                        assert local_path.is_dir() and not local_path.is_symlink()
+                        assert (local_path / "file").read_text() == "verified copy"
+                        put(local_path / "file", "edited after restoration")
+                    first.terminate()
+                    first.wait(timeout=5)
+                    first = start(state_a)
+                    call(state_a, "retry", job=failed["id"])
+                    finished = wait(lambda: next((row for row in call(state_a, "jobs")
+                                                    if row["id"] == failed["id"] and row["attempts"] == 2
+                                                    and row["state"] in ("completed", "failed")), None),
+                                    "Interrupted Unmanage could not finish")
+                    assert finished["state"] == "completed", finished
+                    assert not any(row["item"]["id"] == item_id for row in call(state_a, "list"))
+                    assert copy.read_text() == "verified copy"
+                    if mode == "linked":
+                        assert (retained / "file").read_text() == "verified copy"
+                    if remove_link:
+                        assert not os.path.lexists(local_path)
+                    else:
+                        assert (local_path / "file").read_text() == "edited after restoration"
+                print("PASS durable Unmanage retry after configuration publication fails", flush=True)
+
             paced = []
             for number in range(2):
                 source = directory(f"paced-{number}")

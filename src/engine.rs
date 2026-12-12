@@ -100,6 +100,27 @@ impl Conflict {
     }
 }
 
+/// Identify the exact local entry published by an Unmanage operation.
+#[derive(Serialize, Deserialize)]
+struct UnmanagePathChange {
+    source: PathBuf,
+    destination: PathBuf,
+    published: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl UnmanagePathChange {
+    /// Check the publication without following the final entry if it is a link.
+    fn matches_published(&self) -> Result<bool> {
+        match fs::symlink_metadata(&self.published) {
+            Ok(metadata) => Ok(metadata.dev() == self.device && metadata.ino() == self.inode),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 type Inventory = BTreeMap<PathBuf, String>;
 
 const DEFAULT_RETENTION_SECONDS: u64 = 30 * 86_400;
@@ -211,6 +232,7 @@ impl Engine {
             CREATE TABLE IF NOT EXISTS item_stats (item TEXT PRIMARY KEY, logical_bytes INTEGER, files INTEGER);
             CREATE TABLE IF NOT EXISTS archive_release (item TEXT PRIMARY KEY, inventory TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS archive_state (item TEXT PRIMARY KEY, local_verified INTEGER, cloud_confirmed INTEGER);
+            CREATE TABLE IF NOT EXISTS unmanage_path (item TEXT PRIMARY KEY, job INTEGER NOT NULL, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS retained_deletions (
                 item TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL, observed INTEGER NOT NULL,
                 PRIMARY KEY (item,path));
@@ -823,6 +845,7 @@ impl Engine {
                 tx.execute("DELETE FROM item_stats WHERE item=?1", [id])?;
                 tx.execute("DELETE FROM archive_state WHERE item=?1", [id])?;
                 tx.execute("DELETE FROM archive_release WHERE item=?1", [id])?;
+                tx.execute("DELETE FROM unmanage_path WHERE item=?1", [id])?;
             }
         }
         for item in &manifest.items {
@@ -1795,6 +1818,16 @@ impl Engine {
     }
 
     fn restore(&self, destination: &Path, target: &Path) -> Result<()> {
+        self.restore_with_publication(destination, target, files::publish_new)
+    }
+
+    /// Verify the restore stage before handing it to the caller's exclusive publication.
+    fn restore_with_publication(
+        &self,
+        destination: &Path,
+        target: &Path,
+        publish: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
         let target = files::checked(target)?;
         ensure!(
             !storage_paths_overlap(&target, &self.environment()?.dropbox)
@@ -1813,7 +1846,7 @@ impl Engine {
                 "Restore verification failed"
             );
             self.checkpoint()?;
-            files::publish_new(&stage, &target)
+            publish(&stage, &target)
         })();
         if result.is_err() {
             if stage.is_dir() {
@@ -1893,6 +1926,17 @@ impl Engine {
 
     /// Replace a managed link with verified files and preserve the held entry across retries.
     fn unlink(&self, id: &str, source: &Path, destination: &Path) -> Result<()> {
+        self.unlink_with_publication(id, source, destination, files::publish_new)
+    }
+
+    /// Publish a verified reversal while protecting the original link against collisions.
+    fn unlink_with_publication(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        publish: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
         let parent = source.parent().context("Source link has no parent folder")?;
         files::checked(parent)?;
         let held = source.with_file_name(format!(".dropboxmate-link-{id}"));
@@ -1938,7 +1982,7 @@ impl Engine {
                     fs::read_link(&held).ok().as_deref() == Some(destination),
                     "Source link changed during restore"
                 );
-                files::publish_new(&stage, source)
+                publish(&stage, source)
             })();
             if let Err(error) = publish {
                 if interrupted {
@@ -1971,6 +2015,142 @@ impl Engine {
             }
         }
         result
+    }
+
+    /// Record a local Unmanage publication before moving the verified entry into place.
+    fn publish_unmanage_path(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        staged: &Path,
+        target: &Path,
+    ) -> Result<()> {
+        let job = self.active.get().context("Operation requires a job")?;
+        let metadata = fs::symlink_metadata(staged)?;
+        if staged == source {
+            ensure!(
+                metadata.is_symlink() && fs::read_link(source)?.as_path() == destination,
+                "The local path no longer contains the expected managed link."
+            );
+        }
+        let change = UnmanagePathChange {
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            published: target.to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        self.checkpoint()?;
+        ensure!(
+            self.db.execute(
+                "INSERT INTO unmanage_path (item,job,data) VALUES (?1,?2,?3)
+                 ON CONFLICT(item) DO UPDATE SET data=excluded.data WHERE job=excluded.job",
+                params![id, job, serde_json::to_string(&change)?],
+            )? == 1,
+            "Retry the pending Unmanage operation from Activity."
+        );
+        files::publish_new(staged, target)
+            .with_context(|| format!("Could not update the local path {}.", target.display()))?;
+        if !change.matches_published()? {
+            if staged == source {
+                files::publish_new(target, staged).with_context(|| {
+                    format!(
+                        "The local path changed. The moved entry is still at {}.",
+                        target.display()
+                    )
+                })?;
+            }
+            anyhow::bail!("The local entry changed during Unmanage.");
+        }
+        Ok(())
+    }
+
+    /// Resume a previously published local path change only for the same job and registration.
+    fn published_unmanage_path(
+        &self,
+        id: &str,
+        source: &Path,
+        destination: &Path,
+        published: &Path,
+    ) -> Result<Option<UnmanagePathChange>> {
+        let pending: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT job,data FROM unmanage_path WHERE item=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((job, data)) = pending else {
+            return Ok(None);
+        };
+        let change: UnmanagePathChange = serde_json::from_str(&data)?;
+        ensure!(
+            Some(job) == self.active.get()
+                && change.source == source
+                && change.destination == destination
+                && change.published == published,
+            "The managed paths changed since Unmanage started. Review this item's paths."
+        );
+        Ok(change.matches_published()?.then_some(change))
+    }
+
+    /// Make the requested local path change and remove its registration when export succeeds.
+    fn unmanage_local_path(
+        &self,
+        managed: &Managed,
+        source: &Path,
+        destination: &Path,
+        remove_link: bool,
+    ) -> Result<()> {
+        files::checked(source.parent().context("Local path has no parent folder")?)?;
+        let id = &managed.item.id;
+        let job = self.active.get().context("Operation requires a job")?;
+        let held =
+            remove_link.then(|| source.with_file_name(format!(".dropboxmate-unmanage-{id}-{job}")));
+        let published = held.as_deref().unwrap_or(source);
+        let already_published = self
+            .published_unmanage_path(id, source, destination, published)?
+            .is_some();
+        if let Some(held) = &held {
+            ensure!(
+                managed.item.mode == Mode::Linked && destination.exists(),
+                "The managed link or its destination is unavailable"
+            );
+            if !already_published {
+                self.publish_unmanage_path(id, source, destination, source, held)?;
+            }
+            ensure!(
+                fs::read_link(held).ok().as_deref() == Some(destination)
+                    && fs::symlink_metadata(source)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "The local path changed while removing the link. The held entry is at {}.",
+                held.display()
+            );
+        } else if !already_published {
+            let publish = |staged: &Path, target: &Path| {
+                self.publish_unmanage_path(id, source, destination, staged, target)
+            };
+            if managed.item.mode == Mode::Linked {
+                self.unlink_with_publication(id, source, destination, publish)?;
+            } else {
+                self.restore_with_publication(destination, source, publish)?;
+            }
+        }
+        let change = self
+            .published_unmanage_path(id, source, destination, published)?
+            .context("The local path changed before Unmanage could finish.")?;
+        self.unregister(id).context(
+            "The local path changed. Retry Unmanage after Dropbox configuration can be written.",
+        )?;
+        if let Some(held) = held
+            && change.matches_published().unwrap_or_default()
+            && fs::read_link(&held).ok().as_deref() == Some(destination)
+        {
+            let _ = fs::remove_file(held);
+        }
+        Ok(())
     }
 
     /// Release the original only after recording the exact inventory approved by the user.
@@ -2342,22 +2522,11 @@ impl Engine {
                     "Choose one action for the local path"
                 );
                 self.ensure_current_revision()?;
-                if remove_link {
-                    ensure!(
-                        managed.item.mode == Mode::Linked
-                            && fs::read_link(local()?)? == destination
-                            && destination.exists(),
-                        "The managed link or its destination is unavailable"
-                    );
-                    fs::remove_file(local()?)?;
-                } else if restore_original {
-                    if managed.item.mode == Mode::Linked {
-                        self.unlink(&managed.item.id, local()?, &destination)?;
-                    } else {
-                        self.restore(&destination, local()?)?;
-                    }
+                if remove_link || restore_original {
+                    self.unmanage_local_path(managed, local()?, &destination, remove_link)?;
+                } else {
+                    self.unregister(&managed.item.id)?;
                 }
-                self.unregister(&managed.item.id)?;
             }
             Action::Transition { mode } => {
                 let previous = managed.item.mode;
@@ -2599,6 +2768,7 @@ impl Engine {
             .db
             .query_row(
                 "SELECT id,action FROM jobs WHERE item=?1 AND state='queued'
+            AND NOT EXISTS(SELECT 1 FROM unmanage_path WHERE item=?1)
             AND json_extract(action,'$.kind') IN ('reconcile','incremental') ORDER BY id LIMIT 1",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2630,7 +2800,9 @@ impl Engine {
         } else {
             self.db.execute(
                 "INSERT INTO jobs(item,action,state,queued) SELECT ?1,?2,'queued',?3
-                WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state='recovery_required')",
+                WHERE EXISTS(SELECT 1 FROM items WHERE id=?1)
+                AND NOT EXISTS(SELECT 1 FROM unmanage_path WHERE item=?1)
+                AND NOT EXISTS(SELECT 1 FROM jobs WHERE item=?1 AND state='recovery_required')",
                 params![id, serde_json::to_string(&action)?, now()],
             )?;
         }
@@ -2663,7 +2835,8 @@ impl Engine {
         }
         let action = serde_json::to_string(&Action::Reconcile)?;
         self.db.execute("INSERT INTO jobs(item,action,state,queued)
-            SELECT ?1,?2,'queued',?3 WHERE NOT EXISTS
+            SELECT ?1,?2,'queued',?3 WHERE EXISTS(SELECT 1 FROM items WHERE id=?1)
+            AND NOT EXISTS(SELECT 1 FROM unmanage_path WHERE item=?1) AND NOT EXISTS
             (SELECT 1 FROM jobs WHERE item=?1 AND state IN ('queued','running','paused','cancelling','recovery_required'))",
             params![managed.item.id,action,now()])?;
         Ok(())
@@ -2733,7 +2906,10 @@ impl Engine {
             .db
             .query_row(
                 "SELECT candidate.id,candidate.item,candidate.action FROM jobs AS candidate
-                 WHERE candidate.state='queued' AND NOT EXISTS (
+                 WHERE candidate.state='queued'
+                 AND NOT EXISTS (
+                    SELECT 1 FROM unmanage_path WHERE item=candidate.item AND job!=candidate.id)
+                 AND NOT EXISTS (
                     SELECT 1 FROM jobs AS active WHERE active.state IN ('running','paused','cancelling')
                     AND (active.item=candidate.item
                       OR (json_extract(active.action,'$.kind') IN ('update_policy','exclude_path')
@@ -2800,27 +2976,28 @@ impl Engine {
 
     /// Remove only operational registration and keep user content in place.
     fn unregister(&self, id: &str) -> Result<Value> {
-        let managed = self.item(id)?;
-        self.db.execute("DELETE FROM items WHERE id=?1", [id])?;
-        if let Err(error) = self.export() {
-            self.save(&managed)?;
-            return Err(error);
-        }
-        self.db.execute(
+        let transaction = self.db.unchecked_transaction()?;
+        ensure!(
+            transaction.execute("DELETE FROM items WHERE id=?1", [id])? == 1,
+            "The item is no longer registered."
+        );
+        self.export()?;
+        transaction.execute(
             "UPDATE jobs SET state='cancelled' WHERE item=?1 AND state='queued'",
             [id],
         )?;
         for table in [
             "baseline",
             "conflicts",
+            "unmanage_path",
             "item_stats",
             "archive_state",
             "archive_release",
             "retained_deletions",
         ] {
-            self.db
-                .execute(&format!("DELETE FROM {table} WHERE item=?1"), [id])?;
+            transaction.execute(&format!("DELETE FROM {table} WHERE item=?1"), [id])?;
         }
+        transaction.commit()?;
         Ok(Value::Null)
     }
 
