@@ -2041,17 +2041,43 @@ impl Engine {
             device: metadata.dev(),
             inode: metadata.ino(),
         };
+        let data = serde_json::to_string(&change)?;
+        let previous: Option<String> = self
+            .db
+            .query_row(
+                "SELECT data FROM unmanage_path WHERE item=?1 AND job=?2",
+                params![id, job],
+                |row| row.get(0),
+            )
+            .optional()?;
         self.checkpoint()?;
         ensure!(
             self.db.execute(
                 "INSERT INTO unmanage_path (item,job,data) VALUES (?1,?2,?3)
                  ON CONFLICT(item) DO UPDATE SET data=excluded.data WHERE job=excluded.job",
-                params![id, job, serde_json::to_string(&change)?],
+                params![id, job, data],
             )? == 1,
             "Retry the pending Unmanage operation from Activity."
         );
-        files::publish_new(staged, target)
-            .with_context(|| format!("Could not update the local path {}.", target.display()))?;
+        let restore_receipt = || -> Result<()> {
+            if let Some(previous) = &previous {
+                self.db.execute(
+                    "UPDATE unmanage_path SET data=?4 WHERE item=?1 AND job=?2 AND data=?3",
+                    params![id, job, data, previous],
+                )?;
+            } else {
+                self.db.execute(
+                    "DELETE FROM unmanage_path WHERE item=?1 AND job=?2 AND data=?3",
+                    params![id, job, data],
+                )?;
+            }
+            Ok(())
+        };
+        if let Err(error) = files::publish_new(staged, target) {
+            restore_receipt()?;
+            return Err(error)
+                .with_context(|| format!("Could not update the local path {}.", target.display()));
+        }
         if !change.matches_published()? {
             if staged == source {
                 files::publish_new(target, staged).with_context(|| {
@@ -2060,6 +2086,7 @@ impl Engine {
                         target.display()
                     )
                 })?;
+                restore_receipt()?;
             }
             anyhow::bail!("The local entry changed during Unmanage.");
         }
@@ -2906,9 +2933,9 @@ impl Engine {
             .db
             .query_row(
                 "SELECT candidate.id,candidate.item,candidate.action FROM jobs AS candidate
+                 LEFT JOIN unmanage_path AS held ON held.item=candidate.item
                  WHERE candidate.state='queued'
-                 AND NOT EXISTS (
-                    SELECT 1 FROM unmanage_path WHERE item=candidate.item AND job!=candidate.id)
+                 AND (held.job IS NULL OR held.job=candidate.id)
                  AND NOT EXISTS (
                     SELECT 1 FROM jobs AS active WHERE active.state IN ('running','paused','cancelling')
                     AND (active.item=candidate.item
@@ -2918,10 +2945,10 @@ impl Engine {
                       OR EXISTS(SELECT 1 FROM items WHERE id IN (active.item,candidate.item)
                                 AND json_extract(data,'$.item.mode')='linked')
                       OR json_extract(candidate.action,'$.kind') NOT IN ('reconcile','incremental','verify','update_policy','exclude_path')))
-                 AND NOT EXISTS (
+                 AND (held.job IS NOT NULL OR NOT EXISTS (
                     SELECT 1 FROM jobs AS pending WHERE pending.state='queued' AND pending.item=candidate.item
                     AND pending.id<candidate.id
-                    AND json_extract(pending.action,'$.kind') IN ('update_policy','exclude_path'))
+                    AND json_extract(pending.action,'$.kind') IN ('update_policy','exclude_path')))
                  ORDER BY candidate.id LIMIT 1",
                 [],
                 |row| {

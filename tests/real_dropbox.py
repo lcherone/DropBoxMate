@@ -529,6 +529,13 @@ def main():
             print("PASS cloud-confirmation guard, archive recovery, reference and unmanage", flush=True)
 
             if os.geteuid() != 0:
+                def unmanage_attempt(number, attempts):
+                    """Wait for a specific Unmanage attempt to finish."""
+                    return wait(lambda: next((row for row in call(state_a, "jobs")
+                                              if row["id"] == number and row["attempts"] == attempts
+                                              and row["state"] in ("completed", "failed")), None),
+                                f"Unmanage attempt {attempts} did not finish")
+
                 for mode, remove_link in (("linked", True), ("linked", False), ("archive", False)):
                     name = f"unmanage-{mode}-{'remove-link' if remove_link else 'restore'}"
                     local_path = directory(name)
@@ -540,6 +547,21 @@ def main():
                     copy = root / ("Archives" if mode == "archive" else "Managed") / name / "file"
                     retained = local_path.with_name(f".dropboxmate-original-{item_id}")
                     devices = root / ".dropboxmate/devices"
+                    if remove_link:
+                        call(state_a, "pause", paused=True)
+                        collision = call(state_a, "queue", id=item_id,
+                                         action={"kind": "unmanage", "remove_link": True, "restore_original": False})
+                        holding = local_path.with_name(f".dropboxmate-unmanage-{item_id}-{collision}")
+                        put(holding, "unrelated entry")
+                        call(state_a, "pause", paused=False)
+                        rejected = unmanage_attempt(collision, 1)
+                        assert rejected["state"] == "failed" and "File exists" in rejected["error"]
+                        assert local_path.is_symlink() and holding.read_text() == "unrelated entry"
+                        job(item_id, "verify")
+                        setting = next(row["item"] for row in call(state_a, "list")
+                                       if row["item"]["id"] == item_id)
+                        earlier_policy = job(item_id, "update_policy", "failed",
+                                             item=dict(setting, destination="incorrect"))["id"]
                     previous = call(state_a, "inspect_configuration")
                     devices.chmod(0o500)
                     try:
@@ -559,11 +581,10 @@ def main():
                     first.terminate()
                     first.wait(timeout=5)
                     first = start(state_a)
+                    if remove_link:
+                        call(state_a, "retry", job=earlier_policy)
                     call(state_a, "retry", job=failed["id"])
-                    finished = wait(lambda: next((row for row in call(state_a, "jobs")
-                                                    if row["id"] == failed["id"] and row["attempts"] == 2
-                                                    and row["state"] in ("completed", "failed")), None),
-                                    "Interrupted Unmanage could not finish")
+                    finished = unmanage_attempt(failed["id"], 2)
                     assert finished["state"] == "completed", finished
                     assert not any(row["item"]["id"] == item_id for row in call(state_a, "list"))
                     assert copy.read_text() == "verified copy"
@@ -571,6 +592,9 @@ def main():
                         assert (retained / "file").read_text() == "verified copy"
                     if remove_link:
                         assert not os.path.lexists(local_path)
+                        assert holding.read_text() == "unrelated entry"
+                        assert next(row for row in call(state_a, "jobs")
+                                    if row["id"] == earlier_policy)["state"] == "cancelled"
                     else:
                         assert (local_path / "file").read_text() == "edited after restoration"
                 print("PASS durable Unmanage retry after configuration publication fails", flush=True)
