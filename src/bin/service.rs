@@ -397,8 +397,9 @@ fn main() -> Result<()> {
                     // A rename may report just one of the paths and cross an exclusion boundary.
                     if matches!(
                         event.kind,
-                        EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other)
-                            | EventKind::Any
+                        EventKind::Modify(
+                            ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other
+                        ) | EventKind::Any
                             | EventKind::Other
                     ) {
                         structural_changes.extend(paths.clone());

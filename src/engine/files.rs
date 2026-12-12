@@ -865,7 +865,9 @@ pub fn compress(
         let _ = tar.wait();
     }
     let status = result?;
-    if !status.success() && let Some(bytes) = archive_budget {
+    if !status.success()
+        && let Some(bytes) = archive_budget
+    {
         ensure!(fs::metadata(stage)?.len() < bytes, TEMPORARY_RESERVE_ERROR);
     }
     compression_budget(stage, reserve)?;

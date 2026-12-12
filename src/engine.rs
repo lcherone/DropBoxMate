@@ -3191,12 +3191,13 @@ impl Engine {
         }
         Ok(monitored
             .map(|managed| {
-                let roots = self.paths(&managed).ok().map(|(source, destination)| {
-                    ItemWatchPaths {
+                let roots = self
+                    .paths(&managed)
+                    .ok()
+                    .map(|(source, destination)| ItemWatchPaths {
                         source,
                         sync_destination: (managed.item.mode == Mode::Sync).then_some(destination),
-                    }
-                });
+                    });
                 (managed.item.id, roots)
             })
             .collect())
@@ -3914,7 +3915,8 @@ mod tests {
     /// Report the Dropbox volume only while its configured folder remains available.
     #[test]
     fn status_reports_available_dropbox_volume_space() -> Result<()> {
-        let fixture = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
         let mut engine = Engine::open(&fixture.join("state"))?;
         let result = (|| {
             let status = engine.request(Request::Status)?;
