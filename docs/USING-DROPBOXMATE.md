@@ -82,7 +82,7 @@ To remove the policy, choose **More → Unmanage** and review what should happen
 - **Restore Original and Unmanage…** keeps the Dropbox copy and writes verified current Dropbox content at the original path. For Linked Storage, this replaces the link with ordinary files. For other policies, the path must be free.
 - **Remove Link and Unmanage…** removes the Linked Storage link from the original path. It keeps the Dropbox copy and any hidden retained original.
 
-Choose **Queue Operation** and check the result in **Activity**.
+Choose **Queue Operation** and check the result in **Activity**. If the local path changed but DropBoxMate couldn’t save the registration change in Dropbox, restore access to the configured Dropbox folder and choose **Retry Job** in Activity.
 
 ## Recover on another Mac
 
