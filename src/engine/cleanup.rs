@@ -898,6 +898,7 @@ mod tests {
                     dropbox,
                     namespace,
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
 

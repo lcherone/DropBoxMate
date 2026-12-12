@@ -27,6 +27,24 @@ struct Environment {
     namespace: PathBuf,
     #[serde(default)]
     provider: crate::storage::Provider,
+    #[serde(default)]
+    requires_mount: bool,
+}
+
+impl Environment {
+    /// Check the chosen Dropbox folder and any mount boundary captured during setup.
+    fn available_dropbox_root(&self) -> Result<PathBuf> {
+        let root = files::checked(&self.dropbox)?;
+        let metadata = fs::symlink_metadata(&root)
+            .ok()
+            .filter(fs::Metadata::is_dir)
+            .context("Dropbox directory is unavailable")?;
+        ensure!(
+            !self.requires_mount || files::is_mount_boundary(&root, &metadata).unwrap_or(false),
+            "Dropbox directory is unavailable"
+        );
+        Ok(root)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,6 +172,12 @@ pub struct Work {
     action: String,
 }
 
+/// Source and Dropbox paths to monitor for a continuous item.
+pub struct ItemWatchPaths {
+    pub source: Option<PathBuf>,
+    pub sync_destination: Option<PathBuf>,
+}
+
 /// Recently verified file pairs produced by one completed sync.
 struct SyncEchoes {
     recorded: Instant,
@@ -210,6 +234,25 @@ fn overlaps_watch(path: &Path, registered: &Path, disk: Option<&(PathBuf, bool)>
             Some((actual, false)) => overlaps(actual, path),
             None => overlaps(registered, path),
         }
+}
+
+/// Retain broad watch events and skip descendants covered by a configured exclusion.
+fn relevant_watch_change(
+    path: &Path,
+    registered: &Path,
+    disk: Option<&(PathBuf, bool)>,
+    exclusions: Option<&GlobSet>,
+) -> bool {
+    if !overlaps_watch(path, registered, disk) {
+        return false;
+    }
+    let Some(exclusions) = exclusions else {
+        return true;
+    };
+    let relative = disk
+        .and_then(|(actual, _)| path.strip_prefix(actual).ok())
+        .or_else(|| path.strip_prefix(registered).ok());
+    !relative.is_some_and(|path| files::excluded_path(path, exclusions))
 }
 
 /// Compare storage paths with their volume's spelling where it is known.
@@ -404,8 +447,7 @@ impl Engine {
 
     fn root(&self) -> Result<PathBuf> {
         let env = self.environment()?;
-        ensure!(env.dropbox.is_dir(), "Dropbox directory is unavailable");
-        files::checked(&env.dropbox.join(env.namespace))
+        files::checked(&env.available_dropbox_root()?.join(env.namespace))
     }
 
     fn items(&self) -> Result<Vec<Managed>> {
@@ -2508,7 +2550,17 @@ impl Engine {
                 "An earlier archive is retained for recovery"
             );
             let entries = self.scan(source, &excludes)?;
-            ensure!(remote == entries, "Archive differs from original");
+            if remote != entries {
+                ensure!(
+                    !remote.keys().any(|path| !entries.contains_key(path)),
+                    "The Dropbox archive contains additional files or folders. Release requires \
+                     the same entries in both locations. Review the Dropbox contents before retrying."
+                );
+                anyhow::bail!(
+                    "The Dropbox archive differs from the original. Archive it again and \
+                     confirm the upload before retrying."
+                );
+            }
             self.checkpoint()?;
             self.db.execute(
                 "INSERT OR REPLACE INTO archive_release VALUES (?1,?2)",
@@ -2644,12 +2696,16 @@ impl Engine {
         let destination = self
             .compressed_folder(managed)?
             .join(format!("{}-{job}.tar.gz", self.device));
+        let reserve = self
+            .preferences()?
+            .minimum_free_mib
+            .saturating_mul(1024 * 1024);
         let stage = self.state.join(format!("compressed-{}", Uuid::new_v4()));
         fs::create_dir(&stage)?;
         let archive = stage.join("backup.tar.gz");
         let result = (|| -> Result<()> {
-            files::compress(source, &exclude, &archive, || self.checkpoint())?;
-            let digest = files::hash(&archive)?;
+            files::compress(source, &exclude, &archive, reserve, || self.checkpoint())?;
+            let digest = files::hash_with_checkpoint(&archive, &mut self.periodic_checkpoint())?;
             self.checkpoint()?;
             self.copy(&archive, &destination, &digest, None)?;
             self.job_result(json!({"archive":destination}))
@@ -2990,8 +3046,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Enqueue a reconciliation for each continuously monitored item.
-    pub fn changed(&self, paths: &[PathBuf]) -> Result<()> {
+    /// Queue relevant watch changes, retaining structural events even inside exclusions.
+    pub fn changed(&self, paths: &[PathBuf], structural_changes: &BTreeSet<PathBuf>) -> Result<()> {
         for managed in self
             .items()?
             .into_iter()
@@ -3005,13 +3061,17 @@ impl Engine {
                 (managed.item.mode == Mode::Sync).then_some(destination.as_path());
             let disk_source = source.and_then(files::path_with_disk_spelling);
             let disk_destination = sync_destination.and_then(files::path_with_disk_spelling);
+            // Let an item's worker report invalid saved rules without interrupting other watches.
+            let exclusions = Self::exclusions(&managed.item).unwrap_or_default();
             let relevant = paths
                 .iter()
                 .filter(|path| {
-                    source.is_some_and(|root| overlaps_watch(path, root, disk_source.as_ref()))
-                        || sync_destination.is_some_and(|root| {
-                            overlaps_watch(path, root, disk_destination.as_ref())
-                        })
+                    let exclusions = (!structural_changes.contains(*path)).then_some(&exclusions);
+                    source.is_some_and(|root| {
+                        relevant_watch_change(path, root, disk_source.as_ref(), exclusions)
+                    }) || sync_destination.is_some_and(|root| {
+                        relevant_watch_change(path, root, disk_destination.as_ref(), exclusions)
+                    })
                 })
                 .collect::<Vec<_>>();
             if relevant.is_empty() || self.skip_absent_archive(&managed, source)? {
@@ -3043,7 +3103,14 @@ impl Engine {
                     .map(|path| {
                         path.strip_prefix(source)
                             .ok()
-                            .filter(|relative| !relative.as_os_str().is_empty() && path.is_file())
+                            .filter(|relative| {
+                                // A reported rename to an excluded name can hide a managed deletion.
+                                let ambiguous_rename = structural_changes.contains(*path)
+                                    && files::excluded_path(relative, &exclusions);
+                                !relative.as_os_str().is_empty()
+                                    && !ambiguous_rename
+                                    && path.is_file()
+                            })
                             .map(Path::to_path_buf)
                     })
                     .collect::<Option<Vec<_>>>()
@@ -3112,23 +3179,28 @@ impl Engine {
         Ok(self.get::<Environment>("environment")?.map(|env| env.dropbox))
     }
 
-    /// Return the tree roots required by continuous policies with valid paths.
-    pub fn watch_roots(&self) -> Result<BTreeSet<PathBuf>> {
-        let mut monitored = self.items()?.into_iter().filter(Managed::watches_changes).peekable();
+    /// Return each continuous item's watch roots, with unavailable paths marked by item.
+    pub fn watch_roots(&self) -> Result<BTreeMap<String, Option<ItemWatchPaths>>> {
+        let mut monitored = self
+            .items()?
+            .into_iter()
+            .filter(Managed::watches_changes)
+            .peekable();
         if monitored.peek().is_some() {
             self.root()?;
         }
-        let mut roots = BTreeSet::new();
-        for managed in monitored {
-            let Ok((source, destination)) = self.paths(&managed) else {
-                continue;
-            };
-            roots.extend(source);
-            if managed.item.mode == Mode::Sync {
-                roots.insert(destination);
-            }
-        }
-        Ok(roots)
+        Ok(monitored
+            .map(|managed| {
+                let roots = self
+                    .paths(&managed)
+                    .ok()
+                    .map(|(source, destination)| ItemWatchPaths {
+                        source,
+                        sync_destination: (managed.item.mode == Mode::Sync).then_some(destination),
+                    });
+                (managed.item.id, roots)
+            })
+            .collect())
     }
 
     fn queue_watch(&self, id: &str, action: Action) -> Result<()> {
@@ -3542,6 +3614,12 @@ impl Engine {
             Request::RecoveryFolder { id } => self.existing_recovery_folder(&id),
             Request::Status => {
                 let env = self.get::<Environment>("environment")?;
+                let dropbox_folder = env
+                    .as_ref()
+                    .and_then(|environment| environment.available_dropbox_root().ok());
+                let dropbox_free_bytes = dropbox_folder
+                    .as_deref()
+                    .and_then(|path| files::volume_free_bytes(path).ok());
                 let manifest = env
                     .as_ref()
                     .and_then(|_| self.read_manifest().ok().flatten());
@@ -3555,7 +3633,8 @@ impl Engine {
                     "device":self.device,"environment":env,
                     "discovered":crate::storage::Provider::Dropbox.discover(),"free_bytes":files::free_bytes(&self.state).ok(),"paused":self.get::<bool>("paused")?.unwrap_or(false),
                     "portable_configuration":manifest.is_some(), "recovery_folders":true,
-                    "dropbox_available":env.as_ref().map(|environment| environment.dropbox.is_dir()),
+                    "dropbox_available":env.as_ref().map(|_| dropbox_folder.is_some()),
+                    "dropbox_free_bytes":dropbox_free_bytes,
                     "preferences":self.preferences()?, "battery_paused":self.battery_pause()?,
                     "configuration_changed":!divergent.is_empty() || manifest.as_ref().map(|value| &value.revision) != portable.as_ref(),
                     "divergent_revisions":divergent,
@@ -3677,12 +3756,15 @@ impl Engine {
                     self.items()?.is_empty(),
                     "Remove existing item registrations before changing the root"
                 );
+                let requires_mount =
+                    files::is_mount_boundary(&dropbox, &fs::symlink_metadata(&dropbox)?)?;
                 self.set(
                     "environment",
                     &Environment {
                         dropbox,
                         namespace,
                         provider,
+                        requires_mount,
                     },
                 )?;
                 self.db
@@ -3830,6 +3912,62 @@ impl Engine {
 mod tests {
     use super::*;
 
+    /// Report the Dropbox volume only while its configured folder remains available.
+    #[test]
+    fn status_reports_available_dropbox_volume_space() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let mut engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let status = engine.request(Request::Status)?;
+            assert_eq!(status.get("dropbox_free_bytes"), Some(&Value::Null));
+            assert!(status["free_bytes"].is_u64());
+
+            let dropbox = fixture.join("dropbox");
+            fs::create_dir(&dropbox)?;
+            engine.set(
+                "environment",
+                &json!({"dropbox":dropbox, "namespace":"DropBoxMate"}),
+            )?;
+            let legacy = engine.request(Request::Status)?;
+            assert!(legacy["dropbox_free_bytes"].is_u64());
+
+            let status = engine.request(Request::Configure {
+                dropbox: dropbox.clone(),
+                namespace: "DropBoxMate".into(),
+            })?;
+            assert!(status["dropbox_free_bytes"].is_u64());
+            let dashboard = engine.request(Request::Dashboard { selected: None })?;
+            assert!(dashboard["status"]["dropbox_free_bytes"].is_u64());
+
+            let mut mounted_environment = engine.environment()?;
+            mounted_environment.requires_mount = true;
+            engine.set("environment", &mounted_environment)?;
+            let status = engine.request(Request::Status)?;
+            assert_eq!(status["dropbox_available"], false);
+            assert_eq!(status["dropbox_free_bytes"], Value::Null);
+            assert!(engine.root().is_err());
+            assert!(!dropbox.join("DropBoxMate").exists());
+            mounted_environment.requires_mount = false;
+            engine.set("environment", &mounted_environment)?;
+
+            let detached = fixture.join("detached");
+            fs::rename(&dropbox, &detached)?;
+            let status = engine.request(Request::Status)?;
+            assert_eq!(status.get("dropbox_free_bytes"), Some(&Value::Null));
+            assert!(status["free_bytes"].is_u64());
+
+            symlink(&detached, &dropbox)?;
+            let status = engine.request(Request::Status)?;
+            assert_eq!(status.get("dropbox_free_bytes"), Some(&Value::Null));
+            assert_eq!(status["dropbox_available"], false);
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
     /// Respect aliases of existing directories and retain safe fallbacks for other paths.
     #[test]
     fn storage_overlap_uses_disk_spelling() -> Result<()> {
@@ -3877,6 +4015,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let managed = Managed {
@@ -3928,6 +4067,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             engine.save(&Managed {
@@ -4102,6 +4242,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             fs::write(&destination, b"managed content")?;
@@ -4161,6 +4302,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let mut managed = Managed {
@@ -4210,6 +4352,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             for id in ["broken", "healthy"] {
@@ -4227,10 +4370,178 @@ mod tests {
                 })?;
             }
             std::os::unix::fs::symlink(managed.join("replacement"), managed.join("broken"))?;
-            assert_eq!(
-                engine.watch_roots()?,
-                BTreeSet::from([fixture.join("healthy"), managed.join("healthy")])
+            let roots = engine.watch_roots()?;
+            assert!(roots["broken"].is_none());
+            let healthy = roots["healthy"]
+                .as_ref()
+                .context("Missing healthy watch paths")?;
+            assert_eq!(healthy.source, Some(fixture.join("healthy")));
+            assert_eq!(healthy.sync_destination, Some(managed.join("healthy")));
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Ignore excluded changes on either side while retaining included changes and rescans.
+    #[test]
+    fn continuous_watches_skip_excluded_changes() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = fixture.join("source");
+            let destination = dropbox.join("namespace/Managed/sync");
+            fs::create_dir_all(&source)?;
+            fs::create_dir_all(&destination)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                    requires_mount: false,
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"sync", "name":"Sync", "source":source, "destination":"sync",
+                    "mode":"sync", "schedule":{"kind":"continuous"},
+                    "exclusions":["temporary", "*.scratch"]
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            engine.save(&managed)?;
+
+            let mut invalid = managed.clone();
+            invalid.item.id = "invalid".into();
+            invalid.item.source = Some(fixture.join("invalid-source"));
+            invalid.item.destination = "invalid-destination".into();
+            invalid.item.exclusions = vec!["[".into()];
+            engine.save(&invalid)?;
+
+            let excluded_local = source.join("temporary/subfolder/deleted.txt");
+            let excluded_remote = destination.join("draft.scratch");
+            let no_structural_changes = BTreeSet::new();
+            engine.changed(
+                &[excluded_local.clone(), excluded_remote.clone()],
+                &no_structural_changes,
+            )?;
+            assert!(
+                engine.claim()?.is_none(),
+                "Excluded changes should leave Activity quiet"
             );
+
+            let included = destination.join("published.txt");
+            fs::write(&included, b"updated in Dropbox")?;
+            engine.changed(&[excluded_remote, included], &no_structural_changes)?;
+            let job = engine
+                .claim()?
+                .context("A mixed burst must keep included changes")?;
+            assert_eq!(job.item, "sync");
+            engine.execute(job)?;
+            assert_eq!(
+                fs::read(source.join("published.txt"))?,
+                b"updated in Dropbox"
+            );
+
+            fs::create_dir_all(excluded_local.parent().context("Expected a folder")?)?;
+            fs::write(&excluded_local, b"renamed out of an exclusion")?;
+            fs::rename(&excluded_local, source.join("renamed.txt"))?;
+            engine.changed(
+                std::slice::from_ref(&excluded_local),
+                &BTreeSet::from([excluded_local.clone()]),
+            )?;
+            engine.execute(engine.claim()?.context("A rename can cross an exclusion")?)?;
+            assert_eq!(
+                fs::read(destination.join("renamed.txt"))?,
+                b"renamed out of an exclusion"
+            );
+
+            engine.changed(&[excluded_local, source], &no_structural_changes)?;
+            assert!(
+                engine.claim()?.is_some(),
+                "Root coverage requires a full scan"
+            );
+            Ok(())
+        })();
+        drop(engine);
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+
+    /// Keep a single included replacement incremental and check ambiguous excluded renames.
+    #[test]
+    fn watched_backup_keeps_atomic_saves_incremental() -> Result<()> {
+        let fixture =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let engine = Engine::open(&fixture.join("state"))?;
+        let result = (|| {
+            let dropbox = fixture.join("dropbox");
+            let source = fixture.join("source");
+            let destination = dropbox.join("namespace/Managed/backup");
+            fs::create_dir_all(&source)?;
+            fs::create_dir_all(&destination)?;
+            engine.set(
+                "environment",
+                &Environment {
+                    dropbox,
+                    namespace: PathBuf::from("namespace"),
+                    provider: Default::default(),
+                    requires_mount: false,
+                },
+            )?;
+            let managed = Managed {
+                item: serde_json::from_value(json!({
+                    "id":"backup", "name":"Backup", "source":source, "destination":"backup",
+                    "mode":"backup", "schedule":{"kind":"continuous"},
+                    "exclusions":["*.scratch"]
+                }))?,
+                enabled: true,
+                awaiting_review: false,
+                source_override: None,
+                last_run: 0,
+            };
+            engine.save(&managed)?;
+            let included = source.join("report.txt");
+            fs::write(&included, b"original")?;
+            engine.backup(&managed, &source, &destination)?;
+
+            let staged = source.join("save-in-progress.scratch");
+            fs::write(&staged, b"replacement")?;
+            fs::rename(staged, &included)?;
+            engine.changed(
+                std::slice::from_ref(&included),
+                &BTreeSet::from([included.clone()]),
+            )?;
+            let job = engine
+                .claim()?
+                .context("An atomic save must queue a backup")?;
+            assert!(matches!(
+                serde_json::from_str(&job.action)?,
+                Action::Incremental { .. }
+            ));
+            engine.execute(job)?;
+            assert_eq!(fs::read(destination.join("report.txt"))?, b"replacement");
+
+            let excluded = source.join("report.scratch");
+            fs::rename(included, &excluded)?;
+            engine.changed(
+                std::slice::from_ref(&excluded),
+                &BTreeSet::from([excluded.clone()]),
+            )?;
+            let job = engine
+                .claim()?
+                .context("An ambiguous rename needs a full scan")?;
+            assert!(matches!(
+                serde_json::from_str(&job.action)?,
+                Action::Reconcile
+            ));
             Ok(())
         })();
         drop(engine);
@@ -4257,6 +4568,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let managed = Managed {
@@ -4279,7 +4591,7 @@ mod tests {
             engine.worker()?.sync(&managed, &source, &destination)?;
             assert_eq!(fs::read(&remote)?, b"before");
 
-            engine.changed(std::slice::from_ref(&local))?;
+            engine.changed(std::slice::from_ref(&local), &BTreeSet::new())?;
             assert!(engine.claim()?.is_none());
 
             let renamed = source.join("FOLDER");
@@ -4298,12 +4610,12 @@ mod tests {
                 .write(true)
                 .open(&local)?
                 .set_modified(modified)?;
-            engine.changed(std::slice::from_ref(&local))?;
+            engine.changed(std::slice::from_ref(&local), &BTreeSet::new())?;
             let job = engine
                 .claim()?
                 .context("A same-size edit should queue a sync")?;
             fs::write(&local, b"before")?;
-            engine.changed(std::slice::from_ref(&local))?;
+            engine.changed(std::slice::from_ref(&local), &BTreeSet::new())?;
             let queued: bool = engine.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='queued')",
                 [],
@@ -4315,13 +4627,13 @@ mod tests {
 
             fs::write(&local, b"same on both sides")?;
             fs::write(&remote, b"same on both sides")?;
-            engine.changed(std::slice::from_ref(&local))?;
+            engine.changed(std::slice::from_ref(&local), &BTreeSet::new())?;
             engine.execute(
                 engine
                     .claim()?
                     .context("Both sides changed from their baseline")?,
             )?;
-            engine.changed(&[source])?;
+            engine.changed(&[source], &BTreeSet::new())?;
             assert!(
                 engine.claim()?.is_some(),
                 "Root coverage requires a full scan"
@@ -4445,6 +4757,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let managed = Managed {
@@ -4570,6 +4883,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let mut managed = Managed {
@@ -4615,13 +4929,17 @@ mod tests {
             managed.item.schedule = Schedule::Continuous;
             engine.save(&managed)?;
             engine.schedule(now(), true)?;
-            engine.changed(std::slice::from_ref(&source))?;
+            engine.changed(std::slice::from_ref(&source), &BTreeSet::new())?;
             assert!(engine.claim()?.is_none());
-            assert!(engine.watch_roots()?.contains(&source));
+            let roots = engine.watch_roots()?;
+            let archive_paths = roots["archive"]
+                .as_ref()
+                .context("Missing archive watch paths")?;
+            assert_eq!(archive_paths.source.as_deref(), Some(source.as_path()));
 
             fs::write(&source, b"restored local contents")?;
             assert_eq!(engine.listing()?[0]["status"]["archive_released"], false);
-            engine.changed(std::slice::from_ref(&source))?;
+            engine.changed(std::slice::from_ref(&source), &BTreeSet::new())?;
             engine.execute(
                 engine
                     .claim()?
@@ -4639,7 +4957,7 @@ mod tests {
             managed.enabled = false;
             engine.save(&managed)?;
             engine.schedule(now(), true)?;
-            engine.changed(&[source])?;
+            engine.changed(&[source], &BTreeSet::new())?;
             assert!(engine.claim()?.is_none());
             Ok(())
         })();

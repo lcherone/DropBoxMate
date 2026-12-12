@@ -4,9 +4,14 @@ import UniformTypeIdentifiers
 
 typealias Record = [String: Any]
 
+private let storagePolicyOrder = ["backup", "sync", "linked", "archive", "reference"]
 private let storagePolicyNames = [
     "backup": "Backup", "sync": "Two-way Sync", "linked": "Linked Storage",
     "archive": "Cloud Archive", "reference": "Dropbox Reference"
+]
+private let storagePolicySymbols = [
+    "backup": "arrow.up.doc", "sync": "arrow.triangle.2.circlepath", "linked": "link",
+    "archive": "archivebox", "reference": "folder"
 ]
 
 /// Use the same policy names in Managed Storage, Activity and operation reports.
@@ -477,16 +482,15 @@ private struct SourceIssuesSheet: View {
     let exclude: (SourceIssueExclusion) -> Void
     let compressedBackup: () -> Void
     let close: () -> Void
-    @Environment(\.colorScheme) private var scheme
     @State private var exclusion: SourceIssueExclusion?
 
     var body: some View {
         VStack(spacing: 0) {
+            FormHeading(title: review.count == 1 ? "1 Source Issue" : "\(review.count.formatted()) Source Issues",
+                        symbol: "exclamationmark.triangle", subtitle: review.name)
+                .padding(.horizontal, 24).padding(.top, 24).padding(.bottom, 18)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    FormHeading(title: review.count == 1 ? "1 Source Issue" : "\(review.count.formatted()) Source Issues",
-                                symbol: "exclamationmark.triangle", subtitle: review.name)
-                        .padding(.bottom, 4)
                     if let dependency = dependencyExclusion() {
                         Button("Exclude node_modules Folder…") { exclusion = dependency }
                             .accessibilityHint(dependency.folder ?? "")
@@ -504,10 +508,11 @@ private struct SourceIssuesSheet: View {
                         Text("Make offline files available or exclude unsupported entries before creating a backup.")
                             .font(.callout).foregroundStyle(.secondary)
                     } else if review.enabled {
-                        Text("A compressed backup can preserve these symbolic links and leave your source and existing Dropbox files in place.")
+                        Text("A compressed backup keeps symbolic links. Your source and existing Dropbox files stay in place.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                }.padding(24)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24).padding(.bottom, 20)
             }
             FormFooter {
                 if review.archiveBlockers == 0 && review.enabled {
@@ -518,8 +523,8 @@ private struct SourceIssuesSheet: View {
                 Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
             }
         }
-        .frame(width: 600, height: 410)
-        .background(Brand.canvas(scheme))
+        .frame(width: 600, height: min(410, 235 + CGFloat(review.issues.count) * 48))
+        .background(Color(nsColor: .textBackgroundColor))
         .alert(exclusion?.title ?? "Exclude this entry?", isPresented: Binding(
             get: { exclusion != nil }, set: { if !$0 { exclusion = nil } }
         ), presenting: exclusion) { selection in
@@ -580,11 +585,15 @@ private struct OperationReviewSheet: View {
     let cancel: () -> Void
     @Environment(\.colorScheme) private var scheme
 
+    @State private var uploadConfirmed = false
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    FormHeading(title: "Review Storage Operation", symbol: "checklist", subtitle: review.effects)
+                VStack(alignment: .leading, spacing: 15) {
+                    FormHeading(title: review.confirmsUpload ? "Release Local Original" : "Review Storage Operation",
+                                symbol: review.confirmsUpload ? "archivebox" : "checklist",
+                                subtitle: review.effects)
                     Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
                         if let path = review.localPath { row(review.localLabel, path, isPath: true) }
                         if let path = review.dropboxPath {
@@ -594,28 +603,30 @@ private struct OperationReviewSheet: View {
                         if let size = review.estimatedSize { row("Estimated size", size, isPath: false) }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 4)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
-                    .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
-                    if review.confirmsUpload {
-                        Label("Confirm that Dropbox shows the upload has completed.", systemImage: "exclamationmark.triangle")
-                            .font(.callout).foregroundStyle(Brand.warning)
-                    }
+                    .background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 10))
                     if let blockedMessage {
                         Label(blockedMessage, systemImage: "exclamationmark.icloud")
-                            .font(.callout).foregroundStyle(.secondary)
+                            .font(.callout).foregroundStyle(Brand.warning)
                     }
                 }.padding(24)
+            }
+            if review.confirmsUpload {
+                Toggle("Dropbox shows the upload is complete", isOn: $uploadConfirmed)
+                    .toggleStyle(.checkbox)
+                    .padding(.horizontal, 24).padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             FormFooter {
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Queue Operation", action: review.queue)
-                    .buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
-                    .disabled(blockedMessage != nil)
+                Button(review.confirmsUpload ? "Release Original" : "Queue Operation", action: review.queue)
+                    .buttonStyle(BrandPrimaryButton())
+                    .keyboardShortcut(review.confirmsUpload ? nil : .defaultAction)
+                    .disabled(blockedMessage != nil || (review.confirmsUpload && !uploadConfirmed))
             }
         }
-        .frame(width: 590, height: 345)
-        .background(Brand.canvas(scheme))
+        .frame(width: 590, height: review.confirmsUpload ? 324 : 298)
+        .background(Color(nsColor: .textBackgroundColor))
     }
 
     /// Align the label and keep the full value selectable as it wraps.
@@ -632,6 +643,44 @@ private struct OperationReviewSheet: View {
     }
 }
 
+/// Presents the next setup action in the Managed Storage workspace.
+private struct StorageWelcome<Actions: View, Detail: View>: View {
+    let title: String
+    let message: String
+    let symbol: String
+    var highlighting = false
+    @ViewBuilder let actions: () -> Actions
+    @ViewBuilder let detail: () -> Detail
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Image(systemName: symbol)
+                .font(.system(size: 27, weight: .medium))
+                .foregroundStyle(Brand.accent)
+                .frame(width: 56, height: 56)
+                .background(Brand.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 15))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 7) {
+                Text(title).font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Text(message).font(.body).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            actions()
+            detail()
+        }
+        .frame(maxWidth: 430, alignment: .leading)
+        .padding(30)
+        .background(Brand.accent.opacity(highlighting ? 0.14 : 0.035), in: RoundedRectangle(cornerRadius: 16))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(Brand.accent.opacity(highlighting ? 0.7 : 0.16))
+                .allowsHitTesting(false)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 /// Native navigation, item details, activity and first-run recovery.
 struct DesktopView: View {
     @EnvironmentObject private var desktop: DesktopDelegate
@@ -644,6 +693,9 @@ struct DesktopView: View {
     @State private var reviewAfterCheck: (item: String, job: Int)?
     @State private var draft: Draft?
     @State private var registrationWarning: String?
+    @State private var connectingDropbox = false
+    @State private var onboardingError: String?
+    @State private var targetingStorage = false
     @State private var recovery: RecoveryDraft?
     @State private var recoveryHistory: RecoveryHistory?
     @State private var offeredRecovery = false
@@ -681,7 +733,6 @@ struct DesktopView: View {
                     .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 22).padding(.vertical, 14)
-                    .background(Color(nsColor: .windowBackgroundColor))
                 Divider()
                 if model.connection != .connected && (!model.status.isEmpty || section == .settings) {
                     serviceBanner
@@ -695,7 +746,7 @@ struct DesktopView: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(minWidth: 760, minHeight: 520)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color(nsColor: .textBackgroundColor))
         .accentColor(Brand.accent)
         .tint(Brand.accent)
         .onAppear { model.start() }
@@ -845,54 +896,55 @@ struct DesktopView: View {
             if model.status.isEmpty {
                 servicePage
             } else if environment == nil {
-                PageMessage(title: "Connect your Dropbox folder", symbol: "externaldrive.badge.plus",
-                            message: "Select the local folder Dropbox already syncs on this Mac.") {
-                    Button("Open Settings", action: openStorageSettings).buttonStyle(BrandPrimaryButton())
-                }
+                connectDropboxWelcome
             } else if model.items.isEmpty && dropboxUnavailable {
                 PageMessage(title: "Dropbox folder unavailable", symbol: "exclamationmark.icloud",
                             message: dropboxReconnectMessage) {
                     Button("Storage Settings", action: openStorageSettings).buttonStyle(BrandPrimaryButton())
                 }
             } else if model.items.isEmpty {
-                PageMessage(title: "Add your first item", symbol: "folder.badge.plus",
-                            message: "Choose or drop a file or folder, then pick a storage policy.") {
+                StorageWelcome(title: "Add your first item",
+                               message: "Choose a file or folder to back up, sync, or archive with Dropbox.",
+                               symbol: "folder.badge.plus", highlighting: targetingStorage && storageAvailable) {
                     HStack(spacing: 10) {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
                             .buttonStyle(BrandPrimaryButton())
                         Button("Enter Path…", action: enterItemPath)
                     }.disabled(!storageAvailable)
+                } detail: {
+                    Label("You can also drop a file or folder here.", systemImage: "arrow.down.to.line")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             } else {
                 HStack(spacing: 10) {
-                    HStack(spacing: 7) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                        TextField("Search managed storage", text: $search, prompt: Text("Search items"))
-                            .textFieldStyle(.plain)
-                        if !search.isEmpty {
-                            Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                                .buttonStyle(.plain).accessibilityLabel("Clear search")
-                        }
-                    }
-                    .padding(.horizontal, 9).padding(.vertical, 6)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-                    .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+                    WorkspaceSearchField(title: "Search managed storage", prompt: "Search items", query: $search)
                     Button { descending.toggle() } label: { Label("Name", systemImage: descending ? "arrow.down" : "arrow.up") }
+                        .accessibilityLabel(descending ? "Sort by name, Z to A" : "Sort by name, A to Z")
+                        .help(descending ? "Sort A to Z" : "Sort Z to A")
                     Menu {
-                        Button("All Policies") { filter = "all" }
-                        ForEach(["backup","sync","linked","archive","reference"], id: \.self) { mode in
-                            Button(storagePolicyNames[mode] ?? mode) { filter = mode }
+                        Picker("Storage policy", selection: $filter) {
+                            Text("All Policies").tag("all")
+                            ForEach(storagePolicyOrder, id: \.self) { mode in
+                                Text(storagePolicyNames[mode] ?? mode).tag(mode)
+                            }
                         }
-                    } label: { Label(storagePolicyNames[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease") }
-                    Spacer()
+                    } label: {
+                        Label(storagePolicyNames[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease")
+                    }.help("Filter by storage policy")
+                    Spacer(minLength: 2)
                     Menu {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
                         Button("Enter Path…", action: enterItemPath)
-                    } label: { Label("Add Item", systemImage: "plus") }
+                    } label: {
+                        Label("Add Item", systemImage: "plus")
+                    } primaryAction: {
+                        choose(folder: false, then: begin)
+                    }
                     .menuStyle(.borderedButton)
                     .disabled(!storageAvailable)
-                }.padding(16).background(Brand.canvas(scheme))
-                overview.padding(.horizontal, 16).padding(.vertical, 10)
+                }.padding(.horizontal, 16).padding(.vertical, 13)
+                Divider()
+                storageSummary(visibleCount: rows.count)
                 Divider()
                 if rows.isEmpty {
                     PageMessage(title: "No matching items", symbol: "magnifyingglass",
@@ -900,40 +952,106 @@ struct DesktopView: View {
                         Button("Clear Filters") { search = ""; filter = "all" }.buttonStyle(BrandPrimaryButton())
                     }
                 } else {
-                    ScrollViewReader { scroll in
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                ForEach(rows, id: \.key) { row in
-                                    VStack(spacing: 0) {
-                                        storageRow(id: row.key, item: row.item, value: row.value)
-                                        Divider().padding(.horizontal, 10)
-                                    }.id(row.key)
+                    GeometryReader { geometry in
+                        let wide = geometry.size.width >= 805
+                        let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+                        layout {
+                            ScrollViewReader { scroll in
+                                ScrollView {
+                                    LazyVStack(spacing: 2) {
+                                        ForEach(rows, id: \.key) { row in
+                                            storageRow(id: row.key, item: row.item, value: row.value).id(row.key)
+                                        }
+                                    }.padding(10)
+                                }
+                                .onAppear {
+                                    if let key = selection?.key { scroll.scrollTo(key) }
+                                }
+                                .onChange(of: selection?.key) { key in
+                                    if let key { scroll.scrollTo(key) }
                                 }
                             }
-                            .padding(12)
+                            if wide || selection != nil {
+                                Rectangle()
+                                    .fill(Color(nsColor: .separatorColor))
+                                    .frame(width: wide ? 1 : nil, height: wide ? nil : 1)
+                                    .accessibilityHidden(true)
+                                Group {
+                                    if let selection {
+                                        ScrollView { details(selection.key, selection.value).padding(18) }
+                                            .accessibilityLabel("Managed item details")
+                                    } else {
+                                        Label("Select an item to see its details", systemImage: "sidebar.right")
+                                            .font(.callout).foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                }
+                                .frame(width: wide ? 350 : nil)
+                                .frame(maxHeight: wide ? .infinity : 208)
+                                .background(Brand.canvas(scheme))
+                            }
                         }
-                        .onAppear {
-                            if let key = selection?.key { scroll.scrollTo(key) }
-                        }
-                        .onChange(of: selection?.key) { key in
-                            if let key { scroll.scrollTo(key) }
-                        }
-                    }
-                    if let selection {
-                        Divider()
-                        ScrollView { details(selection.key, selection.value).padding(18) }
-                            .frame(maxHeight: 190).background(Brand.canvas(scheme))
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
-            guard storageAvailable, let provider = providers.first else { return false }
+        .onDrop(of: [UTType.fileURL], isTargeted: $targetingStorage) { providers in
+            guard storageAvailable, environment != nil, let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 if let url { DispatchQueue.main.async { begin(url) } }
             }
             return true
+        }
+    }
+
+    /// Offer Dropbox configuration directly from the workspace during first use.
+    private var connectDropboxWelcome: some View {
+        let detected = (model.status["discovered"] as? String).map { URL(fileURLWithPath: $0) }
+        return StorageWelcome(title: "Connect Dropbox",
+                              message: "Choose the Dropbox folder on this Mac to start managing your files.",
+                              symbol: "externaldrive.badge.plus") {
+            HStack(spacing: 10) {
+                if let detected {
+                    Button("Use Detected Folder") { connectDropbox(detected) }.buttonStyle(BrandPrimaryButton())
+                    Button("Choose Folder…", action: chooseDropboxForSetup)
+                } else {
+                    Button("Choose Dropbox Folder…", action: chooseDropboxForSetup)
+                        .buttonStyle(BrandPrimaryButton())
+                }
+                if connectingDropbox {
+                    ProgressView().controlSize(.small).accessibilityLabel("Connecting Dropbox")
+                }
+            }.disabled(model.connection != .connected || connectingDropbox)
+        } detail: {
+            if let detected {
+                let path = (detected.path as NSString).abbreviatingWithTildeInPath
+                Label(path, systemImage: "folder")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle).help(detected.path)
+                    .accessibilityLabel("Detected Dropbox folder: \(path)")
+            }
+            if let onboardingError {
+                Label(onboardingError, systemImage: "exclamationmark.circle")
+                    .font(.callout).foregroundStyle(Brand.warning).textSelection(.enabled)
+            }
+        }
+    }
+
+    /// Open a folder picker that names the Dropbox connection action.
+    private func chooseDropboxForSetup() {
+        choose(folder: true, prompt: "Connect", then: connectDropbox)
+    }
+
+    /// Keep setup feedback beside the folder picker until the service accepts the path.
+    private func connectDropbox(_ url: URL) {
+        connectingDropbox = true
+        onboardingError = nil
+        configure(url, onFailure: { error in
+            connectingDropbox = false
+            onboardingError = error
+        }) {
+            connectingDropbox = false
         }
     }
 
@@ -968,10 +1086,13 @@ struct DesktopView: View {
         let name = item["name"] as? String ?? ""
         let path = (value["source_override"] as? String) ?? (item["source"] as? String) ?? (item["destination"] as? String ?? "")
         let policy = storagePolicyName(item) ?? ""
+        let symbol = storagePolicySymbols[item["mode"] as? String ?? ""] ?? "folder"
         return Button { model.selected = id } label: {
             HStack(spacing: 10) {
-                Image(systemName: "folder").foregroundStyle(Brand.accent)
-                    .frame(width: 26).accessibilityHidden(true)
+                Image(systemName: symbol).foregroundStyle(Brand.accent)
+                    .frame(width: 32, height: 32)
+                    .background(Brand.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(name).font(.body.weight(.semibold)).lineLimit(1)
                     Text(path).font(.caption).foregroundStyle(.secondary).truncationMode(.middle).lineLimit(1)
@@ -988,8 +1109,8 @@ struct DesktopView: View {
             .help(path)
     }
 
-    /// Summarize known logical sizes independently of free and allocated disk space.
-    private var overview: some View {
+    /// Show the match count beside known file sizes.
+    private func storageSummary(visibleCount: Int) -> some View {
         let rows = model.items.compactMap { row -> (String, Int64)? in
             guard let item = row["item"] as? Record, let mode = item["mode"] as? String,
                   let status = row["status"] as? Record, let size = status["logical_bytes"] as? Int64 else { return nil }
@@ -999,12 +1120,25 @@ struct DesktopView: View {
         let archived = rows.filter { $0.0 == "archive" }.reduce(Int64(0)) { $0 + $1.1 }
         let duplicated = rows.filter { $0.0 == "backup" || $0.0 == "sync" }.reduce(Int64(0)) { $0 + $1.1 }
         return HStack(spacing: 12) {
-            Label("\(model.items.count) managed", systemImage: "folder")
-            Text(ByteCountFormatter.string(fromByteCount: total, countStyle:.file) + " logical")
-            Text(ByteCountFormatter.string(fromByteCount: archived, countStyle:.file) + " archived")
-            Text(ByteCountFormatter.string(fromByteCount: duplicated, countStyle:.file) + " estimated duplicates")
-            Spacer()
-        }.font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.82)
+            Text(visibleCount == model.items.count
+                 ? "\(visibleCount.formatted()) \(visibleCount == 1 ? "item" : "items")"
+                 : "\(visibleCount.formatted()) of \(model.items.count.formatted()) items")
+                .fontWeight(.semibold)
+            Spacer(minLength: 4)
+            if !rows.isEmpty {
+                Text(ByteCountFormatter.string(fromByteCount: total, countStyle: .file) + " managed")
+                    .help("Known file size across all items before compression.")
+                if archived > 0 {
+                    Text(ByteCountFormatter.string(fromByteCount: archived, countStyle: .file) + " in archives")
+                }
+                if duplicated > 0 {
+                    Text(ByteCountFormatter.string(fromByteCount: duplicated, countStyle: .file) + " estimated duplicates")
+                        .help("Known file size for Backup and Two-way Sync items.")
+                }
+            }
+        }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            .padding(.horizontal, 16).padding(.vertical, 9)
+            .background(Brand.canvas(scheme))
     }
 
     private var filtered: [(key: String, item: Record, value: Record)] {
@@ -1096,19 +1230,32 @@ struct DesktopView: View {
         let check = sourceCheck(id)
         let checking = ["queued", "running", "paused", "cancelling"].contains(check?["state"] as? String ?? "")
         return VStack(alignment: .leading, spacing: 10) {
-            Text(item["name"] as? String ?? "").font(.headline)
-            Text("Destination: \(item["destination"] as? String ?? "")").font(.caption).foregroundStyle(.secondary)
-            if let bytes = status["logical_bytes"] as? Int64, let count = status["files"] as? Int {
-                Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) logical · \(count.formatted()) \(count == 1 ? "file" : "files")")
-                    .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item["name"] as? String ?? "").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 6) {
+                    Text(storagePolicyName(item) ?? "")
+                    if let bytes = status["logical_bytes"] as? Int64, let count = status["files"] as? Int {
+                        Text("·").accessibilityHidden(true)
+                        Text("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)), \(count.formatted()) \(count == 1 ? "file" : "files")")
+                    }
+                }.font(.callout).foregroundStyle(.secondary)
             }
-            HStack {
+            Label(item["destination"] as? String ?? "", systemImage: "externaldrive")
+                .font(.callout).textSelection(.enabled)
+                .accessibilityLabel("Dropbox destination: \(item["destination"] as? String ?? "")")
+            HStack(spacing: 7) {
                 if !originalReleased {
-                    Button("Run Now") { reviewRun(id, checksSource: canCheck) }.disabled(!enabled || (canCheck && checking))
+                    Button("Run Now") { reviewRun(id, checksSource: canCheck) }
+                        .buttonStyle(BrandPrimaryButton()).fixedSize()
+                        .disabled(!enabled || (canCheck && checking))
                 }
                 Button("Verify") { plan(id, ["kind":"verify"]) }
                 Button("Restore To…") {
-                    enterPlannedPath("Restore to a new location", label: "Restore destination", kind: .absolute, item: id) {
+                    let original = (row["source_override"] as? String) ?? (item["source"] as? String)
+                        ?? (item["destination"] as? String) ?? ""
+                    let name = original.isEmpty ? "" : URL(fileURLWithPath: original).standardizedFileURL.lastPathComponent
+                    let destination = PathInputKind.restore(suggestedName: name.isEmpty || name == "/" ? "Restored Copy" : name)
+                    enterPlannedPath("Restore to a new location", label: "Restore destination", kind: destination, item: id) {
                         ["kind":"restore", "target":$0]
                     }
                 }
@@ -1165,12 +1312,15 @@ struct DesktopView: View {
                         }
                     }
                 }.fixedSize()
-            }.disabled(!storageAvailable)
-            if pendingPolicy(id) != nil {
+            }.controlSize(.small).disabled(!storageAvailable)
+            if let pending = pendingPolicy(id), let job = pending["id"] as? Int {
                 HStack {
                     Label("Policy change pending", systemImage: "clock").foregroundStyle(.secondary)
                     Spacer()
-                    Button("View in Activity") { section = .activity }
+                    Button("View in Activity") {
+                        activityLinkJob = job
+                        section = .activity
+                    }.fixedSize()
                 }.font(.callout)
             }
             if originalReleased {
@@ -1290,7 +1440,7 @@ struct DesktopView: View {
                                  policy: storagePolicyName(item) ?? "", record: job)
         }
         return ActivityWorkspace(entries: entries, manage: { section = .storage }, copy: copyReport,
-                                 reviewSource: revealManagedItem, model: model, linkedJob: $activityLinkJob)
+                                 revealItem: revealManagedItem, model: model, linkedJob: $activityLinkJob)
     }
 
     /// Reveal an item opened from Activity, clearing storage filters if they hide it.
@@ -1381,35 +1531,51 @@ struct DesktopView: View {
         switch category {
         case .storage:
             Form {
-            SwiftUI.Section("Dropbox") {
-                if let root = environment?["dropbox"] as? String {
-                    LabeledContent("Local folder", value: root).textSelection(.enabled)
-                    if dropboxUnavailable {
-                        Label("Dropbox folder unavailable", systemImage: "exclamationmark.icloud")
-                        Text(dropboxReconnectMessage).font(.callout).foregroundStyle(.secondary)
+                SwiftUI.Section("Dropbox") {
+                    if let root = environment?["dropbox"] as? String {
+                        LabeledContent("Local folder") {
+                            Text((root as NSString).abbreviatingWithTildeInPath)
+                                .textSelection(.enabled).multilineTextAlignment(.trailing).help(root)
+                        }
+                        if dropboxUnavailable {
+                            Label("Dropbox folder unavailable", systemImage: "exclamationmark.icloud")
+                                .foregroundStyle(Brand.warning)
+                            Text(dropboxReconnectMessage).font(.callout).foregroundStyle(.secondary)
+                        } else {
+                            Button("Show Dropbox Folder in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: root)])
+                            }
+                        }
+                    }
+                    if let bytes = model.status["dropbox_free_bytes"] as? Int64, !dropboxUnavailable {
+                        LabeledContent("Free space on Dropbox volume",
+                                       value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                    }
+                    if model.items.isEmpty {
+                        if environment == nil, let root = model.status["discovered"] as? String {
+                            Button("Use Detected Dropbox") { configure(URL(fileURLWithPath: root)) }
+                                .buttonStyle(BrandPrimaryButton())
+                        }
+                        Button(environment == nil ? "Choose Dropbox Folder…" : "Change Dropbox Folder…") {
+                            choose(folder: true, prompt: "Choose") { configure($0) }
+                        }
                     }
                 }
-                if let bytes = model.status["free_bytes"] as? Int64 {
-                    LabeledContent("Free local space", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                }
-                if environment == nil, let root = model.status["discovered"] as? String {
-                    Button("Use Detected Dropbox") { configure(URL(fileURLWithPath: root)) }.buttonStyle(BrandPrimaryButton())
-                }
-                Button("Choose Folder…") { choose(folder: true, then: configure) }
-                    .disabled(!model.items.isEmpty)
                 if let root = environment?["dropbox"] as? String, let namespace = environment?["namespace"] as? String {
-                    LabeledContent("Managed directory", value: namespace)
-                    Button("Change Managed Directory…") {
-                        enter("Change managed directory", label: "Dropbox-relative directory", kind: .relative) { value in
-                            model.send([["command":"configure","dropbox":root,"namespace":value]])
+                    SwiftUI.Section("Managed Directory") {
+                        LabeledContent("Location inside Dropbox", value: namespace).textSelection(.enabled)
+                        if model.items.isEmpty {
+                            Button("Change Managed Directory…") {
+                                enter("Change managed directory", label: "Dropbox-relative directory", kind: .relative) { value in
+                                    model.send([["command":"configure", "dropbox":root, "namespace":value]])
+                                }
+                            }.disabled(dropboxUnavailable)
+                        } else {
+                            Text("Unmanage all items before changing the Dropbox folder or managed directory.")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
-                    }.disabled(!model.items.isEmpty || dropboxUnavailable)
+                    }
                 }
-                if !model.items.isEmpty {
-                    Text("The Dropbox folder and managed directory are fixed while this Mac has managed items.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
         case .service:
             Form {
@@ -1726,9 +1892,12 @@ struct DesktopView: View {
     }
 
     /// Configure the namespace after selecting the local Dropbox directory.
-    private func configure(_ url: URL) {
-        let namespace = ProcessInfo.processInfo.environment["DROPBOXMATE_TEST_NAMESPACE"] ?? "DropBoxMate"
-        model.send([["command":"configure", "dropbox":url.path, "namespace":namespace]])
+    private func configure(_ url: URL, onFailure: ((String) -> Void)? = nil, then: (() -> Void)? = nil) {
+        let namespace = environment?["namespace"] as? String
+            ?? ProcessInfo.processInfo.environment["DROPBOXMATE_TEST_NAMESPACE"] ?? "DropBoxMate"
+        model.send([["command":"configure", "dropbox":url.path, "namespace":namespace]], onFailure: onFailure) { _ in
+            then?()
+        }
     }
 
     /// Review the service plan before queueing it.
@@ -1768,8 +1937,10 @@ struct DesktopView: View {
         }
     }
 
-    private func choose(folder: Bool, then: @escaping (URL) -> Void) {
+    /// Present the system picker for a single local file or folder.
+    private func choose(folder: Bool, prompt: String? = nil, then: @escaping (URL) -> Void) {
         let dialog = NSOpenPanel()
+        if let prompt { dialog.prompt = prompt }
         dialog.canChooseFiles = !folder
         dialog.canChooseDirectories = true
         dialog.allowsMultipleSelection = false
@@ -1815,8 +1986,21 @@ private struct ActivityEntry: Identifiable {
 
     var kind: String { (record["action"] as? Record)?["kind"] as? String ?? "" }
     var operation: String {
-        ["preflight":"Source Check", "update_policy":"Policy Change", "exclude_path":"Add Exclusion"][kind]
-            ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
+        switch kind {
+        case "reconcile": return "Policy Run"
+        case "incremental": return "Continuous Backup"
+        case "preflight": return "Source Check"
+        case "update_policy": return "Policy Change"
+        case "exclude_path": return "Add Exclusion"
+        case "commit_archive": return "Release Archived Original"
+        case "unlink": return "Restore Ordinary Files"
+        case "release_linked_original": return "Release Retained Original"
+        case "transition": return "Change Storage Mode"
+        case "convert_reference": return "Convert Dropbox Reference"
+        case "remap_reference": return "Change Dropbox Location"
+        case "resolve": return "Resolve Conflict"
+        default: return kind.replacingOccurrences(of: "_", with: " ").capitalized
+        }
     }
     var state: String { record["state"] as? String ?? "" }
     var status: String { state.replacingOccurrences(of: "_", with: " ").capitalized }
@@ -1849,7 +2033,7 @@ private struct ActivityWorkspace: View {
     let entries: [ActivityEntry]
     let manage: () -> Void
     let copy: (ActivityEntry) -> Bool
-    let reviewSource: (String) -> Void
+    let revealItem: (String) -> Void
     @ObservedObject var model: StorageModel
     @Binding var linkedJob: Int?
     @Environment(\.colorScheme) private var scheme
@@ -1864,6 +2048,7 @@ private struct ActivityWorkspace: View {
         return entries.filter { entry in
             guard status == "All statuses" || entry.status == status else { return false }
             return query.isEmpty || [entry.name, entry.operation, entry.policy, entry.status, String(entry.id),
+                entry.kind.replacingOccurrences(of: "_", with: " "),
                 entry.record["error"] as? String ?? "", entry.record["current"] as? String ?? ""]
                 .contains { $0.localizedStandardContains(query) }
         }.sorted(using: sortOrder + [KeyPathComparator(\ActivityEntry.id, order: .reverse)])
@@ -1895,7 +2080,7 @@ private struct ActivityWorkspace: View {
                                     .accessibilityLabel("Current policy: \(entry.policy)")
                             }
                         }.help(entry.policy.isEmpty ? entry.name : "\(entry.name)\nCurrent policy: \(entry.policy)")
-                    }.width(min: 80, ideal: 106)
+                    }.width(min: 100, ideal: 145)
                     TableColumn("Operation", value: \.operation) { entry in
                         Text(entry.operation).lineLimit(2).help(entry.operation)
                     }.width(min: 85, ideal: 95)
@@ -1926,13 +2111,15 @@ private struct ActivityWorkspace: View {
             if !entries.isEmpty {
                 Divider()
                 HStack {
-                    Text("\(rows.count) of \(entries.count) operations")
+                    Text(rows.count == entries.count
+                         ? "\(rows.count.formatted()) \(rows.count == 1 ? "operation" : "operations")"
+                         : "\(rows.count.formatted()) of \(entries.count.formatted()) operations")
                     Spacer()
                 }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 8)
             }
         }
         .sheet(item: $opened) { entry in
-            ActivityDetail(entry: entry, model: model, copy: copy, reviewSource: reviewSource) { opened = nil }
+            ActivityDetail(entry: entry, model: model, copy: copy, revealItem: revealItem) { opened = nil }
                 .preferredColorScheme(scheme)
                 .id(entry.id)
         }
@@ -1952,17 +2139,7 @@ private struct ActivityWorkspace: View {
     /// Keep selection and filter controls available when active filters hide all operations.
     private func toolbar(_ rows: [ActivityEntry]) -> some View {
         HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("Search activity", text: $search).textFieldStyle(.plain)
-                if !search.isEmpty {
-                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                        .buttonStyle(.plain).accessibilityLabel("Clear activity search")
-                }
-            }
-            .padding(.horizontal, 9).padding(.vertical, 6)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.border(scheme)).allowsHitTesting(false) }
+            WorkspaceSearchField(title: "Search activity", prompt: "Search activity", query: $search)
             Picker("Status", selection: $status) {
                 Text("All statuses").tag("All statuses")
                 ForEach(["Queued", "Running", "Paused", "Completed", "Failed", "Recovery Required", "Cancelling", "Cancelled"], id: \.self) {
@@ -2025,7 +2202,7 @@ private struct ActivityDetail: View {
     let entry: ActivityEntry
     @ObservedObject var model: StorageModel
     let copy: (ActivityEntry) -> Bool
-    let reviewSource: (String) -> Void
+    let revealItem: (String) -> Void
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var files: [Record]?
@@ -2048,37 +2225,43 @@ private struct ActivityDetail: View {
         let item = model.items.first { ($0["item"] as? Record)?["id"] as? String == record["item"] as? String }
         let policy = item?["item"] as? Record ?? [:]
         VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: job.statusSymbol)
+                    .font(.system(size: 20, weight: .semibold)).foregroundStyle(job.statusColor)
+                    .frame(width: 42, height: 42)
+                    .background(job.statusColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(job.name).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    HStack(spacing: 6) {
+                        Text(job.operation).foregroundStyle(.secondary)
+                        Text("·").foregroundStyle(.secondary).accessibilityHidden(true)
+                        Text(job.status).fontWeight(.semibold).foregroundStyle(job.statusColor)
+                    }.font(.callout)
+                }
+                Spacer(minLength: 8)
+                if let id = policy["id"] as? String {
+                    Button("Open Managed Item") { close(); revealItem(id) }
+                }
+            }
+            .padding(.horizontal, 24).padding(.vertical, 16)
+            Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    FormHeading(title: job.name, symbol: job.statusSymbol, subtitle: "\(job.operation) · Job #\(job.id)")
-                    Label(job.status, systemImage: job.statusSymbol).font(.callout.weight(.semibold))
-                        .foregroundStyle(job.statusColor)
+                VStack(alignment: .leading, spacing: 14) {
                     if let error = record["error"] as? String {
                         GroupBox("Error") {
                             Text(error).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         }.foregroundStyle(.red)
                     }
-                    GroupBox("Operation Details") {
-                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
-                            detailRow("Queued", timestamp(record["queued"]))
-                            detailRow("Started", timestamp(record["started"]))
-                            detailRow("Finished", timestamp(record["finished"]))
-                            if let started = record["started"] as? Double, let finished = record["finished"] as? Double {
-                                detailRow("Duration", Duration.seconds(max(0, finished - started)).formatted(.units(allowed: [.hours, .minutes, .seconds])))
-                            }
-                            detailRow("Attempts", String(record["attempts"] as? Int ?? 0))
-                            if let total = record["total_files"] as? Int, let count = record["processed_files"] as? Int {
-                                detailRow("Entries checked", "\(count.formatted()) of \(total.formatted())")
-                                if job.canCancel && total > 0 {
-                                    ProgressView(value: Double(count), total: Double(total)).gridCellColumns(2)
-                                }
-                            }
-                            if record["processed_bytes"] is NSNumber { detailRow("Copied", ByteCountFormatter.string(fromByteCount: job.bytes, countStyle: .file)) }
-                            if let path = record["current"] as? String { detailRow(job.canCancel ? "Current path" : "Last path", path) }
-                            if let target = action["target"] as? String { detailRow("Target", target) }
-                            if let path = (action["folder"] as? String) ?? (action["path"] as? String) { detailRow("Selected path", path) }
-                            if let path = result["archive"] as? String { detailRow("Archive", path) }
-                        }.padding(.vertical, 6)
+                    operationSummary(job)
+                    if let target = action["target"] as? String {
+                        locationRow("Destination", target)
+                    }
+                    if let path = (action["folder"] as? String) ?? (action["path"] as? String) {
+                        locationRow("Selected path", path)
+                    }
+                    if let path = result["archive"] as? String {
+                        locationRow("Saved archive", path)
                     }
                     if let archive = result["archive"] as? String {
                         Button("Show Archive in Finder") {
@@ -2094,14 +2277,30 @@ private struct ActivityDetail: View {
                                 if count > (result["issues"] as? [Record] ?? []).count {
                                     Text("Showing the entries recorded by this scan.").font(.caption).foregroundStyle(.secondary)
                                 }
-                                if count > 0, let id = policy["id"] as? String {
-                                    Button("Open Managed Item") { close(); reviewSource(id) }
-                                }
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                         }
                     }
+                    fileActivity
+                    disclosure("Job Details") {
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
+                            detailRow("Job number", job.id.formatted())
+                            detailRow("Queued", timestamp(record["queued"]))
+                            if let started = record["started"] as? Double {
+                                detailRow("Started", timestamp(started))
+                                if let finished = record["finished"] as? Double {
+                                    detailRow("Finished", timestamp(finished))
+                                    detailRow("Duration", Duration.seconds(max(0, finished - started))
+                                        .formatted(.units(allowed: [.hours, .minutes, .seconds])))
+                                }
+                            }
+                            detailRow("Attempts", String(record["attempts"] as? Int ?? 0))
+                            if let path = record["current"] as? String {
+                                detailRow(job.canCancel ? "Current path" : "Last path", path)
+                            }
+                        }
+                    }
                     if let item {
-                        GroupBox("Current Storage Policy") {
+                        disclosure("Current Storage Policy") {
                             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
                                 if let name = storagePolicyName(policy) { detailRow("Policy", name) }
                                 if let source = (item["source_override"] as? String) ?? (policy["source"] as? String) {
@@ -2113,11 +2312,10 @@ private struct ActivityDetail: View {
                                 if let exclusions = policy["exclusions"] as? [String], !exclusions.isEmpty {
                                     detailRow("Exclusions", exclusions.joined(separator: ", "))
                                 }
-                            }.padding(.vertical, 6)
+                            }
                         }
                     }
-                    fileActivity
-                }.padding(24)
+                }.padding(.horizontal, 24).padding(.vertical, 16)
             }
             if let jobUpdateError {
                 Label(jobUpdateError, systemImage: "exclamationmark.circle")
@@ -2144,7 +2342,7 @@ private struct ActivityDetail: View {
             }
         }
         .frame(width: 640, height: 540)
-        .background(Brand.canvas(scheme))
+        .background(Color(nsColor: .textBackgroundColor))
         .onAppear(perform: loadFiles)
         .onChange(of: job.state) { _ in loadFiles() }
         .onReceive(model.$jobs.dropFirst()) { _ in
@@ -2156,6 +2354,58 @@ private struct ActivityDetail: View {
                 jobUpdateError = connection.message
             }
         }
+    }
+
+    /// Show overall counts and live progress before the job's technical details.
+    private func operationSummary(_ job: ActivityEntry) -> some View {
+        let record = job.record
+        let completed = record["processed_files"] as? Int
+        let total = record["total_files"] as? Int
+        let finished = record["finished"] as? Double
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 18) {
+                if let completed, let total {
+                    fact("Entries checked", "\(completed.formatted()) of \(total.formatted())")
+                }
+                if record["processed_bytes"] is NSNumber {
+                    fact("Copied", ByteCountFormatter.string(fromByteCount: job.bytes, countStyle: .file))
+                }
+                fact(finished == nil ? "Queued" : "Finished", timestamp(finished ?? job.queued))
+                Spacer(minLength: 0)
+            }
+            if job.canCancel, let completed, let total, total > 0 {
+                ProgressView(value: Double(min(completed, total)), total: Double(total))
+                    .accessibilityLabel("Entries checked")
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    /// Display a short operation value together with its label.
+    private func fact(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout.weight(.semibold)).monospacedDigit()
+        }.accessibilityElement(children: .combine)
+    }
+
+    /// Keep operational paths visible without showing the full diagnostics panel.
+    private func locationRow(_ title: String, _ path: String) -> some View {
+        LabeledContent(title) {
+            Text(path).textSelection(.enabled).multilineTextAlignment(.trailing)
+        }.font(.callout)
+    }
+
+    /// Keep optional timing and policy metadata available in the sheet.
+    private func disclosure<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        let details = content()
+        return DisclosureGroup {
+            details.padding(.top, 8)
+        } label: {
+            Text(title).font(.callout.weight(.semibold))
+        }
+        .padding(12).background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 9))
     }
 
     /// Render a labelled value that remains selectable for troubleshooting.
@@ -2196,7 +2446,10 @@ private struct ActivityDetail: View {
                         TextField("Search recorded paths", text: $fileSearch)
                         if current.canCancel { Button("Refresh", action: loadFiles) }
                     }
-                    Text("\(matching.count) of \(files.count) recorded · Large jobs show a sample")
+                    Text(matching.count == files.count
+                         ? "\(files.count.formatted()) recorded"
+                         : "\(matching.count.formatted()) of \(files.count.formatted()) recorded")
+                        .help("Large jobs show a sample of recorded transfers.")
                         .font(.caption).foregroundStyle(.secondary)
                     ForEach(Array(matching.enumerated()), id: \.offset) { _, file in
                         HStack(alignment: .firstTextBaseline) {
@@ -2281,71 +2534,116 @@ private struct CleanupPathSheet: View {
     private var searchTerm: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var resultCount: String {
-        let shown = paths.count.formatted()
-        if let matchingCount {
-            return "\(shown) of \(matchingCount.formatted()) \(matchingCount == 1 ? "matching entry" : "matching entries")"
-        }
-        return "\(shown) of \(review.count.formatted()) \(review.count == 1 ? "entry" : "entries")"
+        if loading && paths.isEmpty { return "" }
+        if error != nil && paths.isEmpty { return "" }
+        let total = matchingCount ?? review.count
+        if total == 0 { return "" }
+        let noun = total == 1 ? "entry" : "entries"
+        let label = matchingCount == nil ? noun : "matching \(noun)"
+        if paths.count == total { return "\(total.formatted()) \(label)" }
+        return "\(paths.count.formatted()) of \(total.formatted()) \(label)"
     }
 
     var body: some View {
         VStack(spacing: 0) {
             FormHeading(title: review.title, symbol: "folder",
-                        subtitle: "These paths are from your last scan. The checkbox on the Cleanup page selects the whole category.")
+                        subtitle: "These paths are from your last scan. The Cleanup checkbox selects the entire category.")
                 .padding(20)
-            if review.searchAvailable {
-                HStack {
-                    TextField("Search paths (case-sensitive)", text: $searchText)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit(applySearch)
-                    Button("Search", action: applySearch)
-                        .disabled(loading || searchTerm == query)
-                    if !searchText.isEmpty || !query.isEmpty {
-                        Button("Clear") {
-                            searchText = ""
-                            applySearch()
-                        }.disabled(loading)
-                    }
-                }.padding(.horizontal, 20).padding(.bottom, 12)
-            }
+            if review.searchAvailable { searchControls }
             Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
-                        Text(path)
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.vertical, 8)
-                        Divider()
-                    }
-                    if done && paths.isEmpty {
-                        Text(query.isEmpty ? "No entries in this scan." : "No paths match your search.")
-                            .foregroundStyle(.secondary).padding(.vertical, 8)
-                    }
-                }.padding(.horizontal, 20)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let error {
-                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
-                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+            pathList
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .textBackgroundColor))
+            if let error, !paths.isEmpty {
+                previewError(error).frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }
             FormFooter {
-                Text(resultCount)
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(resultCount).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                if loading {
-                    ProgressView().controlSize(.small).accessibilityLabel("Loading entries")
-                } else if !done {
+                if loading && !paths.isEmpty {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading more entries")
+                } else if !loading && !done {
                     Button(error == nil ? "Load More" : "Try Again", action: load)
                 }
                 Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
             }
         }
-        .frame(width: 560, height: 440)
+        .frame(width: 560, height: review.count > 4 ? 440 : 330)
         .background(Brand.canvas(scheme))
         .onAppear(perform: load)
+    }
+
+    /// Apply the search from its field, clear control or submit button.
+    private var searchControls: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Search paths (case-sensitive)", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Search cleanup paths")
+                .accessibilityHint("Matches letter case. Press Return to search.")
+                .onSubmit(applySearch)
+            if !searchText.isEmpty || !query.isEmpty {
+                Button {
+                    searchText = ""
+                    applySearch()
+                } label: {
+                    Label("Clear Search", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
+                }.buttonStyle(.borderless).disabled(loading)
+            }
+            Button("Search", action: applySearch)
+                .disabled(loading || searchTerm == query)
+        }.padding(.horizontal, 20).padding(.bottom, 12)
+    }
+
+    /// Display every recorded path, with a dedicated state when there are no rows.
+    @ViewBuilder private var pathList: some View {
+        if paths.isEmpty {
+            if let error {
+                previewError(error).padding(20)
+            } else if done {
+                VStack(spacing: 8) {
+                    Image(systemName: query.isEmpty ? "folder" : "magnifyingglass")
+                        .font(.title3).accessibilityHidden(true)
+                    Text(query.isEmpty ? "No entries in this scan" : "No paths match your search")
+                        .font(.callout.weight(.medium))
+                }.foregroundStyle(.secondary).padding(20)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text("Loading entries…").foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
+                        pathLabel(path)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 8)
+                        if index + 1 < paths.count { Divider() }
+                    }
+                }.padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityLabel("Recorded cleanup paths")
+            .id(query)
+        }
+    }
+
+    /// Emphasize the final path component while keeping the complete path selectable.
+    private func pathLabel(_ path: String) -> Text {
+        let nameStart = path.lastIndex(of: "/").map { path.index(after: $0) } ?? path.startIndex
+        let parent = Text(String(path[..<nameStart])).foregroundColor(.secondary)
+        let name = Text(String(path[nameStart...])).fontWeight(.semibold)
+        return Text("\(parent)\(name)")
+    }
+
+    /// Explain a failed preview request without discarding paths already loaded.
+    private func previewError(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
     }
 
     /// Start the filter from the beginning of the recorded category.
@@ -2385,6 +2683,9 @@ private struct CleanupView: View {
     @Binding var cleanup: CleanupState
     @State private var showingConfirmation = false
     @State private var pathReview: CleanupPathReview?
+    @State private var showingMaintenance = false
+    @State private var showingKeptGroups = false
+    @Environment(\.colorScheme) private var scheme
 
     /// A group of entries governed by the same cleanup rule.
     private struct Group: Identifiable {
@@ -2395,6 +2696,10 @@ private struct CleanupView: View {
         let bytes: Int64
         let partial: Bool
 
+        var countLabel: String {
+            "\(count.formatted()) \(count == 1 ? "entry" : "entries")"
+        }
+
         var selectable: Bool { id != "history" && id != "protected" }
     }
 
@@ -2402,16 +2707,16 @@ private struct CleanupView: View {
         let protectsReferences = cleanup.report?["reference_protection"] as? Bool == true
         let definitions = [
             ("excluded_backup", "Excluded files in Dropbox backups",
-             "Backup copies that now match your exclusions. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy."),
+             "Backups that match exclusions. If the source is missing, the backup may be the only copy."),
             ("excluded_recovery", "Recovery copies matching exclusions",
-             "Previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery."),
+             "Earlier versions matching exclusions. Trashing them removes the versions from Recovery."),
             ("untracked", "Recovery copies without a source record",
-             "Earlier or imported versions this Mac cannot match to an original path. Some may be the only remaining copy."),
+             "Versions without a known original path. Some may be the only copy."),
             ("history", "Other Recovery history",
-             "Previous versions with a recorded source that do not match current exclusions. Cleanup keeps them in Recovery."),
+             "Earlier versions whose original path is still included."),
             ("protected", protectsReferences ? "Protected Recovery copies" : "Recovery copies used by conflicts",
              protectsReferences ? "Cleanup keeps versions used by conflicts or covered by a registered Dropbox Reference." :
-                "Versions kept while a sync conflict is unresolved. Cleanup protects the copies needed to resolve it.")
+                "Versions needed to resolve a sync conflict.")
         ]
         let values = cleanup.report?["groups"] as? [String: Record] ?? [:]
         return definitions.compactMap { id, title, explanation in
@@ -2442,79 +2747,51 @@ private struct CleanupView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Button(cleanup.report == nil ? "Scan Cleanup" : "Scan Again", action: scan)
-                    .buttonStyle(BrandPrimaryButton())
-                    .disabled(!canRun)
-                if cleanup.running { ProgressView().controlSize(.small).accessibilityLabel("Cleanup in progress") }
-                if let progress = cleanup.progress {
-                    Button("Stop Cleanup") {
-                        progress.cancel()
-                        cleanup.message = "Stopping cleanup…"
-                    }.disabled(progress.isCancelled)
+        let available = groups.filter(\.selectable)
+        let kept = groups.filter { !$0.selectable }
+        return VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                scanControls
+                if let message = cleanup.message {
+                    Text(message).foregroundStyle(.secondary).textSelection(.enabled)
                 }
-                Spacer()
-                if let database = cleanup.report?["database"] as? Record, cleanup.progress == nil {
-                    VStack(alignment: .trailing, spacing: 4) {
-                        Button("Compact Database") { compact() }
-                            .help("Local database: \(size(database["bytes"] as? Int64 ?? 0)).")
-                            .disabled(!canRun)
-                        Text("Frees local database space and keeps job history.").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            if let message = cleanup.message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
-            if let error = cleanup.error {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.red).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let report = cleanup.report {
-                if report["skipped_offline"] as? Bool == true {
-                    Label("Some online-only folders could not be scanned.", systemImage: "icloud")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if let skippedBackups = report["skipped_backups"] as? Int, skippedBackups > 0 {
-                    Label(skippedBackups == 1
-                          ? "Skipped 1 backup folder whose managed path contains a symbolic link."
-                          : "Skipped \(skippedBackups.formatted()) backup folders whose managed paths contain symbolic links.",
-                          systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(Brand.warning)
+                if let error = cleanup.error {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if groups.isEmpty {
-                    Text("No cleanup entries found in the scanned folders.").foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                } else {
-                    Text(groups.contains(where: \.partial)
-                         ? "Each entry can be a file or folder. Sizes estimate space used on this Mac. A + marks an incomplete estimate."
-                         : "Each entry can be a file or folder. Sizes estimate space used on this Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    results
-                    Text("Dropbox can sync removals to other Macs. Emptying the Trash may free space on this Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(selectedCount.formatted()) selected")
-                            if selectedCount > 0 {
-                                Text("\(selectedSize) estimated on this Mac").font(.caption)
-                            }
-                        }.foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Move Selected to Trash…") { showingConfirmation = true }
-                            .disabled(!canRun || selectedCount == 0)
+                if let report = cleanup.report {
+                    scanNotes(report)
+                    if groups.isEmpty {
+                        ScanState(symbol: "checkmark.circle", title: "No cleanup entries",
+                                  description: "No removable copies or Recovery versions were found in the scanned folders.")
+                    } else {
+                        results(available: available, kept: kept)
                     }
+                } else if cleanup.message == nil && cleanup.error == nil {
+                    ScanState(symbol: "doc.text.magnifyingglass", title: "Find copies you can review",
+                              description: "Scan Dropbox backups and Recovery. Scanning leaves your files in place.")
                 }
-            } else {
-                if cleanup.message == nil && cleanup.error == nil {
-                    Text("Scan Recovery and Dropbox backups to see what you can clean up. The scan leaves your files in place.")
-                        .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if !available.isEmpty {
+                FormFooter {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(selectedCount == 0 ? "No entries selected" : "\(selectedCount.formatted()) selected")
+                            .font(.callout.weight(.semibold))
+                        if selectedCount > 0 {
+                            Text("\(selectedSize) estimated on this Mac")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.frame(minHeight: 34, alignment: .leading)
+                        .accessibilityElement(children: .combine)
+                    Spacer()
+                    Button("Move Selected to Trash…", role: .destructive) { showingConfirmation = true }
+                        .disabled(!canRun || selectedCount == 0)
                 }
-                Spacer()
             }
         }
-        .padding(16)
         .sheet(item: $pathReview) { review in
             CleanupPathSheet(review: review, model: model) { pathReview = nil }
         }
@@ -2523,59 +2800,171 @@ private struct CleanupView: View {
                             titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive, action: clean)
         } message: {
-            let categories = selectedGroups.map(\.title).joined(separator: "\n")
-            Text("\(categories)\n\n\(selectedSize) estimated on this Mac. Check that you have any files or versions you want to keep. Some selected copies may be the only version.\n\nDropBoxMate rechecks the selected entries before moving them to Trash. Dropbox can sync the removals to other Macs.")
+            let categories = selectedGroups.map { "• \($0.title) (\($0.countLabel))" }.joined(separator: "\n")
+            Text("\(categories)\n\n\(selectedSize) estimated on this Mac. Some entries may be the only copy. Local source files stay in place.\n\nDropBoxMate rechecks each entry before moving it. Dropbox can sync removals to other Macs.")
         }
     }
 
-    /// Show the effect and estimated local size of each group alongside its selection control.
-    private var results: some View {
-        let rows = groups
+    /// Show a first step or completed empty scan in the workspace.
+    private struct ScanState: View {
+        let symbol: String
+        let title: String
+        let description: String
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(title, systemImage: symbol)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Text(description)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    /// Keep scanning in the foreground and make local database maintenance available after a scan.
+    private var scanControls: some View {
+        HStack(spacing: 10) {
+            if cleanup.report == nil {
+                Button("Scan Cleanup", action: scan)
+                    .buttonStyle(BrandPrimaryButton())
+                    .disabled(!canRun)
+            } else {
+                Button("Scan Again", action: scan).disabled(!canRun)
+            }
+            if cleanup.running {
+                ProgressView().controlSize(.small).accessibilityLabel("Cleanup in progress")
+            }
+            if let progress = cleanup.progress {
+                Button("Stop Cleanup") {
+                    progress.cancel()
+                    cleanup.message = "Stopping cleanup…"
+                }.disabled(progress.isCancelled)
+            }
+            Spacer()
+            if let database = cleanup.report?["database"] as? Record, cleanup.progress == nil {
+                Button("Database Maintenance…") { showingMaintenance = true }
+                    .buttonStyle(.borderless)
+                    .disabled(!canRun)
+                    .popover(isPresented: $showingMaintenance, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Local Database").font(.headline).accessibilityAddTraits(.isHeader)
+                            Text("\(size(database["bytes"] as? Int64 ?? 0)) on this Mac. Compacting can free database space and keeps job history.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Compact Database") {
+                                showingMaintenance = false
+                                compact()
+                            }.disabled(!canRun)
+                        }.padding(16).frame(width: 260)
+                    }
+            }
+        }
+    }
+
+    /// Explain the limits of the scan before the user reviews the results.
+    @ViewBuilder private func scanNotes(_ report: Record) -> some View {
+        if report["skipped_offline"] as? Bool == true {
+            Label("Some online-only folders could not be scanned.", systemImage: "icloud")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if let skippedBackups = report["skipped_backups"] as? Int, skippedBackups > 0 {
+            Label(skippedBackups == 1
+                  ? "Skipped 1 backup folder with a symbolic link in its managed path."
+                  : "Skipped \(skippedBackups.formatted()) backup folders with symbolic links in their managed paths.",
+                  systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(Brand.warning)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Separate selectable copies from versions that Cleanup keeps.
+    private func results(available: [Group], kept: [Group]) -> some View {
+        let estimate = (available + kept).contains(where: \.partial)
+            ? "Estimated space on this Mac. A + marks an incomplete estimate."
+            : "Estimated space on this Mac."
         return ScrollView {
-            VStack(spacing: 0) {
-                ForEach(rows) { group in
-                    HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(available.isEmpty ? "Kept in Recovery" : "Copies Available to Review")
+                        .font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(estimate).font(.caption).foregroundStyle(.secondary)
+                }
+                if available.isEmpty {
+                    groupRows(kept)
+                } else {
+                    groupRows(available)
+                    if !kept.isEmpty {
+                        let count = kept.reduce(0) { $0 + $1.count }
+                        DisclosureGroup(isExpanded: $showingKeptGroups) {
+                            groupRows(kept).padding(.top, 8)
+                        } label: {
+                            Text("\(count.formatted()) \(count == 1 ? "entry" : "entries") kept in Recovery")
+                                .font(.callout.weight(.semibold))
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, 1)
+        }
+    }
+
+    /// Show each group's exact selection control, size and review action.
+    private func groupRows(_ rows: [Group]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(rows) { group in
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
                         if group.selectable {
-                            Toggle(group.title, isOn: Binding(
+                            Toggle(isOn: Binding(
                                 get: { cleanup.selected.contains(group.id) },
                                 set: { value in
                                     if value { cleanup.selected.insert(group.id) } else { cleanup.selected.remove(group.id) }
                                 }
-                            )).labelsHidden().toggleStyle(.checkbox).disabled(!canRun)
+                            )) {
+                                Text(group.title).font(.callout.weight(.semibold))
+                            }.toggleStyle(.checkbox).disabled(!canRun)
                                 .accessibilityHint(group.explanation)
                         } else {
-                            Image(systemName: "lock").foregroundStyle(.secondary).accessibilityHidden(true)
+                            Label(group.title, systemImage: "lock")
+                                .font(.callout.weight(.semibold))
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(group.title).font(.callout.weight(.semibold))
-                            Text(group.explanation).font(.caption).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if group.selectable, let token = previewToken {
-                                Button("Review Entries…") {
-                                    pathReview = CleanupPathReview(id: group.id, title: group.title,
-                                                                   count: group.count, token: token,
-                                                                   searchAvailable: cleanup.report?["preview_search_available"] as? Bool == true)
-                                }.buttonStyle(.link).disabled(!canRun)
-                                    .accessibilityLabel("Review entries in \(group.title)")
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                        VStack(alignment: .trailing, spacing: 4) {
-                            Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
-                            Text("\(group.count.formatted()) \(group.count == 1 ? "entry" : "entries")")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }.fixedSize()
-                    }.padding(12)
-                    if group.id != rows.last?.id { Divider() }
-                }
+                        Text(group.explanation).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 22)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text(size(group.bytes) + (group.partial ? "+" : ""))
+                            .font(.callout.monospacedDigit())
+                        Text(group.countLabel).font(.caption).foregroundStyle(.secondary)
+                        if group.selectable, let token = previewToken {
+                            Button("Review…") {
+                                pathReview = CleanupPathReview(id: group.id, title: group.title,
+                                                               count: group.count, token: token,
+                                                               searchAvailable: cleanup.report?["preview_search_available"] as? Bool == true)
+                            }.buttonStyle(.borderless).tint(Brand.accent).disabled(!canRun)
+                                .accessibilityLabel("Review entries in \(group.title)")
+                        }
+                    }.fixedSize()
+                }.padding(10)
+                if group.id != rows.last?.id { Divider() }
             }
-        }.frame(maxHeight: .infinity)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.border(scheme)).allowsHitTesting(false)
+        }
     }
 
     /// Scan once and preselect groups that currently match exclusions.
     private func scan() {
         guard canRun else { return }
+        showingKeptGroups = false
         cleanup = CleanupState(running: true, message: "Scanning for cleanup candidates…")
         model.scanCleanup { result, error in
             cleanup.report = result
@@ -2604,6 +2993,7 @@ private struct CleanupView: View {
             if skippedBackups { summary += " Some backup folders could not be rechecked because their managed paths contain symbolic links." }
             if failed > 0 { summary += " Couldn’t move \(failed.formatted()) entries." }
             if progress.isCancelled { summary += " Cleanup stopped." }
+            if moved > 0 { summary += " Emptying the Trash may free space on this Mac." }
             cleanup = CleanupState(message: summary, error: error)
         }
     }
@@ -2726,11 +3116,15 @@ private struct SettingsWorkspace<Actions: View>: View {
                         }
                     }
                 }.padding(10)
-            }.frame(width: 176).accessibilityLabel("Settings sections")
+            }
+            .frame(width: 184).background(Brand.canvas(scheme))
+            .accessibilityLabel("Settings sections")
             Divider()
             VStack(spacing: 0) {
-                FormHeading(title: category.rawValue, symbol: category.symbol, subtitle: "")
-                    .padding(20)
+                Label(category.rawValue, systemImage: category.symbol)
+                    .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.vertical, 15)
                 Divider()
                 if category.editsPreferences {
                     ScrollView {
@@ -2764,7 +3158,7 @@ private struct SettingsWorkspace<Actions: View>: View {
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.background(Brand.canvas(scheme))
+        }
     }
 
     private var processing: some View {
@@ -2983,8 +3377,6 @@ struct SetupView: View {
     @State private var saving = false
     @State private var failure: String?
 
-    private let symbols = ["backup":"arrow.up.doc", "sync":"arrow.triangle.2.circlepath",
-                           "linked":"link", "archive":"archivebox", "reference":"cloud"]
     private let summaries = ["backup":"Keep a copy of local changes.", "sync":"Keep both locations in sync.",
                              "linked":"Link the original path to Dropbox. Keep a recovery copy.",
                              "archive":"Remove the original only after you confirm the Dropbox upload.",
@@ -3027,7 +3419,7 @@ struct SetupView: View {
     private var valid: Bool {
         [nameIssue, destinationIssue, intervalIssue, retentionIssue, exclusionIssue].allSatisfy { $0 == nil }
     }
-    private var policySymbol: String { symbols[value.mode] ?? "folder" }
+    private var policySymbol: String { storagePolicySymbols[value.mode] ?? "folder" }
     private var primaryActionTitle: String {
         if !value.preview { return "Review Policy" }
         if value.editing { return "Save Changes" }
@@ -3037,23 +3429,31 @@ struct SetupView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 19) {
-                    FormHeading(
-                        title: value.preview ? "Review Storage Policy" : value.editing ? "Edit Storage Policy" : "Add Managed Item",
-                        symbol: value.preview ? "checklist" : "folder.badge.plus",
-                        subtitle: value.preview ? "" : "Choose what DropBoxMate should do with this item."
-                    )
-                    if !value.path.isEmpty {
-                        Label(value.path, systemImage: "folder")
-                            .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-                            .lineLimit(2).textSelection(.enabled)
-                    }
-                    if value.preview { review } else { fields }
-                    if let failure {
-                        Label(failure, systemImage: "exclamationmark.circle.fill")
-                            .foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 16) {
+                    if value.preview {
+                        FormHeading(title: "Review \(names[value.mode] ?? "Storage Policy")",
+                                    symbol: policySymbol, subtitle: effect)
+                        review
+                    } else {
+                        FormHeading(title: value.editing ? "Edit Storage Policy" : "Add Managed Item",
+                                    symbol: value.editing ? "slider.horizontal.3" : "folder.badge.plus",
+                                    subtitle: value.editing ? "" : "Choose how this item is stored in Dropbox.")
+                        if !value.path.isEmpty {
+                            Label(value.path, systemImage: "folder")
+                                .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                                .help(value.path)
+                        }
+                        fields
                     }
                 }.padding(24)
+            }.id(value.preview)
+            if let failure {
+                Label(failure, systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(Brand.warning).font(.callout).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24).padding(.vertical, 10)
             }
             FormFooter {
                 Button(value.preview ? "Back" : "Cancel") {
@@ -3076,8 +3476,8 @@ struct SetupView: View {
                 }.buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
                     .disabled(!valid || saving)
             }
-        }.frame(width: 590, height: value.preview ? 500 : (value.advanced ? 580 : 492))
-            .background(Brand.canvas(scheme)).interactiveDismissDisabled(saving)
+        }.frame(width: 590, height: value.preview ? 420 : (value.advanced ? 580 : 492))
+            .background(Color(nsColor: .textBackgroundColor)).interactiveDismissDisabled(saving)
     }
 
     private var fields: some View {
@@ -3095,7 +3495,7 @@ struct SetupView: View {
             }
             if let exclusionIssue {
                 Label(exclusionIssue, systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.callout).foregroundStyle(Brand.warning).fixedSize(horizontal: false, vertical: true)
             }
             HStack(alignment: .top, spacing: 12) {
                 LabelledField(title: "Name", placeholder: "Design files", text: $value.name, issue: nameIssue)
@@ -3185,9 +3585,10 @@ struct SetupView: View {
         let selected = value.mode == policy
         return Button {
             value.mode = policy
+            if exclusionIssue != nil { value.advanced = true }
         } label: {
             HStack(alignment: .top, spacing: 9) {
-                Image(systemName: symbols[policy] ?? "folder").frame(width: 18).foregroundStyle(Brand.accent)
+                Image(systemName: storagePolicySymbols[policy] ?? "folder").frame(width: 18).foregroundStyle(Brand.accent)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(names[policy] ?? policy).font(.subheadline.weight(.semibold))
                     Text(summaries[policy] ?? "").font(.caption).foregroundStyle(.secondary)
@@ -3203,13 +3604,12 @@ struct SetupView: View {
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
+    /// Summarize the exact source, destination, and rules that will be saved.
     private var review: some View {
-        var fields = [
-            ("Name", value.name),
-            ("Policy", names[value.mode] ?? value.mode),
-            ("Dropbox destination", value.destination),
-            ("Schedule", scheduleSummary)
-        ]
+        var fields = [("Name", value.name)]
+        if !value.path.isEmpty { fields.append(("Local source", value.path)) }
+        fields.append(("Dropbox destination", value.destination))
+        fields.append(("Schedule", scheduleSummary))
         if timedSchedules.contains(value.schedule) {
             fields.append(("Catch up", value.catchUp ? "On" : "Off"))
         }
@@ -3217,35 +3617,23 @@ struct SetupView: View {
             fields.append(("Deleted files", deletionRules[value.deletion] ?? value.deletion))
             if value.deletion == "retain" { fields.append(("Retention", "\(value.retentionDays) days")) }
         }
-        if !value.exclusions.isEmpty { fields.append(("Exclusions", value.exclusions)) }
+        if !value.exclusionPatterns.isEmpty { fields.append(("Exclusions", value.exclusions)) }
         fields.append(("Notifications", value.notifications ? "On" : "Off"))
 
-        return VStack(alignment: .leading, spacing: 0) {
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
-                ForEach(fields.indices, id: \.self) { index in
-                    GridRow {
-                        Text(fields[index].0)
-                            .font(.subheadline.weight(.semibold))
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text(fields[index].1)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.vertical, 10)
-                    Divider().gridCellUnsizedAxes(.horizontal)
-                }
+        return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 0) {
+            ForEach(fields.indices, id: \.self) { index in
+                GridRow {
+                    Text(fields[index].0).font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                    Text(fields[index].1).font(.callout).foregroundStyle(.secondary)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(.vertical, 8)
+                if index < fields.count - 1 { Divider().gridCellUnsizedAxes(.horizontal) }
             }
-            Label(effect, systemImage: policySymbol)
-                .font(.callout)
-                .foregroundStyle(Brand.accent)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 12)
-        }.padding(.horizontal, 16).padding(.vertical, 8)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
-            .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Brand.border(scheme)) }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(Brand.canvas(scheme), in: RoundedRectangle(cornerRadius: 10))
     }
 
 }
@@ -3299,13 +3687,20 @@ struct DropBoxMateApp: App {
                 .onAppear { delegate.openMainWindow = { openWindow(id: "main") } }
         }
             .handlesExternalEvents(matching: ["dropboxmate://activity"])
-            .defaultSize(width: 920, height: 650)
+            .defaultSize(width: 1050, height: 670)
             .windowStyle(.titleBar)
             .commands {
+                WorkspaceSearchCommands()
                 CommandGroup(replacing: .appSettings) {
                     Button("Settings…") {
                         NotificationCenter.default.post(name: .openDropBoxMateSettings, object: nil)
                     }.keyboardShortcut(",", modifiers: .command)
+                }
+                CommandGroup(replacing: .help) {
+                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                       let guide = URL(string: "https://github.com/lcherone/DropBoxMate/blob/v\(version)/docs/USING-DROPBOXMATE.md") {
+                        Button("DropBoxMate User Guide") { NSWorkspace.shared.open(guide) }
+                    }
                 }
             }
     }

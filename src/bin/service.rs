@@ -264,7 +264,9 @@ fn main() -> Result<()> {
     let mut watched = WatchRoots::new();
     let mut watch_coverage = BTreeMap::new();
     let mut watch_roots_unavailable = false;
+    let mut unavailable_items = BTreeSet::new();
     let mut events = BTreeSet::<PathBuf>::new();
+    let mut structural_changes = BTreeSet::<PathBuf>::new();
     let mut next_watch = watch_time()?;
     let mut last_event = Instant::now();
     let mut burst_started = Instant::now();
@@ -287,7 +289,27 @@ fn main() -> Result<()> {
             if let Err(error) = engine.schedule(schedule_floor, false) {
                 eprintln!("{error:#}");
             }
-            if let Ok(paths) = engine.watch_roots() {
+            if let Ok(item_roots) = engine.watch_roots() {
+                let mut paths = BTreeMap::new();
+                let mut currently_unavailable = BTreeSet::new();
+                for (id, roots) in item_roots {
+                    if let Some(roots) = roots {
+                        if unavailable_items.contains(&id) {
+                            events.extend(
+                                roots.source.iter().chain(&roots.sync_destination).cloned(),
+                            );
+                        }
+                        if let Some(source) = roots.source {
+                            paths.insert(source, true);
+                        }
+                        if let Some(destination) = roots.sync_destination {
+                            paths.entry(destination).or_insert(false);
+                        }
+                    } else {
+                        currently_unavailable.insert(id);
+                    }
+                }
+                unavailable_items = currently_unavailable;
                 let provider = engine
                     .configured_dropbox()
                     .ok()
@@ -310,7 +332,7 @@ fn main() -> Result<()> {
                 let mut roots = BTreeMap::new();
                 let paths = paths
                     .into_iter()
-                    .filter_map(|path| {
+                    .filter_map(|(path, is_source)| {
                         let metadata = path.metadata().ok();
                         let present = metadata.is_some();
                         let (watch, root) = if metadata.as_ref().is_some_and(|entry| entry.is_dir())
@@ -324,7 +346,7 @@ fn main() -> Result<()> {
                         if let Some(root) = root {
                             roots.insert(watch.clone(), (root.dev(), root.ino()));
                         }
-                        Some((path, (watch, present)))
+                        Some((path, (watch, present, is_source)))
                     })
                     .collect::<BTreeMap<_, _>>();
                 // A replacement directory can appear at the same path between polls.
@@ -334,9 +356,10 @@ fn main() -> Result<()> {
                     eprintln!("Could not refresh filesystem watches: {error}");
                 }
                 watch_coverage.retain(|path, _| paths.contains_key(path));
-                for (path, (watch, present)) in paths {
-                    // A sync destination may not exist until its first reconciliation.
-                    if !present && !watch_coverage.contains_key(&path) {
+                for (path, (watch, present, is_source)) in paths {
+                    // Remember an absent source on startup, including when its parent volume is missing.
+                    // A new sync destination can wait for the first reconciliation to create it.
+                    if !present && !is_source && !watch_coverage.contains_key(&path) {
                         continue;
                     }
                     let covered = watched
@@ -367,12 +390,21 @@ fn main() -> Result<()> {
                     if event.kind.is_access() {
                         continue;
                     }
-                    events.extend(
-                        event
-                            .paths
-                            .into_iter()
-                            .filter(|path| !is_staging_entry(path)),
-                    );
+                    let paths = event
+                        .paths
+                        .into_iter()
+                        .filter(|path| !is_staging_entry(path));
+                    // A rename may report just one of the paths and cross an exclusion boundary.
+                    if matches!(
+                        event.kind,
+                        EventKind::Modify(
+                            ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other
+                        ) | EventKind::Any
+                            | EventKind::Other
+                    ) {
+                        structural_changes.extend(paths.clone());
+                    }
+                    events.extend(paths);
                 }
                 _ => events.extend(watched.keys().cloned()),
             }
@@ -399,7 +431,8 @@ fn main() -> Result<()> {
                 || burst_started.elapsed() > Duration::from_secs(5))
         {
             let paths = std::mem::take(&mut events).into_iter().collect::<Vec<_>>();
-            if let Err(error) = engine.changed(&paths) {
+            let structural_changes = std::mem::take(&mut structural_changes);
+            if let Err(error) = engine.changed(&paths, &structural_changes) {
                 eprintln!("{error:#}");
             }
         }

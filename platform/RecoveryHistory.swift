@@ -10,10 +10,12 @@ struct RecoveryHistory: Identifiable {
 }
 
 /// A saved file or folder inside a Recovery version directory.
-struct RecoveryVersion: Identifiable {
+struct RecoveryVersion: Identifiable, Equatable {
     let url: URL
     let saved: Date
     let isDirectory: Bool
+    let device: dev_t
+    let inode: ino_t
 
     var id: URL { url }
     var name: String { url.lastPathComponent }
@@ -85,7 +87,8 @@ struct RecoveryContents {
                 guard let info = try? metadata(entry) else { skipped = true; continue }
                 let kind = info.st_mode & mode_t(S_IFMT)
                 guard kind == mode_t(S_IFREG) || kind == mode_t(S_IFDIR) else { continue }
-                versions.append(RecoveryVersion(url: entry, saved: version.saved, isDirectory: kind == mode_t(S_IFDIR)))
+                versions.append(RecoveryVersion(url: entry, saved: version.saved, isDirectory: kind == mode_t(S_IFDIR),
+                                                device: info.st_dev, inode: info.st_ino))
             }
         }
         versions.sort {
@@ -96,11 +99,12 @@ struct RecoveryContents {
         return Self(versions: versions, limited: limited, skipped: skipped)
     }
 
-    /// Check that a selected entry and its containing directories still exist before revealing it.
+    /// Confirm the scanned entry and its containing directories before revealing it.
     static func canReveal(_ version: RecoveryVersion, inside folder: URL) -> Bool {
         let versionFolder = version.url.deletingLastPathComponent()
         guard versionFolder.deletingLastPathComponent().path == folder.path, canOpen(versionFolder),
-              let info = try? metadata(version.url) else { return false }
+              let info = try? metadata(version.url),
+              info.st_dev == version.device, info.st_ino == version.inode else { return false }
         let kind = info.st_mode & mode_t(S_IFMT)
         return kind == mode_t(S_IFREG) || kind == mode_t(S_IFDIR)
     }
@@ -162,19 +166,22 @@ struct RecoveryHistorySheet: View {
     @Environment(\.colorScheme) private var scheme
     @State private var scan: RecoveryContents?
     @State private var search = ""
+    @FocusState private var searchFocused: Bool
     @State private var selection: URL?
     @State private var sortOrder = [KeyPathComparator(\RecoveryVersion.saved, order: .reverse)]
     @State private var refresh = 0
     @State private var scanError: String?
     @State private var revealError: String?
 
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private var matches: [RecoveryVersion] {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return scan?.versions.filter { query.isEmpty || $0.name.localizedStandardContains(query) } ?? []
+        scan?.versions.filter { query.isEmpty || $0.name.localizedStandardContains(query) } ?? []
     }
 
     var body: some View {
         let rows = matches
+        let selected = rows.first { $0.id == selection }
         let date = Date.FormatStyle.dateTime.year().month(.abbreviated).day().hour().minute().second()
         let exactDate = date.secondFraction(.fractional(3))
         let repeated = Self.repeatedSaveLabels(rows, format: exactDate)
@@ -185,11 +192,7 @@ struct RecoveryHistorySheet: View {
             if history.folder == nil {
                 message("No previous copies", detail: "Previous copies appear here as they are saved.")
             } else {
-                HStack(spacing: 10) {
-                    TextField("Search filenames", text: $search)
-                        .accessibilityLabel("Search Recovery filenames")
-                    Button("Refresh") { refresh += 1 }
-                }.padding(12)
+                searchControls(matching: rows.count)
                 Divider()
                 if let scanError {
                     message("Couldn’t read Recovery", detail: scanError)
@@ -226,6 +229,16 @@ struct RecoveryHistorySheet: View {
                                 .accessibilityLabel(detail)
                             }.width(min: 210, ideal: 235)
                         }
+                        .tableStyle(.inset(alternatesRowBackgrounds: false))
+                        .contextMenu(forSelectionType: URL.self) { selection in
+                            if let version = rows.first(where: { selection.contains($0.id) }) {
+                                Button("Show in Finder") { reveal(version) }
+                            }
+                        } primaryAction: { selection in
+                            if let version = rows.first(where: { selection.contains($0.id) }) {
+                                reveal(version)
+                            }
+                        }
                         if let notice {
                             Text(notice)
                                 .font(.caption).foregroundStyle(.secondary)
@@ -249,21 +262,56 @@ struct RecoveryHistorySheet: View {
                     }
                 }
                 Spacer()
-                Button("Show in Finder") {
-                    guard let entry = rows.first(where: { $0.id == selection }),
-                          let folder = history.folder, RecoveryContents.canReveal(entry, inside: folder) else {
-                        revealError = "This version is unavailable. Refresh the list and try again."
-                        return
-                    }
-                    revealError = nil
-                    NSWorkspace.shared.activateFileViewerSelecting([entry.url])
-                }.disabled(!rows.contains { $0.id == selection })
-                Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
+                if history.folder == nil {
+                    Button("Done", action: close)
+                        .buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Done", action: close).keyboardShortcut(.cancelAction)
+                    Button("Show in Finder") {
+                        if let selected { reveal(selected) }
+                    }.buttonStyle(BrandPrimaryButton()).disabled(selected == nil)
+                }
             }
         }
-        .frame(width: 620, height: 440)
+        .frame(width: 620, height: history.folder == nil ? 220 : 440)
         .background(Brand.canvas(scheme))
         .task(id: refresh) { await load() }
+    }
+
+    /// Filter the scanned copies and show how many versions match.
+    private func searchControls(matching: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Search filenames", text: $search)
+                .textFieldStyle(.roundedBorder).focused($searchFocused)
+                .accessibilityLabel("Search Recovery filenames")
+            if !search.isEmpty {
+                Button {
+                    search = ""
+                    searchFocused = true
+                } label: {
+                    Label("Clear Search", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
+                }.buttonStyle(.borderless)
+            }
+            if let scan, !scan.versions.isEmpty {
+                let total = scan.versions.count
+                let noun = total == 1 ? "version" : "versions"
+                Text(query.isEmpty ? "\(total.formatted()) \(noun)" : "\(matching.formatted()) of \(total.formatted()) \(noun)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Button("Refresh") { refresh += 1 }
+                .disabled(scan == nil && scanError == nil)
+        }.padding(.horizontal, 20).padding(.vertical, 12)
+    }
+
+    /// Recheck a saved copy immediately before handing its path to Finder.
+    private func reveal(_ version: RecoveryVersion) {
+        guard let folder = history.folder, RecoveryContents.canReveal(version, inside: folder) else {
+            revealError = "This version is unavailable. Refresh the list and try again."
+            return
+        }
+        revealError = nil
+        NSWorkspace.shared.activateFileViewerSelecting([version.url])
     }
 
     /// Index same-name versions by saved second and label any copies that still share a displayed time.
@@ -306,8 +354,8 @@ struct RecoveryHistorySheet: View {
     /// Scan off the interface thread and discard work when the sheet closes or reloads.
     @MainActor private func load() async {
         guard let folder = history.folder else { return }
+        let selectedBeforeRefresh = scan?.versions.first { $0.id == selection }
         scan = nil
-        selection = nil
         scanError = nil
         revealError = nil
         let worker = Task.detached(priority: .userInitiated) { try RecoveryContents.load(folder) }
@@ -317,9 +365,17 @@ struct RecoveryHistorySheet: View {
             } onCancel: {
                 worker.cancel()
             }
-            if !Task.isCancelled { scan = result }
+            if !Task.isCancelled {
+                scan = result
+                selection = selectedBeforeRefresh.flatMap { selected in
+                    result.versions.contains(selected) ? selected.id : nil
+                }
+            }
         } catch {
-            if !Task.isCancelled { scanError = error.localizedDescription }
+            if !Task.isCancelled {
+                selection = nil
+                scanError = error.localizedDescription
+            }
         }
     }
 }

@@ -18,6 +18,34 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
     }
 
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    /// Adapt the folder-and-drive mark to the menu bar’s monochrome appearance.
+    private lazy var idleIcon: NSImage = {
+        let image = NSImage(size: NSSize(width: 18, height: 16), flipped: true) { _ in
+            NSColor.black.setStroke()
+            let folder = NSBezierPath()
+            folder.move(to: NSPoint(x: 3, y: 8.5))
+            folder.line(to: NSPoint(x: 4, y: 2.5))
+            folder.line(to: NSPoint(x: 7, y: 2.5))
+            folder.line(to: NSPoint(x: 8.5, y: 4))
+            folder.line(to: NSPoint(x: 14, y: 4))
+            folder.line(to: NSPoint(x: 15, y: 8.5))
+            folder.lineWidth = 1.4
+            folder.lineCapStyle = .round
+            folder.lineJoinStyle = .round
+            folder.stroke()
+
+            let drive = NSBezierPath(roundedRect: NSRect(x: 1.5, y: 8.5, width: 15, height: 5.2), xRadius: 1.7, yRadius: 1.7)
+            drive.lineWidth = 1.4
+            drive.stroke()
+
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 4, y: 10.5, width: 3.6, height: 1.2), xRadius: 0.6, yRadius: 0.6).fill()
+            NSBezierPath(ovalIn: NSRect(x: 12.7, y: 10.4, width: 1.4, height: 1.4)).fill()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
     private let worker = DispatchQueue(label: "local.dropboxmate.menu")
     private var timer: Timer?
     private var previous: Set<String>?
@@ -137,7 +165,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
         if batteryPaused { pauseStatuses.append("Processing paused on battery") }
         if pauseStatuses.isEmpty && jobPaused { pauseStatuses.append("Processing paused") }
         let state: String
-        let symbol: String
+        let symbol: String?
         switch true {
         case snapshot == nil: (state, symbol) = (connectionTitle, "exclamationmark.icloud")
         case environment == nil: (state, symbol) = ("Dropbox setup required", "externaldrive")
@@ -148,11 +176,15 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             (state, symbol) = ("Attention required", "exclamationmark.icloud")
         case !pauseStatuses.isEmpty: (state, symbol) = (pauseStatuses[0], "pause.circle")
         case pendingCount > 0: (state, symbol) = ("Working", "arrow.triangle.2.circlepath")
-        default: (state, symbol) = ("Idle", "externaldrive")
+        default: (state, symbol) = ("Idle", nil)
         }
         let statuses = [state] + pauseStatuses.filter { $0 != state }
         let summary = "DropBoxMate: " + statuses.joined(separator: ". ")
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: summary)
+        if let symbol {
+            statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: summary)
+        } else {
+            statusItem.button?.image = idleIcon
+        }
         statusItem.button?.toolTip = summary
         statusItem.button?.setAccessibilityLabel(summary)
         let menu = NSMenu()
@@ -178,7 +210,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             if status["dropbox_available"] as? Bool != false,
                let dropbox = environment?["dropbox"] as? String, let namespace = environment?["namespace"] as? String {
                 if snapshot?.items.contains(where: isReadyToReconcile) == true {
-                    append("Reconcile Active Items", #selector(reconcile), to: menu)
+                    append("Run Ready Items", #selector(reconcile), to: menu)
                 }
                 let item = append("Open Managed Folder", #selector(openFolder(_:)), to: menu)
                 item.representedObject = URL(fileURLWithPath: dropbox).appendingPathComponent(namespace)
@@ -251,8 +283,10 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
                     ($0["id"] as? Int ?? id) < id && $0["state"] as? String == "completed"
                 })
             guard state != "completed" || major else { continue }
+            let operation = ["reconcile": "Policy Run", "incremental": "Continuous Backup"][kind]
+                ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
             post("job-\(id)", title: state == "completed" ? "DropBoxMate operation completed" : "DropBoxMate needs attention",
-                body: job["error"] as? String ?? kind.replacingOccurrences(of: "_", with: " ").capitalized,
+                body: job["error"] as? String ?? operation,
                 job: id, canRetry: state != "completed")
         }
     }

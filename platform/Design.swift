@@ -17,44 +17,48 @@ enum Brand {
             : NSColor(srgbRed: 133/255, green: 67/255, blue: 0, alpha: 1)
     })
 
-    /// Use a softer surface around forms while keeping native text contrast.
+    /// Use a neutral secondary surface behind navigation and forms.
     static func canvas(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(red: 21/255, green: 35/255, blue: 31/255)
-            : Color(red: 241/255, green: 245/255, blue: 241/255)
+        scheme == .dark ? Color(white: 37/255) : Color(white: 245/255)
     }
 
     /// Set the field border according to appearance.
     static func border(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? .white.opacity(0.15) : Color(red: 215/255, green: 226/255, blue: 218/255)
+        scheme == .dark ? .white.opacity(0.15) : Color(white: 217/255)
     }
 }
 
-/// An original storage mark shared by the app icon and sidebar.
+/// A folder and drive shared by the app icon and sidebar.
 struct BrandMark: View {
     var body: some View {
         GeometryReader { proxy in
             let side = min(proxy.size.width, proxy.size.height)
             ZStack {
                 RoundedRectangle(cornerRadius: side * 0.24)
-                    .fill(Brand.ink)
+                    .fill(LinearGradient(
+                        colors: [Color(red: 38/255, green: 77/255, blue: 63/255), Brand.ink],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ))
                 Path { path in
-                    path.move(to: CGPoint(x: side * 0.24, y: side * 0.47))
-                    path.addLine(to: CGPoint(x: side * 0.34, y: side * 0.29))
-                    path.addLine(to: CGPoint(x: side * 0.66, y: side * 0.29))
-                    path.addLine(to: CGPoint(x: side * 0.76, y: side * 0.47))
-                }.stroke(.white, style: StrokeStyle(lineWidth: side * 0.049, lineCap: .round, lineJoin: .round))
+                    path.move(to: CGPoint(x: side * 0.24, y: side * 0.52))
+                    path.addLine(to: CGPoint(x: side * 0.28, y: side * 0.29))
+                    path.addLine(to: CGPoint(x: side * 0.41, y: side * 0.29))
+                    path.addLine(to: CGPoint(x: side * 0.48, y: side * 0.36))
+                    path.addLine(to: CGPoint(x: side * 0.72, y: side * 0.36))
+                    path.addLine(to: CGPoint(x: side * 0.76, y: side * 0.52))
+                }.stroke(.white, style: StrokeStyle(lineWidth: side * 0.055, lineCap: .round, lineJoin: .round))
                 RoundedRectangle(cornerRadius: side * 0.065)
                     .fill(Brand.mint)
-                    .frame(width: side * 0.55, height: side * 0.27)
-                    .position(x: side * 0.5, y: side * 0.585)
+                    .frame(width: side * 0.61, height: side * 0.25)
+                    .position(x: side * 0.5, y: side * 0.62)
                 Capsule()
                     .fill(Brand.ink)
-                    .frame(width: side * 0.15, height: side * 0.04)
-                    .position(x: side * 0.37, y: side * 0.585)
+                    .frame(width: side * 0.16, height: side * 0.044)
+                    .position(x: side * 0.35, y: side * 0.62)
                 Circle()
                     .fill(Brand.forest)
-                    .frame(width: side * 0.055)
-                    .position(x: side * 0.66, y: side * 0.585)
+                    .frame(width: side * 0.064, height: side * 0.064)
+                    .position(x: side * 0.68, y: side * 0.62)
             }.frame(width: side, height: side)
         }.aspectRatio(1, contentMode: .fit).accessibilityHidden(true)
     }
@@ -131,6 +135,7 @@ struct FormFooter<Actions: View>: View {
 /// Path formats accepted by the desktop forms.
 enum PathInputKind: Equatable {
     case existing, absolute, relative
+    case restore(suggestedName: String)
 
     var placeholder: String {
         self == .relative ? "Projects/Design" : "/Users/…"
@@ -176,7 +181,12 @@ struct LocalPathView: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
-                FormHeading(title: title, symbol: "folder", subtitle: "")
+                FormHeading(title: title, symbol: "folder",
+                            subtitle: restoreName == nil ? "" : "Choose a folder or enter a new path outside Dropbox.")
+                if let restoreName {
+                    Button("Choose Folder…") { chooseRestoreFolder(for: restoreName) }
+                        .disabled(submitting)
+                }
                 LabelledField(title: label, placeholder: kind.placeholder, text: $path, symbol: "folder",
                               issue: kind.issue(for: path) ?? submissionIssue)
                     .onChange(of: path) { _ in submissionIssue = nil }
@@ -193,6 +203,29 @@ struct LocalPathView: View {
                     .disabled(!canContinue)
             }
         }.frame(width: 490).background(Brand.canvas(scheme))
+    }
+
+    /// Returns the original item's name for a new restore destination.
+    private var restoreName: String? {
+        guard case .restore(let suggestedName) = kind else { return nil }
+        return suggestedName
+    }
+
+    /// Fill in a path under the chosen folder for review before sending it to the service.
+    private func chooseRestoreFolder(for name: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Folder"
+        if path.hasPrefix("/") {
+            panel.directoryURL = URL(fileURLWithPath: path).deletingLastPathComponent()
+        }
+        panel.begin { result in
+            if result == .OK, let folder = panel.url {
+                path = folder.appendingPathComponent(name).path
+            }
+        }
     }
 
     /// Submit from either the path field or the Continue button after validating the same value.
@@ -282,6 +315,66 @@ struct WorkspaceNavigationButton: View {
             .background(selected ? Brand.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+}
+
+/// Allows the active workspace's search field to receive the Find command.
+private struct WorkspaceFindKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
+extension FocusedValues {
+    fileprivate var workspaceFind: (() -> Void)? {
+        get { self[WorkspaceFindKey.self] }
+        set { self[WorkspaceFindKey.self] = newValue }
+    }
+}
+
+/// Exposes Find when the current workspace has a search field.
+struct WorkspaceSearchCommands: Commands {
+    @FocusedValue(\.workspaceFind) private var find
+
+    var body: some Commands {
+        CommandGroup(after: .textEditing) {
+            Button("Find…") { find?() }
+                .keyboardShortcut("f")
+                .disabled(find == nil)
+        }
+    }
+}
+
+/// A workspace search field with consistent focus and a keyboard-accessible clear action.
+struct WorkspaceSearchField: View {
+    let title: String
+    let prompt: String
+    @Binding var query: String
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField(title, text: $query, prompt: Text(prompt))
+                .textFieldStyle(.plain)
+                .accessibilityLabel(title)
+                .focused($focused)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    focused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 6)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(focused ? Brand.accent : Brand.border(scheme), lineWidth: focused ? 1.5 : 1)
+                .allowsHitTesting(false)
+        }
+        .focusedSceneValue(\.workspaceFind) { focused = true }
     }
 }
 

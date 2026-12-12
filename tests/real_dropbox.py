@@ -768,6 +768,20 @@ def main():
             assert (partial_copy / "included").read_text() == "archived bytes"
             assert not (partial_copy / "omitted").exists()
 
+            retained_archive = directory("archive-with-retained-files")
+            put(retained_archive / "current", "current source")
+            put(retained_archive / "earlier", "preserved archive entry")
+            retained_archive_id = add("archive-with-retained-files", "archive", retained_archive)
+            job(retained_archive_id)
+            (retained_archive / "earlier").unlink()
+            job(retained_archive_id)
+            job(retained_archive_id, "verify")
+            refused = job(retained_archive_id, "commit_archive", "failed", cloud_confirmed=True)
+            assert "additional files or folders" in refused["error"]
+            assert (retained_archive / "current").read_text() == "current source"
+            retained_copy = root / "Archives/archive-with-retained-files"
+            assert (retained_copy / "earlier").read_text() == "preserved archive entry"
+
             reference_path = root / "reference.txt"
             put(reference_path, "Dropbox only")
             id_ref = add("reference", "reference", destination=namespace / "reference.txt")
@@ -979,6 +993,9 @@ def main():
             put(payload / "file", "reserve")
             reserve = add("reserve", "backup", payload)
             assert "reserve" in job(reserve, outcome="failed")["error"]
+            compression = job(reserve, kind="compressed_backup", outcome="failed")
+            assert "temporary disk space" in compression["error"]
+            assert not list(state_a.glob("compressed-*"))
             call(state_a, "preferences", value={})
             job(reserve)
             assert (root / "Managed/reserve/file").read_text() == "reserve"
@@ -1076,7 +1093,9 @@ def main():
             wait(lambda: (root / "Managed/watch/change").read_text() == "edited while volume was absent",
                  "restored continuous watch did not catch up")
             temporary_dropbox = directory("temporary-provider")
-            provider_source = directory("provider-watch")
+            provider_volume = directory("provider-volume")
+            provider_source = provider_volume / "provider-watch"
+            provider_source.mkdir()
             put(provider_source / "file", "before provider outage")
             provider_state = local / "provider"
             provider_service = start(provider_state)
@@ -1088,6 +1107,23 @@ def main():
             ))
             provider_copy = temporary_dropbox / "DropBoxMate/Managed/provider-watch/file"
             wait(provider_copy.is_file, "continuous provider test did not begin")
+            provider_destination = provider_copy.parent
+            saved_destination = local / "saved-destination"
+            unrelated_destination = directory("unrelated-destination")
+            put(unrelated_destination / "file", "unrelated bytes")
+            provider_destination.rename(saved_destination)
+            provider_destination.symlink_to(unrelated_destination)
+            try:
+                time.sleep(3)
+                put(provider_source / "file", "edited while destination was invalid")
+                time.sleep(3)
+                assert (saved_destination / "file").read_text() == "before provider outage"
+            finally:
+                provider_destination.unlink()
+                saved_destination.rename(provider_destination)
+            wait(lambda: provider_copy.read_text() == "edited while destination was invalid",
+                 "restored managed destination did not catch up")
+            assert (unrelated_destination / "file").read_text() == "unrelated bytes"
             detached_provider = local / "detached-provider"
             temporary_dropbox.rename(detached_provider)
             try:
@@ -1123,6 +1159,20 @@ def main():
                 detached_provider.rename(temporary_dropbox)
             wait(lambda: provider_copy.read_text() == "edited before Dropbox was ready at startup",
                  "Backup never caught up after an unavailable Dropbox startup")
+            latest_job = max(row["id"] for row in call(provider_state, "jobs"))
+            provider_service.terminate()
+            provider_service.wait(timeout=5)
+            detached_source_volume = provider_volume.rename(local / "detached-provider-volume")
+            try:
+                put(detached_source_volume / "provider-watch/file", "edited before the source volume returned")
+                provider_service = start(provider_state)
+                wait(lambda: any(row["item"] == provider_id and row["id"] > latest_job and row["state"] == "failed"
+                                 for row in call(provider_state, "jobs")), "startup Backup did not see the absent source")
+                time.sleep(2.5)
+            finally:
+                detached_source_volume.rename(provider_volume)
+            wait(lambda: provider_copy.read_text() == "edited before the source volume returned",
+                 "Backup never caught up after its source volume returned")
             swap_source = directory("swap-sync-source")
             put(swap_source / "file", "before replacement")
             call(provider_state, "add", review_first=False, item=dict(

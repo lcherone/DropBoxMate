@@ -12,7 +12,7 @@ Use a Mac with Rust and the macOS command-line tools installed. DropBoxMate targ
 scripts/package.sh
 ```
 
-Open `dist/DropBoxMate.dmg` and drag the app to Applications. For a local app bundle without the disk image, use `scripts/package.sh --app-only`. The default signature is ad hoc. A failed build or verification keeps the previous package in `dist/`.
+Open `dist/DropBoxMate.dmg` and drag DropBoxMate onto the Applications shortcut in the mounted image. For a local app bundle without the disk image, use `scripts/package.sh --app-only`. The default signature is ad hoc. A failed build or verification keeps the previous package in `dist/`.
 
 Set `CARGO_TARGET_DIR` to reuse a Rust build directory. The app bundle and disk image still go in this checkout’s `dist/` directory. Packaging builds the Rust helpers and Swift app for the same Mac architecture.
 
@@ -56,7 +56,7 @@ scripts/package.sh --app-only
 )
 ```
 
-For desktop testing, launch the app with separate operational state and a sample project. The terminal prints the folders to use. In **Settings → Storage**, choose the temporary Dropbox folder with **Choose Folder…**. In **Managed Storage**, add the sample project. Quit DropBoxMate with **Command–Q** to stop the fixture service and remove the temporary files.
+For desktop testing, launch the app with separate operational state and a sample project. The terminal prints the folders to use. In **Settings → Storage**, choose the temporary Dropbox folder with **Choose Dropbox Folder…**. In **Managed Storage**, add the sample project. Quit DropBoxMate with **Command–Q** to stop the fixture service and remove the temporary files.
 
 ```sh
 (
@@ -90,6 +90,8 @@ When documenting an issue or preparing a change, include the operation, expected
 
 ## Product artwork
 
-The [brand assets](assets/branding/) include an editable hero, a storage mark, and wordmarks for light and dark backgrounds. The [social preview](assets/branding/social-preview.png) is sized at 1280 × 640 for repository sharing. Upload it in the repository’s GitHub social preview settings to update the image shown when someone shares the repository.
+The [brand assets](assets/branding/) include an editable banner, the folder-and-drive mark, and wordmarks for light and dark backgrounds. The desktop sidebar and bundled macOS icon use `BrandMark` in [Design.swift](../platform/Design.swift).
+
+The [social preview](assets/branding/social-preview.png) is a 1280 × 640 image for GitHub. Edit its [vector source](assets/branding/social-preview.svg) and export at the same size. Upload the image in the repository’s social preview settings.
 
 The screenshots and walkthrough were captured from the running app with synthetic projects, using the same interface code as the local build.
