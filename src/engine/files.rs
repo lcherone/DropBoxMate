@@ -327,6 +327,12 @@ pub(super) fn source_size(path: &Path, excludes: &GlobSet) -> Result<(u64, u64)>
     Ok((bytes, count))
 }
 
+/// Compare an existing directory's device with its parent's device.
+pub(super) fn is_mount_boundary(path: &Path, metadata: &fs::Metadata) -> Result<bool> {
+    let parent = path.parent().context("Dropbox folder has no parent")?;
+    Ok(metadata.dev() != fs::metadata(parent)?.dev())
+}
+
 /// Report free bytes on the volume that would hold a destination.
 pub fn free_bytes(path: &Path) -> Result<u64> {
     let ancestor = path

@@ -27,6 +27,24 @@ struct Environment {
     namespace: PathBuf,
     #[serde(default)]
     provider: crate::storage::Provider,
+    #[serde(default)]
+    requires_mount: bool,
+}
+
+impl Environment {
+    /// Check the chosen Dropbox folder and any mount boundary captured during setup.
+    fn available_dropbox_root(&self) -> Result<PathBuf> {
+        let root = files::checked(&self.dropbox)?;
+        let metadata = fs::symlink_metadata(&root)
+            .ok()
+            .filter(fs::Metadata::is_dir)
+            .context("Dropbox directory is unavailable")?;
+        ensure!(
+            !self.requires_mount || files::is_mount_boundary(&root, &metadata).unwrap_or(false),
+            "Dropbox directory is unavailable"
+        );
+        Ok(root)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -429,8 +447,7 @@ impl Engine {
 
     fn root(&self) -> Result<PathBuf> {
         let env = self.environment()?;
-        ensure!(env.dropbox.is_dir(), "Dropbox directory is unavailable");
-        files::checked(&env.dropbox.join(env.namespace))
+        files::checked(&env.available_dropbox_root()?.join(env.namespace))
     }
 
     fn items(&self) -> Result<Vec<Managed>> {
@@ -3598,8 +3615,7 @@ impl Engine {
                 let env = self.get::<Environment>("environment")?;
                 let dropbox_folder = env
                     .as_ref()
-                    .and_then(|environment| files::checked(&environment.dropbox).ok())
-                    .filter(|path| path.is_dir());
+                    .and_then(|environment| environment.available_dropbox_root().ok());
                 let dropbox_free_bytes = dropbox_folder
                     .as_deref()
                     .and_then(|path| files::volume_free_bytes(path).ok());
@@ -3739,12 +3755,15 @@ impl Engine {
                     self.items()?.is_empty(),
                     "Remove existing item registrations before changing the root"
                 );
+                let requires_mount =
+                    files::is_mount_boundary(&dropbox, &fs::symlink_metadata(&dropbox)?)?;
                 self.set(
                     "environment",
                     &Environment {
                         dropbox,
                         namespace,
                         provider,
+                        requires_mount,
                     },
                 )?;
                 self.db
@@ -3904,6 +3923,13 @@ mod tests {
 
             let dropbox = fixture.join("dropbox");
             fs::create_dir(&dropbox)?;
+            engine.set(
+                "environment",
+                &json!({"dropbox":dropbox, "namespace":"DropBoxMate"}),
+            )?;
+            let legacy = engine.request(Request::Status)?;
+            assert!(legacy["dropbox_free_bytes"].is_u64());
+
             let status = engine.request(Request::Configure {
                 dropbox: dropbox.clone(),
                 namespace: "DropBoxMate".into(),
@@ -3911,6 +3937,17 @@ mod tests {
             assert!(status["dropbox_free_bytes"].is_u64());
             let dashboard = engine.request(Request::Dashboard { selected: None })?;
             assert!(dashboard["status"]["dropbox_free_bytes"].is_u64());
+
+            let mut mounted_environment = engine.environment()?;
+            mounted_environment.requires_mount = true;
+            engine.set("environment", &mounted_environment)?;
+            let status = engine.request(Request::Status)?;
+            assert_eq!(status["dropbox_available"], false);
+            assert_eq!(status["dropbox_free_bytes"], Value::Null);
+            assert!(engine.root().is_err());
+            assert!(!dropbox.join("DropBoxMate").exists());
+            mounted_environment.requires_mount = false;
+            engine.set("environment", &mounted_environment)?;
 
             let detached = fixture.join("detached");
             fs::rename(&dropbox, &detached)?;
@@ -3976,6 +4013,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let managed = Managed {
@@ -4027,6 +4065,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             engine.save(&Managed {
@@ -4201,6 +4240,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             fs::write(&destination, b"managed content")?;
@@ -4260,6 +4300,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let mut managed = Managed {
@@ -4309,6 +4350,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             for id in ["broken", "healthy"] {
@@ -4358,6 +4400,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let managed = Managed {
@@ -4448,6 +4491,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let managed = Managed {
@@ -4522,6 +4566,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let managed = Managed {
@@ -4710,6 +4755,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let managed = Managed {
@@ -4835,6 +4881,7 @@ mod tests {
                     dropbox,
                     namespace: PathBuf::from("namespace"),
                     provider: Default::default(),
+                    requires_mount: false,
                 },
             )?;
             let mut managed = Managed {
