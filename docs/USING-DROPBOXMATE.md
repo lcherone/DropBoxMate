@@ -10,9 +10,11 @@ In DropBoxMate, **Help → DropBoxMate User Guide** opens the guide for the inst
 
 ## Connect Dropbox
 
-Open **Settings** from the sidebar or press **Command–Comma**. Under **Storage**, use the detected folder or choose your existing local Dropbox folder. The default managed directory is `Dropbox/DropBoxMate`, where the app keeps managed copies, archives, recovery files and the portable manifest. The storage engine uses the local filesystem. The Dropbox desktop app handles upload, download and hydration.
+Open **Managed Storage**. If DropBoxMate finds a Dropbox folder, select **Use Detected Folder** or pick a different account with **Choose Folder…**. If no folder is detected, select **Choose Dropbox Folder…** and pick your existing local Dropbox folder. You can also connect from **Settings → Storage**.
 
-Use **Choose Folder…** when DropBoxMate can’t identify one Dropbox location or you want to use a specific account. If both a personal account and a team account are connected, check Dropbox’s Sync preferences for the correct folder. [Find your Dropbox folder](https://help.dropbox.com/installs/locate-dropbox-folder).
+If both a personal account and a team account are connected, check Dropbox’s Sync preferences for the correct folder. [Find your Dropbox folder](https://help.dropbox.com/installs/locate-dropbox-folder).
+
+The default managed directory is `Dropbox/DropBoxMate`. It contains managed copies, archives, Recovery files and the portable configuration. The Dropbox desktop app handles uploads and downloads.
 
 If DropBoxMate reports **Dropbox folder unavailable**, open **Storage Settings** to check the configured path. Reconnect the folder at that path to resume storage operations. Managed items and Activity remain available for review while the folder is offline. You can choose a different folder when this Mac has no managed items.
 
@@ -133,7 +135,7 @@ In **Managed Storage**, select a backup, sync or archive item and choose **Check
 
 Choose **Review Issues…** to see each path and why it was flagged. Use **Exclude → This Entry…** or choose an enclosing folder from **Exclude**, then select **Add to Exclusions** to save the rule and check the source again. In **Edit Policy → Scheduling and file rules**, use comma-separated glob patterns. Enter `node_modules` to skip that root folder and its contents, or `**/node_modules` to skip dependency folders at any depth.
 
-If the source issues are symbolic links you want to keep, choose **Create Compressed Backup…** in the review. The one-off `.tar.gz` snapshot preserves link paths and targets as link metadata, honors existing exclusions and goes into a separate Dropbox folder. Make offline files available or exclude unsupported entries before creating the snapshot. In **Activity**, open the completed job and use **Show Archive in Finder** to locate the snapshot. Extract it with a tar-compatible tool to restore it.
+If the source issues are symbolic links you want to keep, choose **Create Compressed Backup…** in the review. The one-off `.tar.gz` snapshot preserves link paths and targets as link metadata, honors existing exclusions and goes into a separate Dropbox folder. Make offline files available or exclude unsupported entries before creating the snapshot. The configured free-space reserve applies to the temporary archive and the verified Dropbox copy. In **Activity**, open the completed job and use **Show Archive in Finder** to locate the snapshot. Extract it with a tar-compatible tool to restore it.
 
 ## Review and clean up storage
 

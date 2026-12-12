@@ -34,7 +34,7 @@ DropBoxMate works with files in your local Dropbox folder. The Dropbox desktop a
 ## Install on your Mac
 
 1. Download the Apple silicon disk image from the [latest release](https://github.com/lcherone/DropBoxMate/releases/latest). Open it and drag DropBoxMate to **Applications**.
-2. With the Dropbox desktop app set up, open DropBoxMate. Under **Settings → Storage**, use **Use Detected Dropbox** if it appears, or select your local Dropbox folder with **Choose Folder…**.
+2. With the Dropbox desktop app set up, open DropBoxMate. In **Settings → Storage**, select **Use Detected Dropbox** if it appears, or choose your local Dropbox folder.
 3. Open **Managed Storage**, choose **Choose File or Folder…**, and review your first policy.
 
 The download is ad hoc signed and has no Apple notarisation. If macOS blocks the first launch, follow the [Open Anyway steps](https://support.apple.com/en-us/102445) after verifying the download source. Intel Mac users can [build from source](docs/DEVELOPMENT.md).

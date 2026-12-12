@@ -56,7 +56,7 @@ scripts/package.sh --app-only
 )
 ```
 
-For desktop testing, launch the app with separate operational state and a sample project. The terminal prints the folders to use. In **Settings → Storage**, choose the temporary Dropbox folder with **Choose Folder…**. In **Managed Storage**, add the sample project. Quit DropBoxMate with **Command–Q** to stop the fixture service and remove the temporary files.
+For desktop testing, launch the app with separate operational state and a sample project. The terminal prints the folders to use. In **Settings → Storage**, choose the temporary Dropbox folder with **Choose Dropbox Folder…**. In **Managed Storage**, add the sample project. Quit DropBoxMate with **Command–Q** to stop the fixture service and remove the temporary files.
 
 ```sh
 (
