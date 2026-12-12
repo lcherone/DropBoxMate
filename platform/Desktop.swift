@@ -3395,6 +3395,12 @@ struct DropBoxMateApp: App {
                         NotificationCenter.default.post(name: .openDropBoxMateSettings, object: nil)
                     }.keyboardShortcut(",", modifiers: .command)
                 }
+                CommandGroup(replacing: .help) {
+                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                       let guide = URL(string: "https://github.com/lcherone/DropBoxMate/blob/v\(version)/docs/USING-DROPBOXMATE.md") {
+                        Button("DropBoxMate User Guide") { NSWorkspace.shared.open(guide) }
+                    }
+                }
             }
     }
 }

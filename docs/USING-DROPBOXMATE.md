@@ -2,6 +2,12 @@
 
 [Back to the overview](../README.md)
 
+In DropBoxMate, **Help → DropBoxMate User Guide** opens the guide for the installed version in your browser.
+
+- **Set up** · [Connect Dropbox](#connect-dropbox) · [Pick a policy](#pick-a-policy) · [Choose backup deletion rules](#choose-how-backups-handle-deletions)
+- **Manage files** · [Use Finder](#use-dropboxmate-from-finder) · [Configure background work](#configure-background-work) · [Check a source](#check-a-source-and-create-a-compressed-backup) · [Change the storage mode](#change-the-storage-mode) · [Stop managing an item](#stop-managing-an-item)
+- **Restore and troubleshoot** · [Restore a local copy](#restore-a-local-copy) · [Resolve a sync conflict](#resolve-a-two-way-sync-conflict) · [Recover on another Mac](#recover-on-another-mac) · [Review Cleanup](#review-and-clean-up-storage) · [Inspect a problem](#inspect-a-problem)
+
 ## Connect Dropbox
 
 Open **Settings** from the sidebar or press **Command–Comma**. Under **Storage**, use the detected folder or choose your existing local Dropbox folder. The default managed directory is `Dropbox/DropBoxMate`, where the app keeps managed copies, archives, recovery files and the portable manifest. The storage engine uses the local filesystem. The Dropbox desktop app handles upload, download and hydration.
