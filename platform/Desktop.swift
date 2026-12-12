@@ -628,6 +628,7 @@ struct DesktopView: View {
     @State private var filter = "all"
     @State private var reviewAfterCheck: (item: String, job: Int)?
     @State private var draft: Draft?
+    @State private var registrationWarning: String?
     @State private var recovery: RecoveryDraft?
     @State private var recoveryHistory: RecoveryHistory?
     @State private var offeredRecovery = false
@@ -714,7 +715,12 @@ struct DesktopView: View {
             }
         }
         .preferredColorScheme(preferredScheme)
-        .sheet(item: $draft) { value in setup(value).preferredColorScheme(preferredScheme) }
+        .sheet(item: $draft, onDismiss: {
+            if let registrationWarning {
+                self.registrationWarning = nil
+                model.error = registrationWarning
+            }
+        }) { value in setup(value).preferredColorScheme(preferredScheme) }
         .sheet(item: $operationReview) { review in
             OperationReviewSheet(review: review, blockedMessage: dropboxUnavailable ? dropboxReconnectMessage : nil) {
                 operationReview = nil
@@ -1616,21 +1622,35 @@ struct DesktopView: View {
                 onFailure("Restart the DropBoxMate background service from this installation, then try again.")
                 return
             }
-            let requests: [Record] = draft.editing ? [["command":"update_item","item":item]] :
-                [["command":"add", "item":item, "review_first":true],
-                 ["command":"queue", "id":draft.id, "action":["kind":check ? "preflight" : "reconcile"],
-                  "first_run_confirmed":!check]]
-            model.send(requests, onFailure: onFailure) { result in
-                self.draft = nil
-                if draft.editing {
+            if draft.editing {
+                model.send([["command":"update_item", "item":item]], onFailure: onFailure) { result in
+                    self.draft = nil
                     self.model.selected = draft.id
                     if (result as? Record)?["queued"] as? Bool == true { section = .activity }
-                } else {
-                    revealRegistration(draft)
                 }
-                if check, let job = result as? Int { reviewAfterCheck = (draft.id, job) }
+            } else {
+                register(draft, item: item, onFailure: onFailure)
             }
         } cancel: { draft = nil }
+    }
+
+    /// Keep a confirmed registration when the service cannot confirm its first queued operation.
+    private func register(_ value: Draft, item: Record, onFailure: @escaping (String) -> Void) {
+        let check = value.checksSourceBeforeFirstRun
+        let firstRun: Record = ["command":"queue", "id":value.id, "action":["kind":check ? "preflight" : "reconcile"],
+                                "first_run_confirmed":!check]
+        model.send([["command":"add", "item":item, "review_first":true]], onFailure: onFailure) { _ in
+            model.send([firstRun], onFailure: { error in
+                let operation = check ? "the source check" : "the first operation"
+                registrationWarning = "“\(value.name)” was added. DropBoxMate couldn’t confirm \(operation). Check Activity before trying again with Run Now.\n\n\(error)"
+                revealRegistration(value)
+                draft = nil
+            }) { result in
+                revealRegistration(value)
+                draft = nil
+                if check, let job = result as? Int { reviewAfterCheck = (value.id, job) }
+            }
+        }
     }
 
     /// Configure the namespace after selecting the local Dropbox directory.
