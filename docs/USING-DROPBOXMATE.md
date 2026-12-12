@@ -139,22 +139,22 @@ If the source issues are symbolic links you want to keep, choose **Create Compre
 
 Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your files in place. Each result explains what the group contains and shows its count and estimated space on this Mac. An entry can be a file or a folder.
 
-**Review Entries…** and path search were added after version 0.4.1. If you installed that release, follow its [Cleanup instructions](https://github.com/lcherone/DropBoxMate/blob/v0.4.1/docs/USING-DROPBOXMATE.md#review-and-clean-up-storage).
+Exact-path review and search were added after version 0.4.1. If you installed that release, follow its [Cleanup instructions](https://github.com/lcherone/DropBoxMate/blob/v0.4.1/docs/USING-DROPBOXMATE.md#review-and-clean-up-storage).
 
-![Cleanup settings showing what each category contains, which ones are protected, and the selected entries' estimated local size](assets/screenshots/cleanup-review.webp)
+![Cleanup settings showing selectable copies, the count kept in Recovery, and the selected entries’ estimated local size](assets/screenshots/cleanup-review.webp)
 
 - **Excluded files in Dropbox backups** are backup copies that now match an exclusion, such as `target` or `dist`. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy.
 - **Recovery copies matching exclusions** are previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery.
 - **Recovery copies without a source record** are versions this Mac cannot match to an original path. They may include older copies or copies made on another Mac, and some may be the only remaining version.
-- **Other Recovery history** is kept. **Protected Recovery copies** are versions used by unresolved conflicts or covered by a registered Dropbox Reference, including suspended references. Older background services show **Recovery copies used by conflicts** and protect the conflict versions.
+Expand **entries kept in Recovery** to see the groups Cleanup keeps. **Other Recovery history** contains previous versions whose recorded source does not match an exclusion. **Protected Recovery copies** are versions used by unresolved conflicts or covered by a registered Dropbox Reference, including suspended references. Older background services show **Recovery copies used by conflicts** and protect the conflict versions.
 
-Choose **Review Entries…** beside a selectable group to see the paths recorded by the scan. Enter part of a path and choose **Search** to filter the list. Search matches letter case and recognises equivalent Unicode forms of the same accented letter. The checkbox on the Cleanup page selects the whole group. If an entry could be your only copy, use its reviewed path to find it in Finder and copy it to a safe location before cleaning up. DropBoxMate preselects groups that match current exclusions. Review the checkboxes and the combined local size estimate, then choose **Move Selected to Trash…** to confirm.
+Choose **Review…** beside a selectable group to see the paths recorded by the scan. Enter part of a path and choose **Search** to filter the list. Choose **Load More** when the footer shows additional entries. Search matches letter case and recognises equivalent Unicode forms of the same accented letter. The checkbox on the Cleanup page selects the whole group. If an entry could be your only copy, use its reviewed path to find it in Finder and copy it to a safe location before cleaning up. DropBoxMate preselects groups that match current exclusions. Review the checkboxes and the combined local size estimate, then choose **Move Selected to Trash…** to confirm.
 
 Before moving each batch, DropBoxMate checks entries against the preview and current policies. The check includes file and folder metadata inside selected folders. DropBoxMate skips an entry if it detects a change, cannot check the entry completely or finds the cleanup rule no longer applies. Some recently changed entries need a fresh scan before Cleanup can verify them. Choose **Stop Cleanup** during a run to stop moving further entries. After the run, choose **Scan Cleanup** to review what remains. Dropbox can sync removals to other Macs. Emptying the Trash may free space on this Mac. The amount freed can differ from the estimate.
 
 The scan reports how many backup folders it skipped because their managed paths contain symbolic links. DropBoxMate continues checking the other backups.
 
-When operations are idle, scan Cleanup and choose **Compact Database** above the results. It reclaims unused space in the local database while keeping job history and backup state.
+When operations are idle, scan Cleanup, open **Database Maintenance…**, then choose **Compact Database**. It reclaims unused space in the local database while keeping job history and backup state.
 
 ## Inspect a problem
 

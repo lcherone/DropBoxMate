@@ -2439,71 +2439,116 @@ private struct CleanupPathSheet: View {
     private var searchTerm: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var resultCount: String {
-        let shown = paths.count.formatted()
-        if let matchingCount {
-            return "\(shown) of \(matchingCount.formatted()) \(matchingCount == 1 ? "matching entry" : "matching entries")"
-        }
-        return "\(shown) of \(review.count.formatted()) \(review.count == 1 ? "entry" : "entries")"
+        if loading && paths.isEmpty { return "" }
+        if error != nil && paths.isEmpty { return "" }
+        let total = matchingCount ?? review.count
+        if total == 0 { return "" }
+        let noun = total == 1 ? "entry" : "entries"
+        let label = matchingCount == nil ? noun : "matching \(noun)"
+        if paths.count == total { return "\(total.formatted()) \(label)" }
+        return "\(paths.count.formatted()) of \(total.formatted()) \(label)"
     }
 
     var body: some View {
         VStack(spacing: 0) {
             FormHeading(title: review.title, symbol: "folder",
-                        subtitle: "These paths are from your last scan. The checkbox on the Cleanup page selects the whole category.")
+                        subtitle: "These paths are from your last scan. The Cleanup checkbox selects the entire category.")
                 .padding(20)
-            if review.searchAvailable {
-                HStack {
-                    TextField("Search paths (case-sensitive)", text: $searchText)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit(applySearch)
-                    Button("Search", action: applySearch)
-                        .disabled(loading || searchTerm == query)
-                    if !searchText.isEmpty || !query.isEmpty {
-                        Button("Clear") {
-                            searchText = ""
-                            applySearch()
-                        }.disabled(loading)
-                    }
-                }.padding(.horizontal, 20).padding(.bottom, 12)
-            }
+            if review.searchAvailable { searchControls }
             Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
-                        Text(path)
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.vertical, 8)
-                        Divider()
-                    }
-                    if done && paths.isEmpty {
-                        Text(query.isEmpty ? "No entries in this scan." : "No paths match your search.")
-                            .foregroundStyle(.secondary).padding(.vertical, 8)
-                    }
-                }.padding(.horizontal, 20)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let error {
-                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
-                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+            pathList
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .textBackgroundColor))
+            if let error, !paths.isEmpty {
+                previewError(error).frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }
             FormFooter {
-                Text(resultCount)
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(resultCount).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                if loading {
-                    ProgressView().controlSize(.small).accessibilityLabel("Loading entries")
-                } else if !done {
+                if loading && !paths.isEmpty {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading more entries")
+                } else if !loading && !done {
                     Button(error == nil ? "Load More" : "Try Again", action: load)
                 }
                 Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
             }
         }
-        .frame(width: 560, height: 440)
+        .frame(width: 560, height: review.count > 4 ? 440 : 330)
         .background(Brand.canvas(scheme))
         .onAppear(perform: load)
+    }
+
+    /// Apply the search from its field, clear control or submit button.
+    private var searchControls: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Search paths (case-sensitive)", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Search cleanup paths")
+                .accessibilityHint("Matches letter case. Press Return to search.")
+                .onSubmit(applySearch)
+            if !searchText.isEmpty || !query.isEmpty {
+                Button {
+                    searchText = ""
+                    applySearch()
+                } label: {
+                    Label("Clear Search", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
+                }.buttonStyle(.borderless).disabled(loading)
+            }
+            Button("Search", action: applySearch)
+                .disabled(loading || searchTerm == query)
+        }.padding(.horizontal, 20).padding(.bottom, 12)
+    }
+
+    /// Display every recorded path, with a dedicated state when there are no rows.
+    @ViewBuilder private var pathList: some View {
+        if paths.isEmpty {
+            if let error {
+                previewError(error).padding(20)
+            } else if done {
+                VStack(spacing: 8) {
+                    Image(systemName: query.isEmpty ? "folder" : "magnifyingglass")
+                        .font(.title3).accessibilityHidden(true)
+                    Text(query.isEmpty ? "No entries in this scan" : "No paths match your search")
+                        .font(.callout.weight(.medium))
+                }.foregroundStyle(.secondary).padding(20)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text("Loading entries…").foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
+                        pathLabel(path)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 8)
+                        if index + 1 < paths.count { Divider() }
+                    }
+                }.padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityLabel("Recorded cleanup paths")
+            .id(query)
+        }
+    }
+
+    /// Emphasize the final path component while keeping the complete path selectable.
+    private func pathLabel(_ path: String) -> Text {
+        let nameStart = path.lastIndex(of: "/").map { path.index(after: $0) } ?? path.startIndex
+        let parent = Text(String(path[..<nameStart])).foregroundColor(.secondary)
+        let name = Text(String(path[nameStart...])).fontWeight(.semibold)
+        return Text("\(parent)\(name)")
+    }
+
+    /// Explain a failed preview request without discarding paths already loaded.
+    private func previewError(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
     }
 
     /// Start the filter from the beginning of the recorded category.
@@ -2543,6 +2588,9 @@ private struct CleanupView: View {
     @Binding var cleanup: CleanupState
     @State private var showingConfirmation = false
     @State private var pathReview: CleanupPathReview?
+    @State private var showingMaintenance = false
+    @State private var showingKeptGroups = false
+    @Environment(\.colorScheme) private var scheme
 
     /// A group of entries governed by the same cleanup rule.
     private struct Group: Identifiable {
@@ -2553,6 +2601,10 @@ private struct CleanupView: View {
         let bytes: Int64
         let partial: Bool
 
+        var countLabel: String {
+            "\(count.formatted()) \(count == 1 ? "entry" : "entries")"
+        }
+
         var selectable: Bool { id != "history" && id != "protected" }
     }
 
@@ -2560,16 +2612,16 @@ private struct CleanupView: View {
         let protectsReferences = cleanup.report?["reference_protection"] as? Bool == true
         let definitions = [
             ("excluded_backup", "Excluded files in Dropbox backups",
-             "Backup copies that now match your exclusions. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy."),
+             "Backups that match exclusions. If the source is missing, the backup may be the only copy."),
             ("excluded_recovery", "Recovery copies matching exclusions",
-             "Previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery."),
+             "Earlier versions matching exclusions. Trashing them removes the versions from Recovery."),
             ("untracked", "Recovery copies without a source record",
-             "Earlier or imported versions this Mac cannot match to an original path. Some may be the only remaining copy."),
+             "Versions without a known original path. Some may be the only copy."),
             ("history", "Other Recovery history",
-             "Previous versions with a recorded source that do not match current exclusions. Cleanup keeps them in Recovery."),
+             "Earlier versions whose original path is still included."),
             ("protected", protectsReferences ? "Protected Recovery copies" : "Recovery copies used by conflicts",
              protectsReferences ? "Cleanup keeps versions used by conflicts or covered by a registered Dropbox Reference." :
-                "Versions kept while a sync conflict is unresolved. Cleanup protects the copies needed to resolve it.")
+                "Versions needed to resolve a sync conflict.")
         ]
         let values = cleanup.report?["groups"] as? [String: Record] ?? [:]
         return definitions.compactMap { id, title, explanation in
@@ -2600,79 +2652,51 @@ private struct CleanupView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Button(cleanup.report == nil ? "Scan Cleanup" : "Scan Again", action: scan)
-                    .buttonStyle(BrandPrimaryButton())
-                    .disabled(!canRun)
-                if cleanup.running { ProgressView().controlSize(.small).accessibilityLabel("Cleanup in progress") }
-                if let progress = cleanup.progress {
-                    Button("Stop Cleanup") {
-                        progress.cancel()
-                        cleanup.message = "Stopping cleanup…"
-                    }.disabled(progress.isCancelled)
+        let available = groups.filter(\.selectable)
+        let kept = groups.filter { !$0.selectable }
+        return VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                scanControls
+                if let message = cleanup.message {
+                    Text(message).foregroundStyle(.secondary).textSelection(.enabled)
                 }
-                Spacer()
-                if let database = cleanup.report?["database"] as? Record, cleanup.progress == nil {
-                    VStack(alignment: .trailing, spacing: 4) {
-                        Button("Compact Database") { compact() }
-                            .help("Local database: \(size(database["bytes"] as? Int64 ?? 0)).")
-                            .disabled(!canRun)
-                        Text("Frees local database space and keeps job history.").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            if let message = cleanup.message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
-            if let error = cleanup.error {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.red).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let report = cleanup.report {
-                if report["skipped_offline"] as? Bool == true {
-                    Label("Some online-only folders could not be scanned.", systemImage: "icloud")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if let skippedBackups = report["skipped_backups"] as? Int, skippedBackups > 0 {
-                    Label(skippedBackups == 1
-                          ? "Skipped 1 backup folder whose managed path contains a symbolic link."
-                          : "Skipped \(skippedBackups.formatted()) backup folders whose managed paths contain symbolic links.",
-                          systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(Brand.warning)
+                if let error = cleanup.error {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if groups.isEmpty {
-                    Text("No cleanup entries found in the scanned folders.").foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                } else {
-                    Text(groups.contains(where: \.partial)
-                         ? "Each entry can be a file or folder. Sizes estimate space used on this Mac. A + marks an incomplete estimate."
-                         : "Each entry can be a file or folder. Sizes estimate space used on this Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    results
-                    Text("Dropbox can sync removals to other Macs. Emptying the Trash may free space on this Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(selectedCount.formatted()) selected")
-                            if selectedCount > 0 {
-                                Text("\(selectedSize) estimated on this Mac").font(.caption)
-                            }
-                        }.foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Move Selected to Trash…") { showingConfirmation = true }
-                            .disabled(!canRun || selectedCount == 0)
+                if let report = cleanup.report {
+                    scanNotes(report)
+                    if groups.isEmpty {
+                        ScanState(symbol: "checkmark.circle", title: "No cleanup entries",
+                                  description: "No removable copies or Recovery versions were found in the scanned folders.")
+                    } else {
+                        results(available: available, kept: kept)
                     }
+                } else if cleanup.message == nil && cleanup.error == nil {
+                    ScanState(symbol: "doc.text.magnifyingglass", title: "Find copies you can review",
+                              description: "Scan Dropbox backups and Recovery. Scanning leaves your files in place.")
                 }
-            } else {
-                if cleanup.message == nil && cleanup.error == nil {
-                    Text("Scan Recovery and Dropbox backups to see what you can clean up. The scan leaves your files in place.")
-                        .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if !available.isEmpty {
+                FormFooter {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(selectedCount == 0 ? "No entries selected" : "\(selectedCount.formatted()) selected")
+                            .font(.callout.weight(.semibold))
+                        if selectedCount > 0 {
+                            Text("\(selectedSize) estimated on this Mac")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.frame(minHeight: 34, alignment: .leading)
+                        .accessibilityElement(children: .combine)
+                    Spacer()
+                    Button("Move Selected to Trash…", role: .destructive) { showingConfirmation = true }
+                        .disabled(!canRun || selectedCount == 0)
                 }
-                Spacer()
             }
         }
-        .padding(16)
         .sheet(item: $pathReview) { review in
             CleanupPathSheet(review: review, model: model) { pathReview = nil }
         }
@@ -2681,59 +2705,175 @@ private struct CleanupView: View {
                             titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive, action: clean)
         } message: {
-            let categories = selectedGroups.map(\.title).joined(separator: "\n")
-            Text("\(categories)\n\n\(selectedSize) estimated on this Mac. Check that you have any files or versions you want to keep. Some selected copies may be the only version.\n\nDropBoxMate rechecks the selected entries before moving them to Trash. Dropbox can sync the removals to other Macs.")
+            let categories = selectedGroups.map { "• \($0.title) (\($0.countLabel))" }.joined(separator: "\n")
+            Text("\(categories)\n\n\(selectedSize) estimated on this Mac. Some entries may be the only copy. Local source files stay in place.\n\nDropBoxMate rechecks each entry before moving it. Dropbox can sync removals to other Macs.")
         }
     }
 
-    /// Show the effect and estimated local size of each group alongside its selection control.
-    private var results: some View {
-        let rows = groups
-        return ScrollView {
-            VStack(spacing: 0) {
-                ForEach(rows) { group in
-                    HStack(alignment: .top, spacing: 10) {
+    /// Show a first step or completed empty scan in the workspace.
+    private struct ScanState: View {
+        let symbol: String
+        let title: String
+        let description: String
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(title, systemImage: symbol)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Text(description)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    /// Keep scanning in the foreground and make local database maintenance available after a scan.
+    private var scanControls: some View {
+        HStack(spacing: 10) {
+            if cleanup.report == nil {
+                Button("Scan Cleanup", action: scan)
+                    .buttonStyle(BrandPrimaryButton())
+                    .disabled(!canRun)
+            } else {
+                Button("Scan Again", action: scan).disabled(!canRun)
+            }
+            if cleanup.running {
+                ProgressView().controlSize(.small).accessibilityLabel("Cleanup in progress")
+            }
+            if let progress = cleanup.progress {
+                Button("Stop Cleanup") {
+                    progress.cancel()
+                    cleanup.message = "Stopping cleanup…"
+                }.disabled(progress.isCancelled)
+            }
+            Spacer()
+            if let database = cleanup.report?["database"] as? Record, cleanup.progress == nil {
+                Button("Database Maintenance…") { showingMaintenance = true }
+                    .buttonStyle(.borderless)
+                    .disabled(!canRun)
+                    .popover(isPresented: $showingMaintenance, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Local Database").font(.headline).accessibilityAddTraits(.isHeader)
+                            Text("\(size(database["bytes"] as? Int64 ?? 0)) on this Mac. Compacting can free database space and keeps job history.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Compact Database") {
+                                showingMaintenance = false
+                                compact()
+                            }.disabled(!canRun)
+                        }.padding(16).frame(width: 260)
+                    }
+            }
+        }
+    }
+
+    /// Explain the limits of the scan before the user reviews the results.
+    @ViewBuilder private func scanNotes(_ report: Record) -> some View {
+        if report["skipped_offline"] as? Bool == true {
+            Label("Some online-only folders could not be scanned.", systemImage: "icloud")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if let skippedBackups = report["skipped_backups"] as? Int, skippedBackups > 0 {
+            Label(skippedBackups == 1
+                  ? "Skipped 1 backup folder with a symbolic link in its managed path."
+                  : "Skipped \(skippedBackups.formatted()) backup folders with symbolic links in their managed paths.",
+                  systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(Brand.warning)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Separate selectable copies from versions that Cleanup keeps.
+    private func results(available: [Group], kept: [Group]) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if !available.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Copies Available to Review")
+                            .font(.headline).accessibilityAddTraits(.isHeader)
+                        Text(available.contains(where: \.partial)
+                             ? "Estimated space on this Mac. A + marks an incomplete estimate."
+                             : "Estimated space on this Mac.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    groupRows(available)
+                }
+                if !kept.isEmpty {
+                    if available.isEmpty {
+                        Label("Kept in Recovery", systemImage: "lock")
+                            .font(.headline).accessibilityAddTraits(.isHeader)
+                        groupRows(kept)
+                    } else {
+                        let count = kept.reduce(0) { $0 + $1.count }
+                        DisclosureGroup(isExpanded: $showingKeptGroups) {
+                            groupRows(kept).padding(.top, 8)
+                        } label: {
+                            Text("\(count.formatted()) \(count == 1 ? "entry" : "entries") kept in Recovery")
+                                .font(.callout.weight(.semibold))
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, 1)
+        }
+    }
+
+    /// Show each group's exact selection control, size and review action.
+    private func groupRows(_ rows: [Group]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(rows) { group in
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
                         if group.selectable {
-                            Toggle(group.title, isOn: Binding(
+                            Toggle(isOn: Binding(
                                 get: { cleanup.selected.contains(group.id) },
                                 set: { value in
                                     if value { cleanup.selected.insert(group.id) } else { cleanup.selected.remove(group.id) }
                                 }
-                            )).labelsHidden().toggleStyle(.checkbox).disabled(!canRun)
+                            )) {
+                                Text(group.title).font(.callout.weight(.semibold))
+                            }.toggleStyle(.checkbox).disabled(!canRun)
                                 .accessibilityHint(group.explanation)
                         } else {
-                            Image(systemName: "lock").foregroundStyle(.secondary).accessibilityHidden(true)
+                            Label(group.title, systemImage: "lock")
+                                .font(.callout.weight(.semibold))
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(group.title).font(.callout.weight(.semibold))
-                            Text(group.explanation).font(.caption).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if group.selectable, let token = previewToken {
-                                Button("Review Entries…") {
-                                    pathReview = CleanupPathReview(id: group.id, title: group.title,
-                                                                   count: group.count, token: token,
-                                                                   searchAvailable: cleanup.report?["preview_search_available"] as? Bool == true)
-                                }.buttonStyle(.link).disabled(!canRun)
-                                    .accessibilityLabel("Review entries in \(group.title)")
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                        VStack(alignment: .trailing, spacing: 4) {
-                            Text(size(group.bytes) + (group.partial ? "+" : "")).monospacedDigit()
-                            Text("\(group.count.formatted()) \(group.count == 1 ? "entry" : "entries")")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }.fixedSize()
-                    }.padding(12)
-                    if group.id != rows.last?.id { Divider() }
-                }
+                        Text(group.explanation).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 22)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text(size(group.bytes) + (group.partial ? "+" : ""))
+                            .font(.callout.monospacedDigit())
+                        Text(group.countLabel).font(.caption).foregroundStyle(.secondary)
+                        if group.selectable, let token = previewToken {
+                            Button("Review…") {
+                                pathReview = CleanupPathReview(id: group.id, title: group.title,
+                                                               count: group.count, token: token,
+                                                               searchAvailable: cleanup.report?["preview_search_available"] as? Bool == true)
+                            }.buttonStyle(.borderless).tint(Brand.accent).disabled(!canRun)
+                                .accessibilityLabel("Review entries in \(group.title)")
+                        }
+                    }.fixedSize()
+                }.padding(10)
+                if group.id != rows.last?.id { Divider() }
             }
-        }.frame(maxHeight: .infinity)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.border(scheme)).allowsHitTesting(false)
+        }
     }
 
     /// Scan once and preselect groups that currently match exclusions.
     private func scan() {
         guard canRun else { return }
+        showingKeptGroups = false
         cleanup = CleanupState(running: true, message: "Scanning for cleanup candidates…")
         model.scanCleanup { result, error in
             cleanup.report = result
@@ -2762,6 +2902,7 @@ private struct CleanupView: View {
             if skippedBackups { summary += " Some backup folders could not be rechecked because their managed paths contain symbolic links." }
             if failed > 0 { summary += " Couldn’t move \(failed.formatted()) entries." }
             if progress.isCancelled { summary += " Cleanup stopped." }
+            if moved > 0 { summary += " Emptying the Trash may free space on this Mac." }
             cleanup = CleanupState(message: summary, error: error)
         }
     }
