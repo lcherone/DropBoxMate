@@ -2802,6 +2802,12 @@ private struct SettingsWorkspace<Actions: View>: View {
 
 /// Reviews portable definitions first, then offers individual mapping and restore actions.
 struct RecoveryView: View {
+    /// Report a confirmed save or explain the service's rejection beside its input.
+    private enum MappingFeedback {
+        case saved
+        case rejected(String)
+    }
+
     let draft: RecoveryDraft
     @ObservedObject var model: StorageModel
     let close: () -> Void
@@ -2809,10 +2815,16 @@ struct RecoveryView: View {
     @State private var selected: String?
     @State private var path = ""
     @State private var restorePlan: Record?
+    @State private var savingMapping = false
+    @State private var mappingFeedback: MappingFeedback?
     @State private var working = false
     @State private var otherRevision: Record?
     private var items: [Record] { draft.manifest["items"] as? [Record] ?? [] }
     private var selection: Record? { items.first { $0["id"] as? String == selected } }
+    private var mappingIssue: String? {
+        if case .rejected(let message) = mappingFeedback { return message }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -2844,17 +2856,30 @@ struct RecoveryView: View {
             }
             if imported, let item = selection, let id = item["id"] as? String {
                 LabelledField(title: "Local path", placeholder: "/Users/…", text: $path,
-                              symbol: "folder", issue: PathInputKind.absolute.issue(for: path))
-                    .onChange(of: path) { _ in restorePlan = nil }
+                              symbol: "folder", issue: PathInputKind.absolute.issue(for: path) ?? mappingIssue)
+                    .onChange(of: path) { _ in
+                        mappingFeedback = nil
+                        restorePlan = nil
+                    }
                 HStack {
-                    Button("Save Mapping") { model.send([["command":"enable", "id":id, "enabled":false, "source_override":path]]) }
-                    Button("Activate") { model.send([["command":"enable", "id":id, "enabled":true, "source_override":path]]) }
+                    Button("Save Mapping") { saveMapping(id) }
+                    Button("Activate") {
+                        mappingFeedback = nil
+                        model.send([["command":"enable", "id":id, "enabled":true, "source_override":path]])
+                    }
                     Button("Review Restore…") {
                         model.send([["command":"plan", "id":id, "action":["kind":"restore", "target":path]]]) {
                             restorePlan = $0 as? Record
                         }
                     }
-                }.disabled(!path.hasPrefix("/"))
+                    if savingMapping {
+                        ProgressView().controlSize(.small).accessibilityLabel("Saving mapping")
+                    }
+                }.disabled(savingMapping || !path.hasPrefix("/"))
+                if case .saved = mappingFeedback {
+                    Label("Mapping saved. The item is suspended.", systemImage: "checkmark.circle.fill")
+                        .font(.callout).foregroundStyle(Brand.accent)
+                }
                 if let restorePlan, let target = (restorePlan["action"] as? Record)?["target"] as? String {
                     let bytes = restorePlan["estimated_bytes"] as? Int64
                     Text(bytes.map { "Estimated restore size: " + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Estimated restore size unavailable.")
@@ -2880,9 +2905,23 @@ struct RecoveryView: View {
         }.padding(24).frame(width: 620)
         .onChange(of: selected) { _ in
             path = ""
+            mappingFeedback = nil
             restorePlan = nil
         }
         .onChange(of: model.error) { _ in working = false }
+    }
+
+    /// Save the local path with the item suspended, and show feedback for the same input.
+    private func saveMapping(_ id: String) {
+        let submittedPath = path
+        savingMapping = true
+        mappingFeedback = nil
+        let finish: (MappingFeedback) -> Void = { feedback in
+            savingMapping = false
+            if selected == id && path == submittedPath { mappingFeedback = feedback }
+        }
+        model.send([["command":"enable", "id":id, "enabled":false, "source_override":submittedPath]],
+                   onFailure: { finish(.rejected($0)) }) { _ in finish(.saved) }
     }
 
     /// Apply only the revision shown by the wizard.
