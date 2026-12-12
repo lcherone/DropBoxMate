@@ -30,7 +30,7 @@ fn serve(
     engine: &mut Engine,
     mut stream: UnixStream,
     cleanup: &mpsc::SyncSender<(Request, UnixStream)>,
-    next_watch: &mut Instant,
+    next_watch: &mut Duration,
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -64,7 +64,7 @@ fn serve(
             let result = engine.request(request);
             if changes_watches && result.is_ok() {
                 // Arm local watches before dispatching a new item's first copy.
-                *next_watch = (*next_watch).min(Instant::now());
+                *next_watch = (*next_watch).min(watch_time()?);
             }
             write_response(&mut stream, result)
         }
@@ -88,6 +88,19 @@ fn write_response(stream: &mut UnixStream, result: Result<serde_json::Value>) ->
     message.push(b'\n');
     stream.write_all(&message)?;
     Ok(())
+}
+
+/// Read a monotonic clock that keeps advancing while this Mac is asleep.
+fn watch_time() -> Result<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime receives a valid, writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut time) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("Could not read the watcher clock");
+    }
+    Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
 }
 
 /// Identify staging names without treating user files with the same prefix as temporary.
@@ -247,7 +260,7 @@ fn main() -> Result<()> {
     let mut watched = WatchRoots::new();
     let mut watch_coverage = BTreeMap::new();
     let mut events = BTreeSet::<PathBuf>::new();
-    let mut next_watch = Instant::now();
+    let mut next_watch = watch_time()?;
     let mut last_event = Instant::now();
     let mut burst_started = Instant::now();
     let mut next_configuration_review = Instant::now();
@@ -260,8 +273,9 @@ fn main() -> Result<()> {
                 eprintln!("{error:#}");
             }
         }
-        if Instant::now() >= next_watch {
-            if Instant::now().saturating_duration_since(next_watch) > Duration::from_secs(5) {
+        let watch_now = watch_time()?;
+        if watch_now >= next_watch {
+            if watch_now.saturating_sub(next_watch) > Duration::from_secs(5) {
                 events.extend(watched.keys().cloned());
                 schedule_floor = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             }
@@ -334,7 +348,7 @@ fn main() -> Result<()> {
                     .values_mut()
                     .for_each(|covered| *covered = None);
             }
-            next_watch = Instant::now() + Duration::from_secs(2);
+            next_watch = watch_time()? + Duration::from_secs(2);
         }
         for event in rx.try_iter().take(512) {
             match event {
@@ -342,7 +356,12 @@ fn main() -> Result<()> {
                     if event.kind.is_access() {
                         continue;
                     }
-                    events.extend(event.paths.into_iter().filter(|path| !is_staging_entry(path)));
+                    events.extend(
+                        event
+                            .paths
+                            .into_iter()
+                            .filter(|path| !is_staging_entry(path)),
+                    );
                 }
                 _ => events.extend(watched.keys().cloned()),
             }
