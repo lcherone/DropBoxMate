@@ -147,4 +147,6 @@ When operations are idle, scan Cleanup and choose **Compact Database** above the
 
 ## Inspect a problem
 
+To check a Two-way Sync item, select it in **Managed Storage** and choose **Verify**. Verification succeeds when the files and folders covered by the policy match in both locations. Check the result in **Activity**.
+
 In **Activity**, find pending work alongside recent operations. Search by item, operation or current storage policy, filter by status, or select a column heading to sort. Select an operation and choose **Open Details** to see timings, progress, errors and recorded transfers. **Copy Debug Report** copies the selected operation’s diagnostics as plain text. Review the report before sharing it. Use **Activity** for a specific operation and **Settings → Diagnostics** for the service version, local state and device identifier. If an archive or restore cannot read an online-only file, make the relevant file available locally in Dropbox and retry from Activity.
