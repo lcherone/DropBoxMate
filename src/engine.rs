@@ -929,7 +929,9 @@ impl Engine {
         let previous_environment = if file.is_none() {
             // Dropbox can deliver the head before the previous history entry.
             match self.get::<String>("revision")? {
-                Some(revision) if revision == manifest.revision => Some(manifest.environment.clone()),
+                Some(revision) if revision == manifest.revision => {
+                    Some(manifest.environment.clone())
+                }
                 Some(revision) => self
                     .history_revision(&revision)
                     .ok()
@@ -1123,9 +1125,7 @@ impl Engine {
         };
         let mut paths = Vec::new();
         for item in &merged {
-            let source_override = current
-                .get(&item.id)
-                .and_then(|row| row.mapping_for(item));
+            let source_override = current.get(&item.id).and_then(|row| row.mapping_for(item));
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
