@@ -96,7 +96,7 @@ Press **Command–F** in Managed Storage or Activity to jump to the search field
 ## Restore a local copy
 
 1. In **Managed Storage**, select an item with a Dropbox copy and choose **Restore To…**.
-2. Enter a full path outside Dropbox for the new file or folder, such as `/Users/yourname/Documents/Project Restored`. Choose a path that does not already exist, then select **Continue**. If a message appears below the field, edit the path and choose **Continue** again.
+2. Select **Choose Folder…** and pick a folder outside Dropbox. DropBoxMate fills in a destination using the original name. You can edit it or enter a full path, such as `/Users/yourname/Documents/Project Restored`. Select **Continue** once the destination is a new path. If a message appears below the field, edit the path and try again.
 3. Check the Dropbox source and local destination in **Review Storage Operation**, then choose **Queue Operation**.
 4. Open **Activity** and wait for the restore to show **Completed**. **Open Details** shows the target path and any error. If Dropbox reports a file as online-only, make it available locally in Finder before choosing **Retry Job**.
 

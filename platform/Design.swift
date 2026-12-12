@@ -135,6 +135,7 @@ struct FormFooter<Actions: View>: View {
 /// Path formats accepted by the desktop forms.
 enum PathInputKind: Equatable {
     case existing, absolute, relative
+    case restore(suggestedName: String)
 
     var placeholder: String {
         self == .relative ? "Projects/Design" : "/Users/…"
@@ -180,7 +181,12 @@ struct LocalPathView: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
-                FormHeading(title: title, symbol: "folder", subtitle: "")
+                FormHeading(title: title, symbol: "folder",
+                            subtitle: restoreName == nil ? "" : "Choose a folder or enter a new path outside Dropbox.")
+                if let restoreName {
+                    Button("Choose Folder…") { chooseRestoreFolder(for: restoreName) }
+                        .disabled(submitting)
+                }
                 LabelledField(title: label, placeholder: kind.placeholder, text: $path, symbol: "folder",
                               issue: kind.issue(for: path) ?? submissionIssue)
                     .onChange(of: path) { _ in submissionIssue = nil }
@@ -197,6 +203,29 @@ struct LocalPathView: View {
                     .disabled(!canContinue)
             }
         }.frame(width: 490).background(Brand.canvas(scheme))
+    }
+
+    /// Returns the original item's name for a new restore destination.
+    private var restoreName: String? {
+        guard case .restore(let suggestedName) = kind else { return nil }
+        return suggestedName
+    }
+
+    /// Fill in a path under the chosen folder for review before sending it to the service.
+    private func chooseRestoreFolder(for name: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Folder"
+        if path.hasPrefix("/") {
+            panel.directoryURL = URL(fileURLWithPath: path).deletingLastPathComponent()
+        }
+        panel.begin { result in
+            if result == .OK, let folder = panel.url {
+                path = folder.appendingPathComponent(name).path
+            }
+        }
     }
 
     /// Submit from either the path field or the Continue button after validating the same value.

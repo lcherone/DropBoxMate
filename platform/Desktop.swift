@@ -1251,7 +1251,11 @@ struct DesktopView: View {
                 }
                 Button("Verify") { plan(id, ["kind":"verify"]) }
                 Button("Restore To…") {
-                    enterPlannedPath("Restore to a new location", label: "Restore destination", kind: .absolute, item: id) {
+                    let original = (row["source_override"] as? String) ?? (item["source"] as? String)
+                        ?? (item["destination"] as? String) ?? ""
+                    let name = original.isEmpty ? "" : URL(fileURLWithPath: original).standardizedFileURL.lastPathComponent
+                    let destination = PathInputKind.restore(suggestedName: name.isEmpty || name == "/" ? "Restored Copy" : name)
+                    enterPlannedPath("Restore to a new location", label: "Restore destination", kind: destination, item: id) {
                         ["kind":"restore", "target":$0]
                     }
                 }
