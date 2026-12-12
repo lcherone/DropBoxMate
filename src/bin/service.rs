@@ -1,10 +1,10 @@
 //! Background process and local socket endpoint.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use dropboxmate::{
     Action,
     engine::{Engine, Work},
-    protocol::{Request, Response, state_dir},
+    protocol::{MAX_REQUEST_BYTES, Request, Response, check_request_size, state_dir},
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
@@ -35,12 +35,14 @@ fn serve(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
-    let mut line = String::new();
+    let mut line = Vec::new();
     BufReader::new(&stream)
-        .take(1_048_577)
-        .read_line(&mut line)?;
-    ensure!(line.len() <= 1_048_576, "Command exceeds size limit");
-    match serde_json::from_str::<Request>(&line) {
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if let Err(error) = check_request_size(line.len()) {
+        return write_response(&mut stream, Err(error));
+    }
+    match serde_json::from_slice::<Request>(&line) {
         Ok(
             request @ (Request::PlanCleanup
             | Request::CleanupPreview { .. }
@@ -417,6 +419,33 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Return the limit in a structured reply to clients that send requests directly.
+    #[test]
+    fn oversized_wire_request_gets_structured_error() -> Result<()> {
+        let state =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let mut engine = Engine::open(&state)?;
+            let (mut client, stream) = UnixStream::pair()?;
+            let sender = thread::spawn(move || -> Result<Response> {
+                let mut request = br#"{"command":"status"}"#.to_vec();
+                request.resize(MAX_REQUEST_BYTES, b' ');
+                request.push(b'\n');
+                client.write_all(&request)?;
+                Ok(serde_json::from_reader(client)?)
+            });
+            let (cleanup, _requests) = mpsc::sync_channel(1);
+            let mut next_watch = Duration::ZERO;
+            serve(&mut engine, stream, &cleanup, &mut next_watch)?;
+            let response = sender.join().expect("request sender panicked")?;
+            assert!(response.data.is_null());
+            assert!(response.error.is_some_and(|error| error.contains("size limit")));
+            Ok(())
+        })();
+        fs::remove_dir_all(state)?;
+        result
+    }
 
     /// Keep ignoring transfers while watching ordinary files with a similar name.
     #[test]
