@@ -482,16 +482,15 @@ private struct SourceIssuesSheet: View {
     let exclude: (SourceIssueExclusion) -> Void
     let compressedBackup: () -> Void
     let close: () -> Void
-    @Environment(\.colorScheme) private var scheme
     @State private var exclusion: SourceIssueExclusion?
 
     var body: some View {
         VStack(spacing: 0) {
+            FormHeading(title: review.count == 1 ? "1 Source Issue" : "\(review.count.formatted()) Source Issues",
+                        symbol: "exclamationmark.triangle", subtitle: review.name)
+                .padding(.horizontal, 24).padding(.top, 24).padding(.bottom, 18)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    FormHeading(title: review.count == 1 ? "1 Source Issue" : "\(review.count.formatted()) Source Issues",
-                                symbol: "exclamationmark.triangle", subtitle: review.name)
-                        .padding(.bottom, 4)
                     if let dependency = dependencyExclusion() {
                         Button("Exclude node_modules Folder…") { exclusion = dependency }
                             .accessibilityHint(dependency.folder ?? "")
@@ -509,10 +508,11 @@ private struct SourceIssuesSheet: View {
                         Text("Make offline files available or exclude unsupported entries before creating a backup.")
                             .font(.callout).foregroundStyle(.secondary)
                     } else if review.enabled {
-                        Text("A compressed backup can preserve these symbolic links and leave your source and existing Dropbox files in place.")
+                        Text("A compressed backup keeps symbolic links. Your source and existing Dropbox files stay in place.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                }.padding(24)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24).padding(.bottom, 20)
             }
             FormFooter {
                 if review.archiveBlockers == 0 && review.enabled {
@@ -523,8 +523,8 @@ private struct SourceIssuesSheet: View {
                 Button("Done", action: close).buttonStyle(BrandPrimaryButton()).keyboardShortcut(.cancelAction)
             }
         }
-        .frame(width: 600, height: 410)
-        .background(Brand.canvas(scheme))
+        .frame(width: 600, height: min(410, 235 + CGFloat(review.issues.count) * 48))
+        .background(Color(nsColor: .textBackgroundColor))
         .alert(exclusion?.title ?? "Exclude this entry?", isPresented: Binding(
             get: { exclusion != nil }, set: { if !$0 { exclusion = nil } }
         ), presenting: exclusion) { selection in
