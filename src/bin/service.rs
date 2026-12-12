@@ -75,12 +75,9 @@ fn serve(
 /// Send the structured result to the requesting client.
 fn write_response(stream: &mut UnixStream, result: Result<serde_json::Value>) -> Result<()> {
     let response = match result {
-        Ok(data) => Response {
-            data: Some(data),
-            error: None,
-        },
+        Ok(data) => Response { data, error: None },
         Err(error) => Response {
-            data: None,
+            data: serde_json::Value::Null,
             error: Some(format!("{error:#}")),
         },
     };

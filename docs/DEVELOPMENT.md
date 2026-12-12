@@ -84,7 +84,7 @@ scripts/login-agent.sh status
 scripts/login-agent.sh disable
 ```
 
-The bundled command-line client accepts `status`, `list`, `jobs` or a JavaScript Object Notation (JSON) request as its first argument. You can also pipe a JSON request to standard input. Set `DROPBOXMATE_STATE_DIR` on both the client and service to isolate a development instance.
+The bundled command-line client accepts `status`, `list`, `jobs` or a JavaScript Object Notation (JSON) request as its first argument. Run `dropboxmate-cli --help` to see the usage line. You can also pipe one JSON request to standard input. Set `DROPBOXMATE_STATE_DIR` on both the client and service to isolate a development instance.
 
 When documenting an issue or preparing a change, include the operation, expected result and macOS version. Use temporary sources and remove private paths or filenames from examples. For an issue with a file transfer, check **Activity** before retrying.
 

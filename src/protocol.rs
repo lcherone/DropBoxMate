@@ -1,7 +1,7 @@
 //! Typed request and response protocol for the local service.
 
 use crate::{Action, Item, Preferences};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -109,7 +109,7 @@ pub enum Request {
 /// A structured service result.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Response {
-    pub data: Option<Value>,
+    pub data: Value,
     pub error: Option<String>,
 }
 
@@ -138,12 +138,33 @@ pub fn call(state: &Path, request: &Request) -> Result<Value> {
     serde_json::to_writer(&mut stream, request)?;
     stream.write_all(b"\n")?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    let response: Response = serde_json::from_str(&line)?;
+    let received = BufReader::new(stream).read_line(&mut line)?;
+    ensure!(
+        received > 0,
+        "The DropBoxMate service closed the connection before replying"
+    );
+    let response: Response =
+        serde_json::from_str(&line).context("The DropBoxMate service sent an invalid reply")?;
     ensure!(
         response.error.is_none(),
         "{}",
         response.error.unwrap_or_default()
     );
-    Ok(response.data.unwrap_or(Value::Null))
+    Ok(response.data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keep explicit null success distinct from an absent response payload.
+    #[test]
+    fn response_requires_data() -> Result<()> {
+        let success: Response = serde_json::from_str(r#"{"data":null,"error":null}"#)?;
+        assert!(success.data.is_null() && success.error.is_none());
+        let failure: Response = serde_json::from_str(r#"{"data":null,"error":"unavailable"}"#)?;
+        assert_eq!(failure.error.as_deref(), Some("unavailable"));
+        assert!(serde_json::from_str::<Response>("{}").is_err());
+        Ok(())
+    }
 }

@@ -132,6 +132,10 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
         let manuallyPaused = status["paused"] as? Bool == true
         let batteryPaused = status["battery_paused"] as? Bool == true
         let jobPaused = !active.isEmpty && active.allSatisfy { $0["state"] as? String == "paused" }
+        var pauseStatuses: [String] = []
+        if manuallyPaused { pauseStatuses.append("Queue paused") }
+        if batteryPaused { pauseStatuses.append("Processing paused on battery") }
+        if pauseStatuses.isEmpty && jobPaused { pauseStatuses.append("Processing paused") }
         let state: String
         let symbol: String
         switch true {
@@ -142,15 +146,19 @@ final class MenuBar: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
         case recovery: (state, symbol) = ("Recovery required", "exclamationmark.icloud")
         case jobs.first?["state"] as? String == "failed":
             (state, symbol) = ("Attention required", "exclamationmark.icloud")
-        case manuallyPaused: (state, symbol) = ("Queue paused", "pause.circle")
-        case batteryPaused || jobPaused: (state, symbol) = ("Processing paused", "pause.circle")
+        case !pauseStatuses.isEmpty: (state, symbol) = (pauseStatuses[0], "pause.circle")
         case pendingCount > 0: (state, symbol) = ("Working", "arrow.triangle.2.circlepath")
         default: (state, symbol) = ("Idle", "externaldrive")
         }
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "DropBoxMate: \(state)")
-        statusItem.button?.toolTip = "DropBoxMate: \(state)"
+        let statuses = [state] + pauseStatuses.filter { $0 != state }
+        let summary = "DropBoxMate: " + statuses.joined(separator: ". ")
+        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: summary)
+        statusItem.button?.toolTip = summary
+        statusItem.button?.setAccessibilityLabel(summary)
         let menu = NSMenu()
-        menu.addItem(withTitle: state, action: nil, keyEquivalent: "")
+        for title in statuses {
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+        }
         if pendingCount > 0 { menu.addItem(withTitle: "\(pendingCount) active or queued", action: nil, keyEquivalent: "") }
         if let job = active.first, let files = job["processed_files"] as? Int, let total = job["total_files"] as? Int {
             menu.addItem(withTitle: "\(files) of \(total) entries checked", action: nil, keyEquivalent: "")
