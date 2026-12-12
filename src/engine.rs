@@ -1221,6 +1221,41 @@ impl Engine {
         }
     }
 
+    /// Reuse an earlier destination only while both verified hard-link inputs still match.
+    fn reuse_verified_hard_link(
+        &self,
+        original: &Path,
+        source: &Path,
+        target: &Path,
+        expected: &str,
+    ) -> Result<bool> {
+        files::checked(original)?;
+        files::checked(target)?;
+        let mut checkpoint = self.periodic_checkpoint();
+        let (digest, original_fingerprint) =
+            files::hash_with_fingerprint(original, &mut checkpoint)?;
+        if digest != expected {
+            return Ok(false);
+        }
+        let (digest, source_fingerprint) = files::hash_with_fingerprint(source, &mut checkpoint)?;
+        if digest != expected {
+            return Ok(false);
+        }
+        fs::create_dir_all(target.parent().context("No destination parent")?)?;
+        self.checkpoint()?;
+        ensure!(
+            files::matches_entry_fingerprint(source, &source_fingerprint),
+            "The source changed during hard-link verification: {}",
+            source.display()
+        );
+        ensure!(
+            files::matches_entry_fingerprint(original, &original_fingerprint),
+            "The destination changed during hard-link verification: {}",
+            original.display()
+        );
+        Ok(fs::hard_link(original, target).is_ok())
+    }
+
     fn transfer(
         &self,
         source: &Path,
@@ -1263,18 +1298,7 @@ impl Engine {
                     .and_then(|meta| linked.get(&(meta.dev(), meta.ino())))
                     .filter(|(_, original_hash)| original_hash == hash && previous.is_none());
                 let reused = if let Some((original, _)) = alias {
-                    files::checked(original)?;
-                    files::checked(&to)?;
-                    let mut checkpoint = self.periodic_checkpoint();
-                    if files::hash_with_checkpoint(original, &mut checkpoint)? == *hash
-                        && files::hash_with_checkpoint(&from, &mut checkpoint)? == *hash
-                    {
-                        fs::create_dir_all(to.parent().context("No destination parent")?)?;
-                        self.checkpoint()?;
-                        fs::hard_link(original, &to).is_ok()
-                    } else {
-                        false
-                    }
+                    self.reuse_verified_hard_link(original, &from, &to, hash)?
                 } else {
                     false
                 };

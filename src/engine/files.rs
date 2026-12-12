@@ -309,11 +309,16 @@ pub(super) fn verify_small_file(path: &Path, expected: &str) -> Result<Option<Fi
 /// Confirm the exact spelling and fingerprint without reading file contents.
 pub(super) fn matches_fingerprint(path: &Path, expected: &Fingerprint) -> bool {
     path_with_disk_spelling(path).is_some_and(|(actual, exact)| exact && actual == path)
-        && fs::symlink_metadata(path).is_ok_and(|metadata| {
-            metadata.is_file()
-                && available(&metadata, path).is_ok()
-                && fingerprint(&metadata) == *expected
-        })
+        && matches_entry_fingerprint(path, expected)
+}
+
+/// Confirm that a previously verified file still has the same identity and metadata.
+pub(super) fn matches_entry_fingerprint(path: &Path, expected: &Fingerprint) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_file()
+            && available(&metadata, path).is_ok()
+            && fingerprint(&metadata) == *expected
+    })
 }
 
 /// Check job control between bounded reads while verifying a file digest.
@@ -321,6 +326,14 @@ pub(super) fn hash_with_checkpoint(
     path: &Path,
     checkpoint: &mut impl FnMut() -> Result<()>,
 ) -> Result<String> {
+    hash_with_fingerprint(path, checkpoint).map(|(digest, _)| digest)
+}
+
+/// Return the digest and metadata observed after verifying the file contents.
+pub(super) fn hash_with_fingerprint(
+    path: &Path,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> Result<(String, Fingerprint)> {
     use std::os::unix::fs::OpenOptionsExt;
     const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
     let mut previous = None;
@@ -364,10 +377,10 @@ pub(super) fn hash_with_checkpoint(
                 "File content changed while reading: {}",
                 path.display()
             );
-            return Ok(digest);
+            return Ok((digest, after));
         }
         if before.changed == after.changed {
-            return Ok(digest);
+            return Ok((digest, after));
         }
         // File Provider can set extended attributes on a newly created file during verification.
         previous = Some(digest);
