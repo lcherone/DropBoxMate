@@ -26,6 +26,8 @@ If setup confirms the item was registered and asks you to check **Activity**, lo
 - **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Archive policies with exclusions keep the original. After release, **Verify** and **Restore To…** remain available, and automatic runs wait for the local source to reappear. Use the Dropbox controls in Finder to make the archive online-only if desired.
 - **Dropbox Reference** registers an existing Dropbox location. Use **Restore To** to write a verified local copy at a new path.
 
+Both archive release and linked-original release stop if DropBoxMate detects changes during verification. Check the operation in **Activity** and review the retained original and Dropbox copy before retrying.
+
 Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
 
 ## Resolve a Two-way Sync conflict
