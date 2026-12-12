@@ -81,7 +81,7 @@ Activity explains when processing is paused. Use **Resume Queue** to release a m
 3. Check the Dropbox source and local destination in **Review Storage Operation**, then choose **Queue Operation**.
 4. Open **Activity** and wait for the restore to show **Completed**. **Open Details** shows the target path and any error. If Dropbox reports a file as online-only, make it available locally in Finder before choosing **Retry Job**.
 
-DropBoxMate verifies the restored files against Dropbox before placing them at the destination. To replace a Linked Storage item’s symbolic link with ordinary local files at the original path, use **More → Restore Ordinary Files…**.
+DropBoxMate verifies the restored files against Dropbox before placing them at the destination. To replace a Linked Storage item’s symbolic link with ordinary local files at the original path, use **More → Restore Ordinary Files…**. The item then uses a suspended **Backup** policy.
 
 **Restore To…** uses the current Dropbox copy. For a previous copy of a changed or deleted file, select its managed item and choose **More → Browse Recovery…**. Search the scanned versions by filename. Choose **Name** or **Saved** to change the sort order. Select it and choose **Show in Finder**. Copy the version from Finder to a new local path.
 
@@ -115,7 +115,7 @@ Choose **Queue Operation** and check the result in **Activity**. If the local pa
 
 A **Dropbox Reference** uses its existing Dropbox location. Activate it directly in **Managed Storage**, and use **Restore To…** if you need a separate local copy.
 
-Use **Export Configuration File…** to save a standalone copy of the policy definitions. To reuse those definitions, connect Dropbox in a fresh DropBoxMate environment and choose **Import File…** before registering items or publishing a portable configuration. To restore files, use the Dropbox folder that holds the corresponding copies.
+Use **Export Configuration File…** to save a standalone copy of the policy definitions. To import that file, connect a Dropbox managed directory with no portable configuration, then choose **Import File…** before registering items on this Mac. If the directory already has a configuration, choose **Review Dropbox Configuration…**. To restore files, use the Dropbox managed directory that holds the corresponding copies.
 
 Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed by recovery remain suspended until you activate them.
 
