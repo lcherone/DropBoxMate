@@ -206,6 +206,8 @@ impl Engine {
                 WHERE state IN ('queued','running','paused','cancelling','recovery_required');
             CREATE INDEX IF NOT EXISTS jobs_item_verification ON jobs(item,id)
                 WHERE json_valid(action) AND json_extract(action,'$.kind')='verify';
+            CREATE INDEX IF NOT EXISTS jobs_item_reconciliation ON jobs(item,queued)
+                WHERE json_valid(action) AND json_extract(action,'$.kind') IN ('reconcile','incremental');
             CREATE TABLE IF NOT EXISTS item_stats (item TEXT PRIMARY KEY, logical_bytes INTEGER, files INTEGER);
             CREATE TABLE IF NOT EXISTS archive_release (item TEXT PRIMARY KEY, inventory TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS archive_state (item TEXT PRIMARY KEY, local_verified INTEGER, cloud_confirmed INTEGER);
@@ -2708,7 +2710,7 @@ impl Engine {
                     let floor = if catch_up { 0 } else { started };
                     let last: u64 = self.db.query_row(
                         "SELECT COALESCE(MAX(queued),0) FROM jobs WHERE item=?1
-                         AND json_extract(action,'$.kind') IN ('reconcile','incremental')",
+                         AND json_valid(action) AND json_extract(action,'$.kind') IN ('reconcile','incremental')",
                         [&managed.item.id],
                         |row| row.get(0),
                     )?;
@@ -3935,6 +3937,10 @@ mod tests {
                 .db
                 .execute("UPDATE jobs SET state='completed' WHERE id=?1", [check])?;
             let timestamp = now();
+            engine.db.execute(
+                "INSERT INTO jobs(item,action,state,queued) VALUES ('interval','unreadable','completed',?1)",
+                [timestamp],
+            )?;
             engine.schedule(timestamp, false)?;
             let due = engine.claim()?.context("A source check postponed a due backup")?;
             assert!(matches!(
