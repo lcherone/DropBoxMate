@@ -172,6 +172,44 @@ def main():
             assert next((root / "Recovery" / id_retained).glob("*/deleted")).read_text() == "retained"
             print("PASS backup, exclusions, versions, timed retention, deletion policies, restore and unavailable source", flush=True)
 
+            for previous_kind in ("file", "folder"):
+                name = f"backup-shape-{previous_kind}"
+                source = directory(name)
+                shape = source / "shape"
+                previous = Path("shape")
+                incoming = Path("shape/child")
+                if previous_kind == "folder":
+                    shape.mkdir()
+                    previous, incoming = incoming, previous
+                put(source / previous, "prior Dropbox bytes")
+                put(source / "a-sibling", "prior sibling")
+                item_id = add(name, "backup", source)
+                job(item_id)
+                (source / previous).unlink()
+                if previous_kind == "folder":
+                    shape.rmdir()
+                else:
+                    shape.mkdir()
+                put(source / incoming, "new source bytes")
+                put(source / "a-sibling", "new sibling")
+                managed = root / "Managed" / name
+                # Sort the sibling first so an incremental check sees it before the collision.
+                actions = ("reconcile", "incremental", "reconcile")
+                for action in actions:
+                    options = {"paths": ["a-sibling", str(incoming)]} if action == "incremental" else {}
+                    failure = job(item_id, action, "failed", **options)["error"]
+                    assert f"Dropbox destination at {managed / 'shape'}" in failure
+                    assert "outside managed storage" in failure
+                    assert (managed / previous).read_text() == "prior Dropbox bytes"
+                    assert (managed / "a-sibling").read_text() == "prior sibling"
+                    assert call(state_a, "recovery_folder", id=item_id) is None
+                saved = (managed / "shape").rename(local / f"{name}-saved")
+                saved_entry = saved / "child" if previous_kind == "folder" else saved
+                job(item_id)
+                assert saved_entry.read_text() == "prior Dropbox bytes"
+                assert (managed / incoming).read_text() == "new source bytes"
+            print("PASS backup file and folder collisions preserve both copies and unrelated files", flush=True)
+
             clean_source = directory("cleanup")
             (clean_source / "target/nested").mkdir(parents=True)
             put(clean_source / "target/nested/build-output", "old")
@@ -317,6 +355,44 @@ def main():
             assert call(state_a, "job_details", job=first_job["id"])
             print("PASS cleanup inventory, legacy copies, excluded backup validation and database compaction", flush=True)
 
+            reference_history = root / "Recovery" / str(uuid.uuid4())
+            referenced_version = reference_history / str(uuid.uuid4())
+            other_version = reference_history / str(uuid.uuid4())
+            for version in (referenced_version, other_version):
+                version.mkdir(parents=True)
+                put(version / "document", "Recovery reference fixture")
+            initial_versions = {Path(row["path"]): row for row in
+                                call(state_a, "scan_cleanup", include_excluded=True)["versions"]}
+            assert not initial_versions[referenced_version]["protected"]
+            plan = call(state_a, "plan_cleanup")
+            assert plan["reference_protection"]
+            reference_path = referenced_version / "document"
+            id_recovery_reference = add("recovery-reference", "reference", destination=reference_path.relative_to(dropbox))
+            call(state_a, "enable", id=id_recovery_reference, enabled=False)
+            assert "Dropbox Reference" in call(state_a, "review_cleanup_version", ok=False,
+                path=str(referenced_version), identity=initial_versions[referenced_version]["identity"])
+            after, eligible = 0, set()
+            while True:
+                batch = call(state_a, "cleanup_batch", token=plan["token"], categories=["untracked"], after=after)
+                eligible.update(map(Path, batch["paths"]))
+                if batch["done"]:
+                    break
+                after = batch["next"]
+            assert other_version in eligible and referenced_version not in eligible
+            protections = {Path(row["path"]): row.get("protected", False) for row in
+                           call(state_a, "scan_cleanup", include_excluded=True)["versions"]}
+            assert protections[referenced_version] and not protections[other_version]
+            call(state_a, "remove", id=id_recovery_reference)
+            id_recovery_reference = add("recovery-history", "reference", destination=reference_history.relative_to(dropbox))
+            protections = {Path(row["path"]): row.get("protected", False) for row in
+                           call(state_a, "scan_cleanup", include_excluded=True)["versions"]}
+            assert protections[referenced_version] and protections[other_version]
+            for version in (referenced_version, other_version):
+                assert (version / "document").read_text() == "Recovery reference fixture"
+            call(state_a, "remove", id=id_recovery_reference)
+            shutil.rmtree(reference_history)
+            print("PASS Cleanup protection for suspended, new and ancestor Dropbox References", flush=True)
+
             project = directory("project")
             put(project / ".ignore.tmp", "excluded")
             (project / ".build").mkdir()
@@ -391,6 +467,17 @@ def main():
             id_sync = add("sync", "sync", sync, exclusions=["shape/excluded-link"])
             job(id_sync)
             sync_remote = root / "Managed/sync/shared"
+            job(id_sync, "verify")
+            put(sync_remote.with_name("dropbox-only"), "extra Dropbox copy")
+            assert "Verification found differences" in job(id_sync, "verify", "failed")["error"]
+            sync_remote.with_name("dropbox-only").unlink()
+            sync_remote.with_name("empty").mkdir()
+            job(id_sync, "verify", "failed")
+            sync_remote.with_name("empty").rmdir()
+            missing_sync = sync.rename(local / "missing-sync-source")
+            assert "Could not verify the local source" in job(id_sync, "verify", "failed")["error"]
+            missing_sync.rename(sync)
+            job(id_sync, "verify")
             put(sync_remote, "cloud edit")
             job(id_sync)
             assert (sync / "shared").read_text() == "cloud edit"
@@ -555,6 +642,96 @@ def main():
             assert not os.path.lexists(link_remove) and (root / "Managed/link-remove/file").exists()
             print("PASS linked storage, retained-copy release, link removal and verified reversal", flush=True)
 
+            linked_transition = directory("linked-transition")
+            put(linked_transition / "file", "linked original")
+            linked_transition_id = add("linked-transition", "linked", linked_transition, destination="transition")
+            job(linked_transition_id)
+            linked_target = root / "Managed/transition"
+            archive_transition = directory("archive-transition")
+            put(archive_transition / "file", "archived original")
+            archive_transition_id = add("archive-transition", "archive", archive_transition, destination="transition")
+            job(archive_transition_id)
+            archive_target = root / "Archives/transition"
+
+            def rejected_transition(identifier, mode, overlapping_item):
+                """Check both the preview and a queued request without a preview."""
+                action = {"kind": "transition", "mode": mode}
+                message = f"Overlaps managed item {overlapping_item}"
+                assert message in call(state_a, "plan", ok=False, id=identifier, action=action)
+                queued = call(state_a, "queue", id=identifier, action=action)
+                assert message in finished_job(queued, "failed")["error"]
+
+            rejected_transition(linked_transition_id, "archive", "archive-transition")
+            assert linked_transition.readlink() == linked_target
+            job(linked_transition_id)
+            job(archive_transition_id, "commit_archive", cloud_confirmed=True)
+            rejected_transition(archive_transition_id, "backup", "linked-transition")
+            assert not archive_transition.exists()
+            assert (linked_target / "file").read_text() == "linked original"
+            assert (archive_target / "file").read_text() == "archived original"
+            modes = {row["item"]["id"]: row["item"]["mode"] for row in call(state_a, "list")}
+            assert modes[linked_transition_id] == "linked"
+            assert modes[archive_transition_id] == "archive"
+
+            new_linked = directory("new-transition")
+            put(new_linked / "file", "transition bytes")
+            new_linked_id = add("new-transition", "linked", new_linked, deletion="mirror")
+            job(new_linked_id)
+            new_archive = root / "Archives/new-transition"
+            action = {"kind": "transition", "mode": "archive"}
+            plan = call(state_a, "plan", id=new_linked_id, action=action)
+            assert Path(plan["destination"]) == new_archive
+            put(new_archive, "unregistered Dropbox file")
+            message = f"{new_archive} contains a file where the source contains a folder"
+            assert message in call(state_a, "plan", ok=False, id=new_linked_id, action=action)
+            queued = call(state_a, "queue", id=new_linked_id, action=action)
+            assert message in finished_job(queued, "failed")["error"]
+            assert new_linked.readlink() == root / "Managed/new-transition"
+            saved_occupant = new_archive.rename(local / "saved-transition-occupant")
+            assert saved_occupant.read_text() == "unregistered Dropbox file"
+            new_archive.mkdir()
+            occupied_child = new_archive / "file"
+            occupied_child.mkdir()
+            put(occupied_child / "nested", "unregistered Dropbox folder contents")
+            put(new_archive / "earlier", "untracked archive bytes")
+            failed = job(new_linked_id, "transition", "failed", mode="archive")
+            assert f"Dropbox destination at {occupied_child}" in failed["error"]
+            assert call(state_a, "job_details", job=failed["id"]) == []
+            assert new_linked.readlink() == root / "Managed/new-transition"
+            assert (occupied_child / "nested").read_text() == "unregistered Dropbox folder contents"
+            assert (new_linked / "file").read_text() == "transition bytes"
+            assert not list(local.glob(f".dropboxmate-unlink-{new_linked_id}-*"))
+            saved_folder = occupied_child.rename(local / "saved-transition-folder")
+            put(occupied_child, "earlier archive copy")
+            result = job(new_linked_id, "transition", mode="archive")
+            archive_row = next(row for row in call(state_a, "list") if row["item"]["id"] == new_linked_id)
+            assert archive_row["status"]["local_verified"] == archive_row["last_run"]
+            assert archive_row["status"]["cloud_confirmed"] is None
+            assert not new_linked.is_symlink()
+            assert (new_linked / "file").read_text() == "transition bytes"
+            assert (root / "Managed/new-transition/file").read_text() == "transition bytes"
+            assert (new_archive / "file").read_text() == "transition bytes"
+            assert (new_archive / "earlier").read_text() == "untracked archive bytes"
+            assert (saved_folder / "nested").read_text() == "unregistered Dropbox folder contents"
+            history = call(state_a, "recovery_folder", id=new_linked_id)
+            assert next(Path(history).glob("*/file")).read_text() == "earlier archive copy"
+            transfers = call(state_a, "job_details", job=result["id"])
+            assert any(Path(row["path"]) == new_linked / "file" for row in transfers)
+            assert not any(".dropboxmate-unlink-" in row["path"] for row in transfers)
+            plan = call(state_a, "plan", id=new_linked_id, action={"kind": "transition", "mode": "backup"})
+            assert Path(plan["destination"]) == root / "Managed/new-transition"
+            job(new_linked_id, "transition", mode="backup")
+            assert (new_linked / "file").read_text() == "transition bytes"
+            assert (root / "Managed/new-transition/file").read_text() == "transition bytes"
+            assert (new_archive / "file").read_text() == "transition bytes"
+            job(new_linked_id, "transition", mode="archive")
+            saved_source = new_linked.rename(local / "saved-transition-source")
+            new_linked.symlink_to(root / "Managed/new-transition", target_is_directory=True)
+            job(new_linked_id, "transition", mode="linked")
+            assert new_linked.readlink() == root / "Managed/new-transition"
+            assert (saved_source / "file").read_text() == "transition bytes"
+            print("PASS transition rejects registered overlaps and incompatible destinations before changing sources", flush=True)
+
             archive = directory("archive")
             put(archive / "record", "archive")
             id_archive = add("archive", "archive", archive)
@@ -569,8 +746,12 @@ def main():
             assert not archive.exists()
             job(id_archive, "commit_archive", cloud_confirmed=True)
             assert not archive.exists()
+            plan = call(state_a, "plan", id=id_archive, action={"kind": "transition", "mode": "backup"})
+            assert Path(plan["destination"]) == root / "Managed/archive"
             job(id_archive, "transition", mode="backup")
             assert (archive / "record").read_text() == "changed"
+            backup_status = next(row["status"] for row in call(state_a, "list") if row["item"]["id"] == id_archive)
+            assert backup_status["local_verified"] is None and backup_status["cloud_confirmed"] is None
             partial = directory("partial-archive")
             put(partial / "included", "archived bytes")
             put(partial / "omitted", "local-only bytes")
@@ -594,8 +775,22 @@ def main():
             job(id_ref, "restore", target=str(local / "reference-copy"))
             assert (local / "reference-copy").read_text() == "Dropbox only"
             second_reference = root / "second-reference.txt"
+            remap = dict(kind="remap_reference", destination=str(namespace / second_reference.name))
+            assert "Choose an existing Dropbox location" in call(state_a, "plan", ok=False, id=id_ref, action=remap)
+            occupied = dict(remap, destination=str(namespace / "Managed/backup"))
+            assert "Overlaps managed item backup" in call(state_a, "plan", ok=False, id=id_ref, action=occupied)
             put(second_reference, "remapped")
-            job(id_ref, "remap_reference", destination=str(namespace / second_reference.name))
+            review = call(state_a, "plan", id=id_ref, action=remap)
+            assert Path(review["destination"]) == reference_path
+            assert Path(review["reference_target"]) == second_reference
+            second_reference.unlink()
+            stale = call(state_a, "queue", id=id_ref, action=remap)
+            assert "Choose an existing Dropbox location" in finished_job(stale, "failed")["error"]
+            assert reference_path.read_text() == "Dropbox only"
+            reference = next(row["item"] for row in call(state_a, "list") if row["item"]["id"] == id_ref)
+            assert Path(reference["destination"]) == namespace / reference_path.name
+            put(second_reference, "remapped")
+            job(id_ref, "remap_reference", destination=remap["destination"])
             converted = local / "converted-reference.txt"
             job(id_ref, "convert_reference", mode="backup", target=str(converted), destination="converted-reference.txt")
             assert converted.read_text() == "remapped"
@@ -603,6 +798,14 @@ def main():
             call(state_a, "remove", id=id_ref)
             assert reference_path.read_text() == "Dropbox only"
             assert second_reference.read_text() == "remapped"
+            ref_archive = add("reference-archive", "reference", destination=namespace / reference_path.name)
+            archive_source = local / "archive-from-reference.txt"
+            job(ref_archive, "convert_reference", mode="archive", target=str(archive_source),
+                destination=archive_source.name)
+            archive_row = next(row for row in call(state_a, "list") if row["item"]["id"] == ref_archive)
+            assert archive_row["status"]["local_verified"] == archive_row["last_run"]
+            assert archive_row["status"]["cloud_confirmed"] is None
+            assert archive_source.read_text() == reference_path.read_text() == "Dropbox only"
             print("PASS cloud-confirmation guard, archive recovery, reference and unmanage", flush=True)
 
             if os.geteuid() != 0:
@@ -634,6 +837,8 @@ def main():
                         rejected = unmanage_attempt(collision, 1)
                         assert rejected["state"] == "failed" and "File exists" in rejected["error"]
                         assert local_path.is_symlink() and holding.read_text() == "unrelated entry"
+                        item_row = next(row for row in call(state_a, "list") if row["item"]["id"] == item_id)
+                        assert item_row["status"]["pending_unmanage_job"] is None
                         job(item_id, "verify")
                         setting = next(row["item"] for row in call(state_a, "list")
                                        if row["item"]["id"] == item_id)
@@ -648,7 +853,33 @@ def main():
                     finally:
                         devices.chmod(0o700)
                     assert call(state_a, "inspect_configuration") == previous
-                    assert any(row["item"]["id"] == item_id for row in call(state_a, "list"))
+                    if remove_link:
+                        head_path = root / ".dropboxmate/manifest.json"
+                        history = root / ".dropboxmate/history"
+                        delayed = history / f'{previous["revision"]}.json'
+                        saved_history = delayed.rename(local / "delayed-unmanage-revision.json")
+                        call(state_a, "recover_configuration", revision=previous["revision"], keep_local=False)
+                        revised = dict(previous, revision=str(uuid.uuid4()), parents=[previous["revision"]])
+                        put(history / f'{revised["revision"]}.json', json.dumps(revised))
+                        put(history / f'{revised["revision"]}_{previous["revision"]}.revision', "null")
+                        put(head_path, json.dumps(revised))
+                        blocked = call(state_a, "recover_configuration", ok=False,
+                                       revision=revised["revision"], keep_local=False)
+                        assert "pending Unmanage operation" in blocked
+                        assert call(state_a, "status")["portable_revision"] == previous["revision"]
+                        saved_history.rename(delayed)
+                        call(state_a, "recover_configuration", revision=revised["revision"], keep_local=True)
+                        history_time = failed["queued"] + 1
+                        with closing(sqlite3.connect(state_a / "local.sqlite3")) as db:
+                            db.executemany(
+                                "INSERT INTO jobs(item,action,state,queued,attempts) VALUES (?,?,?,?,?)",
+                                [("unmanage-history-fixture", '{"kind":"verify"}', "completed", history_time, 1)] * 251,
+                            )
+                            db.commit()
+                    dashboard = call(state_a, "dashboard")
+                    item_row = next(row for row in dashboard["items"] if row["item"]["id"] == item_id)
+                    assert item_row["status"]["pending_unmanage_job"] == failed["id"]
+                    assert sum(row["id"] == failed["id"] for row in dashboard["jobs"]) == 1
                     before = {row["id"] for row in call(state_a, "jobs") if row["item"] == item_id}
                     for command in ("plan", "queue"):
                         blocked = call(state_a, command, ok=False, id=item_id, action={"kind": "verify"})
@@ -666,6 +897,7 @@ def main():
                     first.wait(timeout=5)
                     first = start(state_a)
                     if remove_link:
+                        wait(lambda: int(time.time()) > history_time, "retry must be newer than fixture history")
                         call(state_a, "retry", job=earlier_policy)
                     call(state_a, "retry", job=failed["id"])
                     finished = unmanage_attempt(failed["id"], 2)
@@ -679,6 +911,11 @@ def main():
                         assert holding.read_text() == "unrelated entry"
                         assert next(row for row in call(state_a, "jobs")
                                     if row["id"] == earlier_policy)["state"] == "cancelled"
+                        assert finished["queued"] > history_time
+                        with closing(sqlite3.connect(state_a / "local.sqlite3")) as db:
+                            assert not db.execute("SELECT job FROM unmanage_path WHERE item=?", (item_id,)).fetchone()
+                            db.execute("DELETE FROM jobs WHERE item=?", ("unmanage-history-fixture",))
+                            db.commit()
                     else:
                         assert (local_path / "file").read_text() == "edited after restoration"
                 print("PASS durable Unmanage retry after configuration publication fails", flush=True)
@@ -767,6 +1004,12 @@ def main():
             assert subprocess.check_output(["/usr/bin/xattr", "-p", "local.dropboxmate.test", volume_copy / "hard-link-original"]).strip() == b"extended attribute"
             assert (volume_copy / "hard-link-original").stat().st_ino == (volume_copy / "hard-link-sibling").stat().st_ino
             assert volume_job["total_bytes"] >= 256 * 1024 * 1024
+            late_file = volume / "group-15/file-511"
+            put(late_file, "new late entry")
+            changed_volume = job(volume_id)
+            assert call(state_a, "job_details", job=changed_volume["id"]) == [
+                {"path": str(late_file), "bytes": len("new late entry")}
+            ]
             volume_record = next(row for row in call(state_a, "list") if row["item"]["id"] == volume_id)
             definition = volume_record["item"]
             definition["name"] = "Volume policy edited"
@@ -838,8 +1081,9 @@ def main():
             provider_state = local / "provider"
             provider_service = start(provider_state)
             call(provider_state, "configure", dropbox=str(temporary_dropbox), namespace="DropBoxMate")
+            provider_id = str(uuid.uuid4())
             call(provider_state, "add", review_first=False, item=dict(
-                id=str(uuid.uuid4()), name="Provider Watch", source=str(provider_source),
+                id=provider_id, name="Provider Watch", source=str(provider_source),
                 destination="provider-watch", mode="backup", schedule={"kind": "continuous"},
             ))
             provider_copy = temporary_dropbox / "DropBoxMate/Managed/provider-watch/file"
@@ -854,6 +1098,31 @@ def main():
                 detached_provider.rename(temporary_dropbox)
             wait(lambda: provider_copy.read_text() == "edited while Dropbox was absent",
                  "restored Dropbox directory did not catch up")
+            refresh = call(provider_state, "queue", id=provider_id, action={"kind": "reconcile"})
+            wait(lambda: any(row["id"] == refresh and row["state"] == "completed"
+                             for row in call(provider_state, "jobs")), "provider watch refresh did not finish")
+            temporary_dropbox.rename(detached_provider)
+            try:
+                put(provider_source / "file", "edited during a brief Dropbox move")
+                time.sleep(1.1)
+            finally:
+                detached_provider.rename(temporary_dropbox)
+            wait(lambda: provider_copy.read_text() == "edited during a brief Dropbox move",
+                 "Backup missed an edit while Dropbox briefly moved away")
+
+            provider_service.terminate()
+            provider_service.wait(timeout=5)
+            temporary_dropbox.rename(detached_provider)
+            try:
+                put(provider_source / "file", "edited before Dropbox was ready at startup")
+                provider_service = start(provider_state)
+                wait(lambda: any(row["item"] == provider_id and row["id"] > refresh
+                                 and row["state"] == "failed" and "Dropbox directory is unavailable" in row["error"]
+                                 for row in call(provider_state, "jobs")), "startup Backup did not see the absent provider")
+            finally:
+                detached_provider.rename(temporary_dropbox)
+            wait(lambda: provider_copy.read_text() == "edited before Dropbox was ready at startup",
+                 "Backup never caught up after an unavailable Dropbox startup")
             swap_source = directory("swap-sync-source")
             put(swap_source / "file", "before replacement")
             call(provider_state, "add", review_first=False, item=dict(
@@ -971,6 +1240,8 @@ def main():
             assert imported and all(not row["enabled"] for row in imported)
             assert not call(state_b, "jobs")
             call(state_b, "queue", ok=False, id=identifier, action={"kind": "reconcile"})
+            mapped_backup = directory("second-mac-backup")
+            call(state_b, "enable", id=identifier, enabled=True, source_override=str(mapped_backup))
             call(state_b, "export")
             assert call(state_a, "status")["configuration_changed"]
             assert "configuration changed" in call(state_a, "export", ok=False).lower()
@@ -980,7 +1251,7 @@ def main():
             call(state_a, "pause", paused=True)
 
             def publish_sibling(head, base, changes):
-                """Write a competing immutable revision as another Dropbox device would."""
+                """Write an immutable fixture revision as another Dropbox device would."""
                 sibling = dict(head, revision=str(uuid.uuid4()), parents=[base["revision"]], items=changes)
                 history = root / ".dropboxmate/history"
                 (history / f'{sibling["revision"]}.json').write_text(json.dumps(sibling))
@@ -993,6 +1264,10 @@ def main():
                                                    name="Head backup edit"))
             head = call(state_a, "inspect_configuration")
             call(state_b, "recover_configuration", revision=head["revision"], keep_local=False)
+            mapped_row = next(row for row in call(state_b, "list") if row["item"]["id"] == identifier)
+            assert not mapped_row["enabled"] and mapped_row["source_override"] == str(mapped_backup)
+            mapped_archive = directory("second-mac-archive")
+            call(state_b, "enable", id=id_archive, enabled=False, source_override=str(mapped_archive))
             sibling_items = [dict(item, name="Sibling archive edit") if item["id"] == id_archive else item
                              for item in baseline["items"]]
             sibling = publish_sibling(head, baseline, sibling_items)
@@ -1007,6 +1282,9 @@ def main():
                      f"{device} device did not adopt the reconciled revision")
             rows = {row["item"]["id"]: row for row in call(state_a, "list")}
             assert rows[identifier]["enabled"] and not rows[id_archive]["enabled"]
+            second_rows = {row["item"]["id"]: row for row in call(state_b, "list")}
+            assert not second_rows[id_archive]["enabled"]
+            assert second_rows[id_archive]["source_override"] == str(mapped_archive)
 
             call(state_a, "update_item", item=dict(next(item for item in merged["items"] if item["id"] == identifier),
                                                    name="Conflicting head edit"))
@@ -1036,6 +1314,39 @@ def main():
             assert len(from_file) == len(snapshot["items"]) and all(not row["enabled"] for row in from_file)
             assert len(list((root / ".dropboxmate/devices").glob("*.json"))) == 2
             assert not list(root.rglob("*.sqlite3"))
+
+            reviewed = call(state_b, "inspect_configuration")
+            before = {row["item"]["id"]: row for row in call(state_b, "recover_configuration",
+                      revision=reviewed["revision"], keep_local=False)}
+            assert before[identifier]["source_override"] == str(mapped_backup)
+            assert before[id_archive]["source_override"] == str(mapped_archive)
+            new_source = directory("other-portable-source")
+            changed_items = []
+            for item in reviewed["items"]:
+                if item["id"] == identifier:
+                    item = dict(item, source=str(new_source))
+                elif item["id"] == id_archive:
+                    item = dict(item, destination="different-portable-destination")
+                changed_items.append(item)
+            amended = publish_sibling(reviewed, reviewed, changed_items)
+            (root / ".dropboxmate/manifest.json").write_text(json.dumps(amended))
+            recovered = {row["item"]["id"]: row for row in call(state_b, "recover_configuration",
+                         revision=amended["revision"], keep_local=False)}
+            assert recovered[identifier]["item"]["source"] == str(new_source)
+            assert recovered[id_archive]["item"]["destination"] == "different-portable-destination"
+            for item_id in (identifier, id_archive):
+                assert recovered[item_id]["source_override"] is None and not recovered[item_id]["enabled"]
+
+            call(state_b, "enable", id=identifier, enabled=True, source_override=str(mapped_backup))
+            (root / ".dropboxmate/history" / f'{amended["revision"]}.json').rename(local / "delayed-revision.json")
+            repeated = {row["item"]["id"]: row for row in call(state_b, "recover_configuration",
+                        revision=amended["revision"], keep_local=False)}
+            assert repeated[identifier]["enabled"] and repeated[identifier]["source_override"] == str(mapped_backup)
+            unproven = publish_sibling(amended, amended, amended["items"])
+            (root / ".dropboxmate/manifest.json").write_text(json.dumps(unproven))
+            recovered = {row["item"]["id"]: row for row in call(state_b, "recover_configuration",
+                         revision=unproven["revision"], keep_local=False)}
+            assert not recovered[identifier]["enabled"] and recovered[identifier]["source_override"] is None
             print("PASS second-device recovery, suspended defaults, revision conflict and local-only database", flush=True)
     finally:
         for process in reversed(processes):

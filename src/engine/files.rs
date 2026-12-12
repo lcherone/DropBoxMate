@@ -100,8 +100,8 @@ pub fn checked(path: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
-/// Detect collisions with existing destination spellings before a full backup transfers entries.
-pub(super) fn check_destination_spelling(
+/// Check the existing backup destination for type and name collisions before transferring files.
+pub(super) fn check_backup_destination(
     destination: &Path,
     incoming: &BTreeMap<PathBuf, String>,
     existing: &BTreeMap<PathBuf, String>,
@@ -110,11 +110,82 @@ pub(super) fn check_destination_spelling(
     if existing.is_empty() {
         return Ok(());
     }
-    for key in incoming.keys().filter(|key| !existing.contains_key(*key)) {
+    for (key, digest) in incoming {
         checkpoint()?;
-        require_destination_spelling(destination, key)?;
+        match existing.get(key) {
+            Some(previous) if (digest == "directory") != (previous == "directory") => {
+                let path = if key.as_os_str().is_empty() {
+                    destination.to_path_buf()
+                } else {
+                    destination.join(key)
+                };
+                return Err(backup_type_collision(&path, digest == "directory"));
+            }
+            None => require_destination_spelling(destination, key)?,
+            Some(_) => {}
+        }
     }
     Ok(())
+}
+
+/// Check for nested file and folder collisions before replacing the original link.
+pub(super) fn check_linked_archive_destination(
+    source: &Path,
+    destination: &Path,
+    excludes: &GlobSet,
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let source = checked(source)?;
+    let destination = checked(destination)?;
+    visit_tree(&source, 0, DirectoryOrder::Native, &mut |entry| {
+        checkpoint()?;
+        let key = entry.strip_prefix(&source)?;
+        if !key.as_os_str().is_empty() && excludes.is_match(key) {
+            return Ok(false);
+        }
+        let target = if key.as_os_str().is_empty() {
+            destination.clone()
+        } else {
+            destination.join(key)
+        };
+        let target_metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let source_metadata = fs::symlink_metadata(entry)?;
+        ensure!(
+            source_metadata.is_file() || source_metadata.is_dir(),
+            "Unsupported file: {}",
+            entry.display()
+        );
+        ensure!(
+            target_metadata.is_file() || target_metadata.is_dir(),
+            "Unsupported file: {}",
+            target.display()
+        );
+        available(&source_metadata, entry)?;
+        available(&target_metadata, &target)?;
+        if source_metadata.is_dir() != target_metadata.is_dir() {
+            return Err(backup_type_collision(&target, source_metadata.is_dir()));
+        }
+        Ok(source_metadata.is_dir())
+    })
+}
+
+/// Explain how to preserve an existing Dropbox entry before retrying a backup.
+fn backup_type_collision(path: &Path, source_is_directory: bool) -> anyhow::Error {
+    let (source_kind, dropbox_kind) = if source_is_directory {
+        ("folder", "file")
+    } else {
+        ("file", "folder")
+    };
+    anyhow::anyhow!(
+        "The source has a {source_kind} at this path. A {dropbox_kind} occupies the \
+         Dropbox destination at {}. Move the Dropbox copy to a safe location outside \
+         managed storage in Finder before retrying.",
+        path.display()
+    )
 }
 
 /// Require an existing destination entry to use the spelling of the incoming relative path.
@@ -644,6 +715,7 @@ pub fn compress(
     stage: &Path,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    let started = super::now();
     let parent = root.parent().context("Source has no parent directory")?;
     let name = root.file_name().context("Source has no file name")?;
     let list = stage.with_extension("entries");
@@ -661,6 +733,19 @@ pub fn compress(
                 root.join(path).display()
             );
         }
+        let observed = fingerprint(metadata);
+        if observed.coarse_change_since(|| started) {
+            let source = if path.as_os_str().is_empty() {
+                root.to_owned()
+            } else {
+                root.join(path)
+            };
+            bail!(
+                "{} changed too recently to verify this compressed backup on this volume. \
+                 Wait a moment and retry.",
+                source.display()
+            );
+        }
         let member = Path::new(".").join(name);
         let member = if path.as_os_str().is_empty() {
             member
@@ -669,7 +754,7 @@ pub fn compress(
         };
         entries.write_all(member.as_os_str().as_bytes())?;
         entries.write_all(b"\0")?;
-        before.insert(path.to_owned(), fingerprint(metadata));
+        before.insert(path.to_owned(), observed);
         Ok(())
     })?;
     drop(entries);
@@ -1035,7 +1120,7 @@ mod tests {
             fs::write(root.join("Documents/Résumé.txt"), b"previous")?;
             let existing = scan(&root, &GlobSet::empty())?;
             let incoming = BTreeMap::from([(PathBuf::from("Documents/RÉSUMÉ.txt"), "new".into())]);
-            let validation = check_destination_spelling(&root, &incoming, &existing, || Ok(()));
+            let validation = check_backup_destination(&root, &incoming, &existing, || Ok(()));
             if root.join("Documents/RÉSUMÉ.txt").is_file() {
                 assert!(validation.unwrap_err().to_string().contains("distinct name"));
                 assert_eq!(fs::read(root.join("Documents/Résumé.txt"))?, b"previous");
@@ -1043,7 +1128,36 @@ mod tests {
                 validation?;
             }
             let incoming = BTreeMap::from([(PathBuf::from("Documents/Another.txt"), "new".into())]);
-            check_destination_spelling(&root, &incoming, &existing, || Ok(()))
+            check_backup_destination(&root, &incoming, &existing, || Ok(()))
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    /// Prune excluded or absent archive destinations before inspecting source descendants.
+    #[test]
+    fn linked_archive_preflight_prunes_unmatched_subtrees() -> Result<()> {
+        use globset::{Glob, GlobSetBuilder};
+        use std::os::unix::fs::symlink;
+
+        let root = Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", Uuid::new_v4()));
+        let result = (|| {
+            let source = root.join("source");
+            let target = root.join("target");
+            fs::create_dir_all(source.join("excluded"))?;
+            fs::create_dir(source.join("absent"))?;
+            fs::create_dir(&target)?;
+            fs::write(target.join("excluded"), b"retained archive file")?;
+            symlink("missing", source.join("absent/unreadable"))?;
+            let excludes = GlobSetBuilder::new().add(Glob::new("excluded")?).build()?;
+            check_linked_archive_destination(&source, &target, &excludes, || Ok(()))?;
+
+            let alias = root.join("alias");
+            symlink(source, &alias)?;
+            let error = check_linked_archive_destination(&alias, &target, &excludes, || Ok(()))
+                .unwrap_err();
+            assert!(error.downcast_ref::<SymbolicLink>().is_some());
+            Ok(())
         })();
         fs::remove_dir_all(root)?;
         result

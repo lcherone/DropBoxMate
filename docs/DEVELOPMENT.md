@@ -12,7 +12,7 @@ Use a Mac with Rust and the macOS command-line tools installed. DropBoxMate targ
 scripts/package.sh
 ```
 
-Open `dist/DropBoxMate.dmg` and drag the app to Applications. For a local app bundle without the disk image, use `scripts/package.sh --app-only`. The default signature is ad hoc.
+Open `dist/DropBoxMate.dmg` and drag the app to Applications. For a local app bundle without the disk image, use `scripts/package.sh --app-only`. The default signature is ad hoc. A failed build or verification keeps the previous package in `dist/`.
 
 Set `CARGO_TARGET_DIR` to reuse a Rust build directory. The app bundle and disk image still go in this checkout’s `dist/` directory. Packaging builds the Rust helpers and Swift app for the same Mac architecture.
 
@@ -84,7 +84,7 @@ scripts/login-agent.sh status
 scripts/login-agent.sh disable
 ```
 
-The bundled command-line client accepts `status`, `list`, `jobs` or a JavaScript Object Notation (JSON) request as its first argument. Run `dropboxmate-cli --help` to see the usage line. You can also pipe one JSON request to standard input. Set `DROPBOXMATE_STATE_DIR` on both the client and service to isolate a development instance.
+The bundled command-line client accepts `status`, `list`, `jobs` or a JavaScript Object Notation (JSON) request as its first argument. Run `dropboxmate-cli --help` to see the usage line. You can also pipe one JSON request to standard input. The encoded request and its terminating newline can total up to 1 MiB. Set `DROPBOXMATE_STATE_DIR` on both the client and service to isolate a development instance.
 
 When documenting an issue or preparing a change, include the operation, expected result and macOS version. Use temporary sources and remove private paths or filenames from examples. For an issue with a file transfer, check **Activity** before retrying.
 

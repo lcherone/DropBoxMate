@@ -1,10 +1,10 @@
 //! Background process and local socket endpoint.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use dropboxmate::{
     Action,
     engine::{Engine, Work},
-    protocol::{Request, Response, state_dir},
+    protocol::{MAX_REQUEST_BYTES, Request, Response, check_request_size, state_dir},
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
@@ -35,12 +35,14 @@ fn serve(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
-    let mut line = String::new();
+    let mut line = Vec::new();
     BufReader::new(&stream)
-        .take(1_048_577)
-        .read_line(&mut line)?;
-    ensure!(line.len() <= 1_048_576, "Command exceeds size limit");
-    match serde_json::from_str::<Request>(&line) {
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if let Err(error) = check_request_size(line.len()) {
+        return write_response(&mut stream, Err(error));
+    }
+    match serde_json::from_slice::<Request>(&line) {
         Ok(
             request @ (Request::PlanCleanup
             | Request::CleanupPreview { .. }
@@ -132,7 +134,7 @@ fn is_staging_entry(path: &Path) -> bool {
 
 type WatchRoots = BTreeMap<PathBuf, (u64, u64)>;
 
-/// Observe configured Dropbox moves that the deeper managed-directory watches cannot see.
+/// Observe Dropbox folder moves independently of the managed-item watches.
 struct ProviderWatch {
     root: PathBuf,
     parent: (u64, u64),
@@ -261,6 +263,7 @@ fn main() -> Result<()> {
     }
     let mut watched = WatchRoots::new();
     let mut watch_coverage = BTreeMap::new();
+    let mut watch_roots_unavailable = false;
     let mut events = BTreeSet::<PathBuf>::new();
     let mut next_watch = watch_time()?;
     let mut last_event = Instant::now();
@@ -289,7 +292,7 @@ fn main() -> Result<()> {
                     .configured_dropbox()
                     .ok()
                     .flatten()
-                    .filter(|root| paths.iter().any(|path| path.starts_with(root)))
+                    .filter(|_| !paths.is_empty())
                     .and_then(|root| {
                         let parent = root.parent()?.metadata().ok()?;
                         Some((root, (parent.dev(), parent.ino())))
@@ -341,11 +344,17 @@ fn main() -> Result<()> {
                         .copied()
                         .filter(|identity| present && roots.get(&watch) == Some(identity));
                     let previous = watch_coverage.insert(path.clone(), covered);
-                    if covered.is_some() && previous.is_some_and(|identity| identity != covered) {
+                    // Dropbox can be unavailable when the service first starts and has no coverage yet.
+                    if covered.is_some()
+                        && (watch_roots_unavailable
+                            || previous.is_some_and(|identity| identity != covered))
+                    {
                         events.insert(path);
                     }
                 }
+                watch_roots_unavailable = false;
             } else {
+                watch_roots_unavailable = true;
                 watch_coverage
                     .values_mut()
                     .for_each(|covered| *covered = None);
@@ -374,12 +383,13 @@ fn main() -> Result<()> {
         }
         if let Some(provider) = &provider_watch
             && provider.changed.swap(false, Ordering::Relaxed)
+            && provider.root.is_dir()
         {
-            // A provider can return between polls with the same device and inode.
+            // Dropbox can return between polls after changes at any managed location.
             events.extend(
                 watch_coverage
                     .iter()
-                    .filter(|(path, covered)| covered.is_some() && path.starts_with(&provider.root))
+                    .filter(|(_, covered)| covered.is_some())
                     .map(|(path, _)| path.clone()),
             );
             last_event = Instant::now();
@@ -417,6 +427,37 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Return the limit in a structured reply to clients that send requests directly.
+    #[test]
+    fn oversized_wire_request_gets_structured_error() -> Result<()> {
+        let state =
+            Path::new("/private/tmp").join(format!("dropboxmate-unit-{}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let mut engine = Engine::open(&state)?;
+            let (mut client, stream) = UnixStream::pair()?;
+            let sender = thread::spawn(move || -> Result<Response> {
+                let mut request = br#"{"command":"status"}"#.to_vec();
+                request.resize(MAX_REQUEST_BYTES, b' ');
+                request.push(b'\n');
+                client.write_all(&request)?;
+                Ok(serde_json::from_reader(client)?)
+            });
+            let (cleanup, _requests) = mpsc::sync_channel(1);
+            let mut next_watch = Duration::ZERO;
+            serve(&mut engine, stream, &cleanup, &mut next_watch)?;
+            let response = sender.join().expect("request sender panicked")?;
+            assert!(response.data.is_null());
+            assert!(
+                response
+                    .error
+                    .is_some_and(|error| error.contains("size limit"))
+            );
+            Ok(())
+        })();
+        fs::remove_dir_all(state)?;
+        result
+    }
 
     /// Keep ignoring transfers while watching ordinary files with a similar name.
     #[test]

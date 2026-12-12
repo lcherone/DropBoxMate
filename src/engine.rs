@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -42,7 +42,7 @@ struct Manifest {
     items: Vec<Item>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Managed {
     item: Item,
     enabled: bool,
@@ -53,6 +53,18 @@ struct Managed {
 }
 
 impl Managed {
+    /// Keep a device path only while the portable mode and locations match.
+    fn mapping_for(&self, item: &Item) -> Option<PathBuf> {
+        if self.item.mode == item.mode
+            && self.item.source == item.source
+            && self.item.destination == item.destination
+        {
+            self.source_override.clone()
+        } else {
+            None
+        }
+    }
+
     /// Allow timer and filesystem triggers only after explicit first-run approval.
     fn runs_automatically(&self) -> bool {
         self.enabled && !self.awaiting_review
@@ -234,6 +246,7 @@ impl Engine {
                 WHERE state='queued' OR state IN ('running','paused','cancelling');
             CREATE INDEX IF NOT EXISTS jobs_activity_pending ON jobs(id)
                 WHERE state IN ('queued','running','paused','cancelling','recovery_required');
+            CREATE INDEX IF NOT EXISTS jobs_activity_recency ON jobs(queued DESC,id DESC);
             CREATE INDEX IF NOT EXISTS jobs_item_verification ON jobs(item,id)
                 WHERE json_valid(action) AND json_extract(action,'$.kind')='verify';
             CREATE INDEX IF NOT EXISTS jobs_item_reconciliation ON jobs(item,queued)
@@ -417,31 +430,37 @@ impl Engine {
 
     /// Return stored inventory and current availability without walking watched trees.
     fn listing(&self) -> Result<Value> {
+        let mut query = self.db.prepare(
+            "SELECT items.data, item_stats.logical_bytes, item_stats.files,
+                    archive_state.local_verified, archive_state.cloud_confirmed,
+                    (SELECT state FROM jobs WHERE item=items.id AND json_valid(action)
+                        AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1),
+                    (SELECT COUNT(*) FROM conflicts WHERE item=items.id),
+                    unmanage_path.job
+             FROM items LEFT JOIN item_stats ON item_stats.item=items.id
+             LEFT JOIN archive_state ON archive_state.item=items.id
+             LEFT JOIN unmanage_path ON unmanage_path.item=items.id ORDER BY items.id",
+        )?;
+        let mut rows = query.query([])?;
         let mut values = Vec::new();
-        for managed in self.items()? {
-            let id = &managed.item.id;
-            let stats = self
-                .db
-                .query_row(
-                    "SELECT logical_bytes,files FROM item_stats WHERE item=?1",
-                    [id],
-                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
-                )
-                .optional()?;
-            let archive = self.archive_status(id)?;
-            let verification = self.db.query_row(
-                "SELECT state FROM jobs WHERE item=?1 AND json_valid(action)
-                AND json_extract(action,'$.kind')='verify' ORDER BY id DESC LIMIT 1",
-                [id], |row| row.get::<_,String>(0)).optional()?;
-            let conflicts: u64 = self.db.query_row(
-                "SELECT COUNT(*) FROM conflicts WHERE item=?1",
-                [id],
-                |row| row.get(0),
-            )?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let managed: Managed = serde_json::from_str(&raw)?;
+            let logical_bytes: Option<u64> = row.get(1)?;
+            let files: Option<u64> = row.get(2)?;
+            let (local_verified, cloud_confirmed): (Option<u64>, Option<u64>) =
+                if managed.item.mode == Mode::Archive {
+                    (row.get(3)?, row.get(4)?)
+                } else {
+                    (None, None)
+                };
+            let verification: Option<String> = row.get(5)?;
+            let conflicts: u64 = row.get(6)?;
+            let pending_unmanage_job: Option<i64> = row.get(7)?;
             let paths = self.paths(&managed).ok();
             let local = paths.as_ref().and_then(|(source, _)| source.as_deref());
-            let released =
-                managed.confirmed_archive(archive) && managed.missing_archive_original(local);
+            let released = managed.confirmed_archive(Some((local_verified, cloud_confirmed)))
+                && managed.missing_archive_original(local);
             let overdue = match managed.item.schedule {
                 Schedule::Interval { seconds, .. }
                     if managed.enabled && managed.last_run > 0 && !released =>
@@ -452,15 +471,16 @@ impl Engine {
             };
             let mut value = json!(managed);
             value["status"] = json!({
-                "logical_bytes":stats.map(|value|value.0), "files":stats.map(|value|value.1),
+                "logical_bytes":logical_bytes, "files":files,
                 "local_present":local.map(Path::exists),
                 "dropbox_present":paths.as_ref().is_some_and(|value| value.1.exists()),
                 "dropbox_path":paths.as_ref().map(|value| &value.1),
                 "local_path":local,
-                "local_verified":archive.and_then(|value|value.0),
-                "cloud_confirmed":archive.and_then(|value|value.1),
+                "local_verified":local_verified,
+                "cloud_confirmed":cloud_confirmed,
                 "archive_released":released,
                 "verification":verification, "conflicts":conflicts, "backup_overdue":overdue,
+                "pending_unmanage_job":pending_unmanage_job,
             });
             values.push(value);
         }
@@ -479,6 +499,22 @@ impl Engine {
             "INSERT OR REPLACE INTO items VALUES (?1,?2)",
             params![managed.item.id, serde_json::to_string(managed)?],
         )?;
+        Ok(())
+    }
+
+    /// Record successful reconciliation and its current local archive verification together.
+    fn save_reconciliation(&self, managed: &mut Managed) -> Result<()> {
+        managed.last_run = now();
+        if managed.item.mode != Mode::Archive {
+            return self.save(managed);
+        }
+        let transaction = self.db.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO archive_state VALUES (?1,?2,NULL)",
+            params![managed.item.id, managed.last_run],
+        )?;
+        self.save(managed)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -533,20 +569,32 @@ impl Engine {
     }
 
     fn validate(&self, candidate: &Managed) -> Result<()> {
+        let (source, destination) = self.paths(candidate)?;
+        let managed_link = (candidate.item.mode == Mode::Linked).then_some(destination.as_path());
+        self.validate_paths(candidate, source.as_deref(), &destination, managed_link)
+    }
+
+    /// Validate a policy while allowing its expected managed link at the local path.
+    fn validate_paths(
+        &self,
+        candidate: &Managed,
+        source: Option<&Path>,
+        destination: &Path,
+        managed_link: Option<&Path>,
+    ) -> Result<()> {
         Uuid::parse_str(&candidate.item.id)?;
         ensure!(!candidate.item.name.trim().is_empty(), "Enter an item name");
-        let (source, dest) = self.paths(candidate)?;
         if candidate.item.mode != Mode::Reference && candidate.enabled {
-            let source = source.as_ref().context("Choose a local source")?;
-            if candidate.item.mode != Mode::Linked
-                || fs::read_link(source).ok().as_ref() != Some(&dest)
+            let source = source.context("Choose a local source")?;
+            if managed_link
+                .is_none_or(|expected| fs::read_link(source).ok().as_deref() != Some(expected))
             {
                 files::checked(source)?;
             }
         }
         if candidate.item.mode == Mode::Reference {
             ensure!(
-                !storage_paths_overlap(&dest, &self.root()?.join(".dropboxmate")),
+                !storage_paths_overlap(destination, &self.root()?.join(".dropboxmate")),
                 "Configuration is reserved"
             );
         }
@@ -565,15 +613,84 @@ impl Engine {
         {
             let (other_source, other_dest) = self.paths(&other)?;
             ensure!(
-                !storage_paths_overlap(&dest, &other_dest)
+                !storage_paths_overlap(destination, &other_dest)
                     && !source
-                        .as_ref()
-                        .zip(other_source.as_ref())
+                        .zip(other_source.as_deref())
                         .is_some_and(|(left, right)| storage_paths_overlap(left, right)),
                 "Overlaps managed item {}",
                 other.item.name
             );
         }
+        Ok(())
+    }
+
+    /// Validate a proposed storage mode before restoring or replacing the original path.
+    fn review_transition(
+        &self,
+        managed: &Managed,
+        mode: Mode,
+        current_destination: &Path,
+    ) -> Result<(Managed, PathBuf)> {
+        let previous = managed.item.mode;
+        ensure!(
+            previous != mode && mode != Mode::Reference && previous != Mode::Reference,
+            "Use a local restore and register it to convert an existing Dropbox reference"
+        );
+        let mut item = managed.item.clone();
+        item.mode = mode;
+        let proposal = Managed {
+            item,
+            enabled: managed.enabled,
+            awaiting_review: managed.awaiting_review,
+            source_override: managed.source_override.clone(),
+            last_run: managed.last_run,
+        };
+        let (source, target) = self.paths(&proposal)?;
+        let managed_link = if previous == Mode::Linked {
+            Some(current_destination)
+        } else {
+            (mode == Mode::Linked).then_some(target.as_path())
+        };
+        self.validate_paths(&proposal, source.as_deref(), &target, managed_link)?;
+        if target != current_destination
+            && let Some(source) = source.as_deref()
+            && !(mode == Mode::Linked
+                && fs::read_link(source).ok().as_deref() == Some(target.as_path()))
+        {
+            let copy_source =
+                if previous == Mode::Linked || managed.missing_archive_original(Some(source)) {
+                    current_destination
+                } else {
+                    source
+                };
+            Self::check_transition_target(copy_source, &target)?;
+        }
+        Ok((proposal, target))
+    }
+
+    /// Detect a file and folder collision before preparing the original for transition.
+    fn check_transition_target(source: &Path, target: &Path) -> Result<()> {
+        let target_metadata = match fs::symlink_metadata(target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let source_metadata = fs::symlink_metadata(source)?;
+        ensure!(
+            source_metadata.is_dir() == target_metadata.is_dir(),
+            "The new Dropbox location at {} contains a {} where the source contains a {}. Move that Dropbox copy to a safe location in Finder before retrying.",
+            target.display(),
+            if target_metadata.is_dir() {
+                "folder"
+            } else {
+                "file"
+            },
+            if source_metadata.is_dir() {
+                "folder"
+            } else {
+                "file"
+            }
+        );
         Ok(())
     }
 
@@ -809,7 +926,22 @@ impl Engine {
         } else {
             Vec::new()
         };
-        self.apply_configuration(&manifest, file.is_none())?;
+        let previous_environment = if file.is_none() {
+            // Dropbox can deliver the head before the previous history entry.
+            match self.get::<String>("revision")? {
+                Some(revision) if revision == manifest.revision => {
+                    Some(manifest.environment.clone())
+                }
+                Some(revision) => self
+                    .history_revision(&revision)
+                    .ok()
+                    .map(|previous| previous.environment),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.apply_configuration(&manifest, previous_environment.as_deref(), file.is_none())?;
         if file.is_some() {
             self.export()?;
         } else if !divergent.is_empty() {
@@ -825,12 +957,35 @@ impl Engine {
     }
 
     /// Apply a portable definition set while preserving unchanged device settings.
-    fn apply_configuration(&mut self, manifest: &Manifest, remember_revision: bool) -> Result<()> {
+    fn apply_configuration(
+        &mut self,
+        manifest: &Manifest,
+        previous_environment: Option<&str>,
+        remember_revision: bool,
+    ) -> Result<()> {
+        let same_environment = previous_environment == Some(manifest.environment.as_str());
         let existing = self
             .items()?
             .into_iter()
             .map(|row| (row.item.id.clone(), row))
             .collect::<BTreeMap<_, _>>();
+        if !same_environment {
+            let mut pending = self.db.prepare("SELECT item FROM unmanage_path")?;
+            for id in pending.query_map([], |row| row.get::<_, String>(0))? {
+                let id = id?;
+                let reused = existing.get(&id).is_some_and(|row| {
+                    manifest
+                        .items
+                        .iter()
+                        .any(|item| item.id == id && json!(item) == json!(row.item))
+                });
+                ensure!(
+                    !reused,
+                    "Restore access to the Dropbox configuration used by the pending Unmanage operation, \
+                     then retry Unmanage in Activity before importing this revision."
+                );
+            }
+        }
         let incoming = manifest
             .items
             .iter()
@@ -841,11 +996,12 @@ impl Engine {
             if !incoming.contains(id) {
                 tx.execute("DELETE FROM items WHERE id=?1", [id])?;
             }
-            let unchanged = manifest
-                .items
-                .iter()
-                .find(|item| item.id == *id)
-                .is_some_and(|item| json!(item) == json!(row.item));
+            let unchanged = same_environment
+                && manifest
+                    .items
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .is_some_and(|item| json!(item) == json!(row.item));
             if !unchanged {
                 tx.execute("UPDATE jobs SET state='cancelled' WHERE item=?1 AND state IN ('queued','recovery_required')", [id])?;
                 tx.execute("DELETE FROM baseline WHERE item=?1", [id])?;
@@ -858,17 +1014,17 @@ impl Engine {
             }
         }
         for item in &manifest.items {
-            if existing
-                .get(&item.id)
-                .is_some_and(|row| json!(row.item) == json!(item))
-            {
+            let previous = existing.get(&item.id);
+            if same_environment && previous.is_some_and(|row| json!(row.item) == json!(item)) {
                 continue;
             }
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
-                awaiting_review: existing.get(&item.id).is_some_and(|row| row.awaiting_review),
-                source_override: None,
+                awaiting_review: previous.is_some_and(|row| row.awaiting_review),
+                source_override: previous
+                    .filter(|_| same_environment)
+                    .and_then(|row| row.mapping_for(item)),
                 last_run: 0,
             };
             tx.execute(
@@ -969,10 +1125,7 @@ impl Engine {
         };
         let mut paths = Vec::new();
         for item in &merged {
-            let source_override = current
-                .get(&item.id)
-                .filter(|row| json!(row.item) == json!(item))
-                .and_then(|row| row.source_override.clone());
+            let source_override = current.get(&item.id).and_then(|row| row.mapping_for(item));
             let row = Managed {
                 item: item.clone(),
                 enabled: false,
@@ -1014,7 +1167,7 @@ impl Engine {
             head.items = merged;
             self.publish_manifest(&head)?;
         }
-        self.apply_configuration(&head, true)?;
+        self.apply_configuration(&head, Some(&local.environment), true)?;
         self.write_device()?;
         Ok(())
     }
@@ -1278,6 +1431,7 @@ impl Engine {
         current: &Inventory,
     ) -> Result<()> {
         let mut bytes = 0_u64;
+        let mut copied_files = 0_usize;
         let mut linked = BTreeMap::<(u64, u64), (PathBuf, String)>::new();
         let mut last_update = std::time::Instant::now();
         if let Some(job) = self.active.get() {
@@ -1325,13 +1479,14 @@ impl Engine {
                     if let Some(job) = self
                         .active
                         .get()
-                        .filter(|_| index < 100 || index + 1 == entries.len())
+                        .filter(|_| copied_files < 100 || index + 1 == entries.len())
                     {
                         self.db.execute(
                             "INSERT OR REPLACE INTO job_files VALUES (?1,?2,?3,?4)",
                             params![job, index, from.to_string_lossy(), size],
                         )?;
                     }
+                    copied_files += 1;
                 }
             }
             if let Some(metadata) = metadata.filter(|meta| meta.nlink() > 1) {
@@ -1429,7 +1584,7 @@ impl Engine {
         let exclude = Self::exclusions(&managed.item)?;
         let local = self.scan(source, &exclude)?;
         let remote = self.scan_optional(destination, &exclude)?;
-        files::check_destination_spelling(destination, &local, &remote, self.periodic_checkpoint())?;
+        files::check_backup_destination(destination, &local, &remote, self.periodic_checkpoint())?;
         for (key, hash) in &remote {
             if hash != "directory" && local.get(key).is_some_and(|local| local != hash) {
                 self.recover_backup_entry(&managed.item.id, destination, key, hash)?;
@@ -1523,14 +1678,31 @@ impl Engine {
             entries.insert(relative, files::hash_with_checkpoint(&from, &mut checkpoint)?);
         }
         let mut current = Inventory::new();
-        for (relative, hash) in &entries {
-            let target = files::checked(&destination.join(relative))?;
-            if target.exists() {
-                let previous = files::hash_with_checkpoint(&target, &mut checkpoint)?;
-                if &previous != hash {
-                    self.recover_backup_entry(&managed.item.id, destination, relative, &previous)?;
+        for relative in entries.keys() {
+            let target = destination.join(relative);
+            let metadata = files::checked(&target).and_then(|path| Ok(fs::symlink_metadata(path)?));
+            match metadata {
+                Ok(metadata) if metadata.is_dir() => {
+                    return self.backup(managed, source, destination);
                 }
-                current.insert(relative.clone(), previous);
+                Ok(_) => {
+                    current.insert(
+                        relative.clone(),
+                        files::hash_with_checkpoint(&target, &mut checkpoint)?,
+                    );
+                }
+                Err(error) => match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+                    Some(io::ErrorKind::NotFound) => {}
+                    Some(io::ErrorKind::NotADirectory) => {
+                        return self.backup(managed, source, destination);
+                    }
+                    _ => return Err(error),
+                },
+            }
+        }
+        for (relative, previous) in &current {
+            if entries.get(relative) != Some(previous) {
+                self.recover_backup_entry(&managed.item.id, destination, relative, previous)?;
             }
         }
         self.transfer(source, destination, &entries, &current)?;
@@ -2497,8 +2669,23 @@ impl Engine {
         )
     }
 
+    /// Resolve the proposed Dropbox reference without changing the registered location.
+    fn review_reference_remap(&self, managed: &Managed, target: &Path) -> Result<PathBuf> {
+        ensure!(
+            managed.item.mode == Mode::Reference,
+            "Only Dropbox references can be remapped"
+        );
+        let mut proposal = managed.clone();
+        proposal.item.destination = target.to_owned();
+        let (source, destination) = self.paths(&proposal)?;
+        self.validate_paths(&proposal, source.as_deref(), &destination, None)?;
+        ensure!(destination.exists(), "Choose an existing Dropbox location");
+        Ok(destination)
+    }
+
     fn plan(&self, managed: &Managed, action: &Action) -> Result<Value> {
-        let (source, destination) = self.paths(managed)?;
+        let (source, mut destination) = self.paths(managed)?;
+        let mut reference_target = None;
         let effects = match action {
             Action::Reconcile => match managed.item.mode {
                 Mode::Backup => {
@@ -2552,13 +2739,17 @@ impl Engine {
                 }
                 _ => "Remove the registration. Keep the local and Dropbox files.",
             },
-            Action::Transition { .. } => {
+            Action::Transition { mode } => {
+                (_, destination) = self.review_transition(managed, *mode, &destination)?;
                 "Prepare the new storage location and retain the previous Dropbox copy."
             }
             Action::ConvertReference { .. } => {
                 "Restore a verified local copy and register a managed destination. Retain the existing Dropbox content."
             }
-            Action::RemapReference { .. } => {
+            Action::RemapReference {
+                destination: target,
+            } => {
+                reference_target = Some(self.review_reference_remap(managed, target)?);
                 "Point this reference at a different existing Dropbox location. Keep both locations in place."
             }
             Action::Resolve { path, choice } => {
@@ -2602,7 +2793,7 @@ impl Engine {
         Ok(
             json!({"action":action,"source":source,"destination":destination,"effects":effects,
             "estimated_bytes":estimate.map(|value| value.0), "estimated_files":estimate.map(|value| value.1),
-            "target_exists":target_exists}),
+            "target_exists":target_exists, "reference_target":reference_target}),
         )
     }
 
@@ -2624,20 +2815,13 @@ impl Engine {
                         ensure!(destination.exists(), "Dropbox location is unavailable")
                     }
                 }
-                managed.last_run = now();
                 if let Ok((bytes, files)) = files::logical_size(&destination) {
                     self.db.execute(
                         "INSERT OR REPLACE INTO item_stats VALUES (?1,?2,?3)",
                         params![managed.item.id, bytes, files],
                     )?;
                 }
-                if managed.item.mode == Mode::Archive {
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO archive_state VALUES (?1,?2,NULL)",
-                        params![managed.item.id, now()],
-                    )?;
-                }
-                self.save(managed)?;
+                self.save_reconciliation(managed)?;
             }
             Action::UpdatePolicy { item } => {
                 self.apply_policy(managed, *item)?;
@@ -2656,7 +2840,12 @@ impl Engine {
             Action::Verify => {
                 let exclude = Self::exclusions(&managed.item)?;
                 let remote = self.scan(&destination, &exclude)?;
-                if let Some(source) = source
+                if managed.item.mode == Mode::Sync {
+                    let local = self
+                        .scan(local()?, &exclude)
+                        .context("Could not verify the local source")?;
+                    ensure!(local == remote, "Verification found differences");
+                } else if let Some(source) = source
                     .as_ref()
                     .filter(|source| source.exists() && managed.item.mode != Mode::Linked)
                 {
@@ -2725,57 +2914,42 @@ impl Engine {
             }
             Action::Transition { mode } => {
                 let previous = managed.item.mode;
-                ensure!(
-                    previous != mode && mode != Mode::Reference && previous != Mode::Reference,
-                    "Use a local restore and register it to convert an existing Dropbox reference"
-                );
                 let source = local()?;
-                let mut proposal = Managed {
-                    item: managed.item.clone(),
-                    enabled: managed.enabled,
-                    awaiting_review: managed.awaiting_review,
-                    source_override: managed.source_override.clone(),
-                    last_run: managed.last_run,
-                };
-                proposal.item.mode = mode;
-                let (_, target) = self.paths(&proposal)?;
+                let (mut proposal, target) = self.review_transition(managed, mode, &destination)?;
                 self.ensure_current_revision()?;
                 if previous == Mode::Linked {
+                    if mode == Mode::Archive {
+                        files::check_linked_archive_destination(
+                            &destination,
+                            &target,
+                            &Self::exclusions(&proposal.item)?,
+                            self.periodic_checkpoint(),
+                        )?;
+                    }
                     self.unlink(&managed.item.id, source, &destination)?;
                 }
                 if previous == Mode::Archive && !source.exists() {
                     self.restore(&destination, source)?;
                 }
-                managed.item.mode = mode;
-                self.validate(managed)?;
                 if target != destination {
-                    self.baseline(&managed.item.id, &Inventory::new())?;
+                    self.baseline(&proposal.item.id, &Inventory::new())?;
                 }
                 match mode {
-                    Mode::Linked => self.link(managed, source, &target)?,
-                    Mode::Backup | Mode::Archive => self.backup(managed, source, &target)?,
+                    Mode::Linked => self.link(&proposal, source, &target)?,
+                    Mode::Backup | Mode::Archive => self.backup(&proposal, source, &target)?,
                     Mode::Sync => {
-                        self.baseline(&managed.item.id, &Inventory::new())?;
-                        self.sync(managed, source, &target)?;
+                        self.baseline(&proposal.item.id, &Inventory::new())?;
+                        self.sync(&proposal, source, &target)?;
                     }
                     Mode::Reference => unreachable!(),
                 }
-                managed.last_run = now();
-                self.save(managed)?;
+                self.save_reconciliation(&mut proposal)?;
                 self.export()?;
             }
             Action::RemapReference { destination } => {
-                ensure!(
-                    managed.item.mode == Mode::Reference,
-                    "Only Dropbox references can be remapped"
-                );
                 self.ensure_current_revision()?;
+                self.review_reference_remap(managed, &destination)?;
                 managed.item.destination = destination;
-                self.validate(managed)?;
-                ensure!(
-                    self.paths(managed)?.1.exists(),
-                    "Choose an existing Dropbox location"
-                );
                 self.save(managed)?;
                 self.export()?;
             }
@@ -2806,8 +2980,7 @@ impl Engine {
                     Mode::Linked => self.link(managed, &source, &managed_destination)?,
                     Mode::Reference => unreachable!(),
                 }
-                managed.last_run = now();
-                self.save(managed)?;
+                self.save_reconciliation(managed)?;
                 self.export()?;
             }
             Action::Resolve { path, choice } => {
@@ -3404,9 +3577,9 @@ impl Engine {
             }
             Request::List => self.listing(),
             Request::Jobs => {
-                // Include earlier pending jobs even when the recent history window is full.
+                // Retry refreshes queued. Keep older pending and Unmanage recovery operations as well.
                 let mut statement = self.db.prepare("WITH recent_jobs AS (
-                        SELECT id FROM jobs ORDER BY id DESC LIMIT 250
+                        SELECT id FROM jobs ORDER BY queued DESC,id DESC LIMIT 250
                     )
                     SELECT jobs.id,item,action,state,queued,started,finished,error,attempts,total,files,progress.bytes,current,
                            transfer_estimates.bytes,job_results.data
@@ -3418,7 +3591,8 @@ impl Engine {
                         UNION ALL
                         SELECT id FROM jobs
                         WHERE state IN ('queued','running','paused','cancelling','recovery_required')
-                          AND id < (SELECT MIN(id) FROM recent_jobs)
+                        UNION ALL
+                        SELECT job FROM unmanage_path
                     )
                     ORDER BY jobs.id DESC")?;
                 let rows = statement.query_map([], |row| {
@@ -3707,7 +3881,7 @@ mod tests {
             )?;
             let managed = Managed {
                 item: serde_json::from_value(json!({
-                    "id":"backup", "name":"Backup", "source":source, "destination":"backup",
+                    "id":Uuid::new_v4(), "name":"Backup", "source":source, "destination":"backup",
                     "mode":"backup", "exclusions":["blocked"]
                 }))?,
                 enabled: true,

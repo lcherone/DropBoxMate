@@ -20,7 +20,7 @@ Use **Review Policy** to check the destination and what DropBoxMate will do. For
 
 If setup confirms the item was registered and asks you to check **Activity**, look for its first operation there. If no operation was queued, select the item in **Managed Storage** and choose **Run Now**.
 
-- **Backup** copies local changes into Dropbox. Choose whether deleted files are preserved, moved to Recovery, retained for a specified period before moving, or mirrored. Continuous backups check expired retention even when the source has no new changes. Other schedules check retention when a backup runs.
+- **Backup** copies local changes into Dropbox. [Choose what happens after you delete a local file](#choose-how-backups-handle-deletions).
 - **Two-way Sync** reconciles changes from either location. Deleting a tracked file in one location also removes the unchanged file in the other and saves a copy in Recovery. When both versions change independently, [review the conflict](#resolve-a-two-way-sync-conflict) and choose what to keep.
 - **Linked Storage** verifies a managed copy, then links the original path to it. Clear any exclusion patterns under **Scheduling and file rules** so the managed copy includes every file. The app keeps a hidden sibling called `.dropboxmate-original-<item-id>` for recovery. **Release Retained Original** compares that copy with Dropbox before releasing it. **Restore Ordinary Files** replaces the link with ordinary local files and preserves the Dropbox copy.
 - **Cloud Archive** verifies the copy in the local Dropbox folder. After Dropbox shows the upload is complete, select the item and choose **More → Confirm Upload and Release…**. Review and queue the operation to remove the original. Archive policies with exclusions keep the original and skip the release reminder. After release, **Verify** and **Restore To…** remain available, and automatic runs wait for the local source to reappear. Use the Dropbox controls in Finder to make the archive online-only if desired.
@@ -28,7 +28,20 @@ If setup confirms the item was registered and asks you to check **Activity**, lo
 
 Both archive release and linked-original release stop if DropBoxMate detects changes during verification. Check the operation in **Activity** and review the retained original and Dropbox copy before retrying.
 
-Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space.
+Unsupported links inside a source and files macOS reports as dataless can stop an operation. Use the error in **Activity** to identify the affected path. Logical sizes describe content. The estimated duplicate size counts known copies for backup and sync and can differ from allocated space. The displayed Backup size and file count update after a full run, which you can start with **Run Now** after continuous updates.
+
+## Choose how backups handle deletions
+
+When setting up a **Backup**, open **Scheduling and file rules** and choose a **Deleted files** policy. For an existing backup, select the item in **Managed Storage** and choose **More → Edit Policy…**. Use **Settings → Backup Defaults** to set the starting policy for new backups.
+
+| Policy | What DropBoxMate does when it detects a deleted source file |
+| :-- | :-- |
+| **Preserve Dropbox copies** | Keeps the file in the Dropbox backup. |
+| **Move to Recovery** | Saves the file in Recovery and removes it from the Dropbox backup. |
+| **Retain, then move to Recovery** | Keeps the file in the Dropbox backup for the chosen **Retention period**, measured from the backup that first detects the deletion. Once the period expires, DropBoxMate moves the file to Recovery. |
+| **Mirror deletions** | Removes the file from the Dropbox backup without creating a Recovery copy for that deletion. |
+
+These rules apply to files previously copied from a source folder. If the entire source is unavailable, the backup reports a failure and keeps the Dropbox copy. Continuous backups check for expired deletions even when the source has no new changes. Other schedules check expiry the next time a backup runs. Find files moved to Recovery through **More → Browse Recovery…**. [Restore guide](#restore-a-local-copy).
 
 ## Resolve a Two-way Sync conflict
 
@@ -64,15 +77,21 @@ Activity explains when processing is paused. Use **Resume Queue** to release a m
 ## Restore a local copy
 
 1. In **Managed Storage**, select an item with a Dropbox copy and choose **Restore To…**.
-2. Enter a full path outside Dropbox for the new file or folder, such as `/Users/yourname/Documents/Project Restored`. Choose a path that does not already exist, then select **Continue**.
+2. Enter a full path outside Dropbox for the new file or folder, such as `/Users/yourname/Documents/Project Restored`. Choose a path that does not already exist, then select **Continue**. If a message appears below the field, edit the path and choose **Continue** again.
 3. Check the Dropbox source and local destination in **Review Storage Operation**, then choose **Queue Operation**.
 4. Open **Activity** and wait for the restore to show **Completed**. **Open Details** shows the target path and any error. If Dropbox reports a file as online-only, make it available locally in Finder before choosing **Retry Job**.
 
-DropBoxMate verifies the restored files against Dropbox before placing them at the destination. To replace a Linked Storage item’s symbolic link with ordinary local files at the original path, use **More → Restore Ordinary Files…**.
+DropBoxMate verifies the restored files against Dropbox before placing them at the destination. To replace a Linked Storage item’s symbolic link with ordinary local files at the original path, use **More → Restore Ordinary Files…**. The item then uses a suspended **Backup** policy.
 
 **Restore To…** uses the current Dropbox copy. For a previous copy of a changed or deleted file, select its managed item and choose **More → Browse Recovery…**. Search the scanned versions by filename. Choose **Name** or **Saved** to change the sort order. Select it and choose **Show in Finder**. Copy the version from Finder to a new local path.
 
 If the scan is incomplete or the version you need is missing, use **Open Recovery Folder** to check the full history in Finder. If Dropbox reports a folder is online-only, make it available offline and choose **Refresh**.
+
+## Change the storage mode
+
+In **Managed Storage**, select an item that uses Backup, Two-way Sync, Linked Storage or Cloud Archive. Choose the new mode from **More → Change Storage Mode**.
+
+Check **Local source** and **Dropbox** in **Review Storage Operation**. Changing to or from Cloud Archive uses a different Dropbox location. Before updating the original path, DropBoxMate checks whether another item uses the new location and whether a file or folder is already there in place of the expected one. Choose **Queue Operation** and check the result in **Activity**.
 
 ## Stop managing an item
 
@@ -84,18 +103,21 @@ To remove the policy, choose **More → Unmanage** and review what should happen
 - **Restore Original and Unmanage…** keeps the Dropbox copy and writes verified current Dropbox content at the original path. For Linked Storage, this replaces the link with ordinary files. For other policies, the path must be free.
 - **Remove Link and Unmanage…** removes the Linked Storage link from the original path. It keeps the Dropbox copy and any hidden retained original.
 
-Choose **Queue Operation** and check the result in **Activity**. If the local path changed but DropBoxMate couldn’t save the registration change in Dropbox, restore access to the configured Dropbox folder and choose **Retry Job** in Activity.
+Choose **Queue Operation** and check the result in **Activity**. If the local path changed but DropBoxMate couldn’t save the registration change in Dropbox, the item shows **Unmanage needs a retry**. Restore access to the configured Dropbox folder, choose **Open Unmanage in Activity**, then choose **Retry Job**.
 
 ## Recover on another Mac
 
 1. Under **Settings → Storage**, connect the local folder for the same Dropbox account. If you used a custom managed directory on the previous Mac, choose **Change Managed Directory…** and enter that same Dropbox-relative path before importing.
 2. Open **Review Dropbox Configuration…** under **Settings → Machine Recovery** if needed. Check the listed definitions and choose **Import Suspended**.
-3. In **Map Items on This Mac**, select an item and enter its full local path. **Save Mapping** records the path while keeping the item suspended.
-4. If you need a local copy, enter an unused destination and choose **Review Restore…**, then **Queue Verified Restore**. Choose **Done** and wait for **Completed** in **Activity**. Check the local path and files before choosing **More → Activate** on an item in **Managed Storage**.
+3. In **Map Items on This Mac**, select an item and enter the full path where this Mac should use its files. Choose **Save Mapping** to record the path and keep the item suspended. Look for **Mapping saved. The item is suspended.** below the actions.
+4. To restore a working copy at the mapped location, leave the saved path in **Local path** and make sure the destination is unused. Choose **Review Restore…**, then **Queue Verified Restore**. Choose **Done** and wait for **Completed** in **Activity**.
+5. Check the path and files before choosing **More → Activate** in **Managed Storage**. If you restored to a different working path, choose **More → Map Local Path…** to update the mapping first.
 
-Use **Export Configuration File…** to save a standalone copy of the policy definitions. To reuse those definitions, connect Dropbox in a fresh DropBoxMate environment and choose **Import File…** before registering items or publishing a portable configuration. To restore files, use the Dropbox folder that holds the corresponding copies.
+A **Dropbox Reference** uses its existing Dropbox location. Activate it directly in **Managed Storage**, and use **Restore To…** if you need a separate local copy.
 
-Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed by recovery remain suspended until you activate them.
+Use **Export Configuration File…** to save a standalone copy of the policy definitions. To import that file, connect a Dropbox managed directory with no portable configuration, then choose **Import File…** before registering items on this Mac. If the directory already has a configuration, choose **Review Dropbox Configuration…**. To restore files, use the Dropbox managed directory that holds the corresponding copies.
+
+Portable revisions use immutable snapshots. Compatible branches merge when Dropbox delivers both versions. Conflicting edits and overlapping paths require review. Definitions added or changed by recovery remain suspended until you activate them. When DropBoxMate can compare revisions of the same Dropbox configuration, an edited item uses this Mac’s saved mapping if its storage mode, original source and Dropbox destination match the previous definition.
 
 ## Check a source and create a compressed backup
 
@@ -116,7 +138,7 @@ Open **Settings → Cleanup** and choose **Scan Cleanup**. The scan leaves your 
 - **Excluded files in Dropbox backups** are backup copies that now match an exclusion, such as `target` or `dist`. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy.
 - **Recovery copies matching exclusions** are previous versions whose recorded source now matches an exclusion. Moving them to Trash removes those versions from Recovery.
 - **Recovery copies without a source record** are versions this Mac cannot match to an original path. They may include older copies or copies made on another Mac, and some may be the only remaining version.
-- **Other Recovery history** is kept. **Recovery copies used by conflicts** are protected while the conflict is unresolved.
+- **Other Recovery history** is kept. **Protected Recovery copies** are versions used by unresolved conflicts or covered by a registered Dropbox Reference, including suspended references. Older background services show **Recovery copies used by conflicts** and protect the conflict versions.
 
 Choose **Review Entries…** beside a selectable group to see the paths recorded by the scan. Enter part of a path and choose **Search** to filter the list. Search matches letter case and recognises equivalent Unicode forms of the same accented letter. The checkbox on the Cleanup page selects the whole group. If an entry could be your only copy, use its reviewed path to find it in Finder and copy it to a safe location before cleaning up. DropBoxMate preselects groups that match current exclusions. Review the checkboxes and the combined local size estimate, then choose **Move Selected to Trash…** to confirm.
 
@@ -128,4 +150,6 @@ When operations are idle, scan Cleanup and choose **Compact Database** above the
 
 ## Inspect a problem
 
-In **Activity**, find pending work alongside recent operations. Search, filter by status, or select a column heading to sort. Select an operation and choose **Open Details** to see timings, progress, errors and recorded transfers. **Copy Debug Report** copies the selected operation’s diagnostics as plain text. Review the report before sharing it. Use **Activity** for a specific operation and **Settings → Diagnostics** for the service version, local state and device identifier. If an archive or restore cannot read an online-only file, make the relevant file available locally in Dropbox and retry from Activity.
+To check a Two-way Sync item, select it in **Managed Storage** and choose **Verify**. Verification succeeds when the files and folders covered by the policy match in both locations. Check the result in **Activity**.
+
+In **Activity**, find pending work alongside recent operations. Search by item, operation or current storage policy, filter by status, or select a column heading to sort. Select an operation and choose **Open Details** to see timings, progress, errors and recorded transfers. **Copy Debug Report** copies the selected operation’s diagnostics as plain text. Review the report before sharing it. Use **Activity** for a specific operation and **Settings → Diagnostics** for the service version, local state and device identifier. If an archive or restore cannot read an online-only file, make the relevant file available locally in Dropbox and retry from Activity.

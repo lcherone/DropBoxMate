@@ -4,6 +4,17 @@ import UniformTypeIdentifiers
 
 typealias Record = [String: Any]
 
+private let storagePolicyNames = [
+    "backup": "Backup", "sync": "Two-way Sync", "linked": "Linked Storage",
+    "archive": "Cloud Archive", "reference": "Dropbox Reference"
+]
+
+/// Use the same policy names in Managed Storage, Activity and operation reports.
+private func storagePolicyName(_ item: Record?) -> String? {
+    guard let mode = item?["mode"] as? String else { return nil }
+    return storagePolicyNames[mode] ?? mode
+}
+
 /// Describes the live service connection independently of the last dashboard snapshot.
 enum ServiceConnection {
     case starting, connected, disconnected, incompatible
@@ -414,13 +425,13 @@ struct RecoveryDraft: Identifiable {
     let conflicting: Bool
 }
 
-/// A path field that routes a confirmed value to the requested operation.
+/// A path field that prepares the next action before dismissal.
 struct PathEntry: Identifiable {
     let id = UUID()
     let title: String
     let label: String
     let kind: PathInputKind
-    let complete: (String) -> Void
+    let prepare: (String, @escaping (PathSubmission) -> Void) -> Void
 }
 
 /// A service plan awaiting explicit confirmation.
@@ -430,6 +441,7 @@ private struct OperationReview: Identifiable {
     let localLabel: String
     let localPath: String?
     let dropboxPath: String?
+    let referenceTarget: String?
     let estimatedSize: String?
     let confirmsUpload: Bool
     let queue: () -> Void
@@ -575,7 +587,10 @@ private struct OperationReviewSheet: View {
                     FormHeading(title: "Review Storage Operation", symbol: "checklist", subtitle: review.effects)
                     Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
                         if let path = review.localPath { row(review.localLabel, path, isPath: true) }
-                        if let path = review.dropboxPath { row("Dropbox", path, isPath: true) }
+                        if let path = review.dropboxPath {
+                            row(review.referenceTarget == nil ? "Dropbox" : "Current Dropbox location", path, isPath: true)
+                        }
+                        if let path = review.referenceTarget { row("New Dropbox location", path, isPath: true) }
                         if let size = review.estimatedSize { row("Estimated size", size, isPath: false) }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 4)
@@ -641,7 +656,6 @@ struct DesktopView: View {
     @State private var settingsCategory: SettingsCategory = .storage
     @State private var preferenceEdits = PreferenceEdits()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-    private let names = ["backup":"Backup", "sync":"Two-way Sync", "linked":"Linked Storage", "archive":"Cloud Archive", "reference":"Dropbox Reference"]
     private var environment: Record? { model.status["environment"] as? Record }
     private var dropboxUnavailable: Bool { model.status["dropbox_available"] as? Bool == false }
     private var storageAvailable: Bool { model.connection == .connected && !dropboxUnavailable }
@@ -763,8 +777,9 @@ struct DesktopView: View {
             pathCompletion = nil
             complete?()
         }) { entry in
-            LocalPathView(title: entry.title, label: entry.label, kind: entry.kind) { path in
-                pathCompletion = { entry.complete(path) }
+            LocalPathView(title: entry.title, label: entry.label, kind: entry.kind, prepare: entry.prepare) { complete in
+                guard pathEntry?.id == entry.id else { return }
+                pathCompletion = complete
                 pathEntry = nil
             } cancel: { pathEntry = nil }
                 .preferredColorScheme(preferredScheme)
@@ -866,9 +881,9 @@ struct DesktopView: View {
                     Menu {
                         Button("All Policies") { filter = "all" }
                         ForEach(["backup","sync","linked","archive","reference"], id: \.self) { mode in
-                            Button(names[mode] ?? mode) { filter = mode }
+                            Button(storagePolicyNames[mode] ?? mode) { filter = mode }
                         }
-                    } label: { Label(names[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease") }
+                    } label: { Label(storagePolicyNames[filter] ?? "All Policies", systemImage: "line.3.horizontal.decrease") }
                     Spacer()
                     Menu {
                         Button("Choose File or Folder…") { choose(folder: false, then: begin) }
@@ -952,7 +967,7 @@ struct DesktopView: View {
         let selected = model.selected == id
         let name = item["name"] as? String ?? ""
         let path = (value["source_override"] as? String) ?? (item["source"] as? String) ?? (item["destination"] as? String ?? "")
-        let policy = names[item["mode"] as? String ?? ""] ?? ""
+        let policy = storagePolicyName(item) ?? ""
         return Button { model.selected = id } label: {
             HStack(spacing: 10) {
                 Image(systemName: "folder").foregroundStyle(Brand.accent)
@@ -1016,8 +1031,9 @@ struct DesktopView: View {
     }
 
     private func itemState(_ id: String, _ row: Record) -> String {
-        if pendingPolicy(id) != nil { return "Policy change pending" }
         let status = row["status"] as? Record ?? [:]
+        if let job = status["pending_unmanage_job"] as? Int { return unmanageState(job) }
+        if pendingPolicy(id) != nil { return "Policy change pending" }
         if status["archive_released"] as? Bool == true { return "Original released" }
         if row["enabled"] as? Bool == false { return "Suspended" }
         if (status["conflicts"] as? Int ?? 0) > 0 { return "Conflict" }
@@ -1037,7 +1053,40 @@ struct DesktopView: View {
         return state.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
-    private func details(_ id: String, _ row: Record) -> some View {
+    /// Describe the operation identified by the service's durable Unmanage record.
+    private func unmanageState(_ job: Int) -> String {
+        switch model.jobs.first(where: { $0["id"] as? Int == job })?["state"] as? String {
+        case "failed", "cancelled", "recovery_required": return "Unmanage needs a retry"
+        case "running", "cancelling": return "Unmanage in progress"
+        case "paused": return "Unmanage paused"
+        case "queued": return "Unmanage queued"
+        default: return "Unmanage pending"
+        }
+    }
+
+    /// Offer the existing operation while Unmanage owns the item's local path.
+    @ViewBuilder private func details(_ id: String, _ row: Record) -> some View {
+        let status = row["status"] as? Record
+        if let job = status?["pending_unmanage_job"] as? Int {
+            let item = row["item"] as? Record
+            VStack(alignment: .leading, spacing: 10) {
+                Text(item?["name"] as? String ?? "Managed item").font(.headline)
+                Label(unmanageState(job), systemImage: "exclamationmark.circle")
+                    .font(.callout.weight(.semibold)).foregroundStyle(Brand.warning)
+                Text("Unmanage keeps the Dropbox copy. Check Activity for the current status and any action needed.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("Open Unmanage in Activity") {
+                    activityLinkJob = job
+                    section = .activity
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            storageDetails(id, row)
+        }
+    }
+
+    /// Show the item's normal actions when no Unmanage recovery is pending.
+    private func storageDetails(_ id: String, _ row: Record) -> some View {
         let item = row["item"] as? Record ?? [:]
         let mode = item["mode"] as? String ?? ""
         let enabled = row["enabled"] as? Bool ?? false
@@ -1058,7 +1107,11 @@ struct DesktopView: View {
                     Button("Run Now") { reviewRun(id, checksSource: canCheck) }.disabled(!enabled || (canCheck && checking))
                 }
                 Button("Verify") { plan(id, ["kind":"verify"]) }
-                Button("Restore To…") { enter("Restore to a new location", label: "Restore destination", kind: .absolute) { plan(id, ["kind":"restore", "target":$0]) } }
+                Button("Restore To…") {
+                    enterPlannedPath("Restore to a new location", label: "Restore destination", kind: .absolute, item: id) {
+                        ["kind":"restore", "target":$0]
+                    }
+                }
                 Menu("More") {
                     if let path = status["dropbox_path"] as? String, status["dropbox_present"] as? Bool == true {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
@@ -1079,16 +1132,16 @@ struct DesktopView: View {
                     }
                     if mode == "reference" {
                         Button("Change Dropbox Location…") {
-                            enter("Change Dropbox location", label: "Dropbox-relative path", kind: .relative) { path in
-                                plan(id, ["kind":"remap_reference", "destination":path])
+                            enterPlannedPath("Change Dropbox location", label: "Dropbox-relative path", kind: .relative, item: id) {
+                                ["kind":"remap_reference", "destination":$0]
                             }
                         }
                         Menu("Convert Reference") {
                             ForEach(["backup","sync","linked","archive"], id: \.self) { value in
-                                Button(names[value] ?? value) {
-                                    enter("Set the new local copy", label: "Local destination", kind: .absolute) { path in
-                                        plan(id, ["kind":"convert_reference", "mode":value, "target":path,
-                                            "destination":URL(fileURLWithPath:path).lastPathComponent])
+                                Button(storagePolicyNames[value] ?? value) {
+                                    enterPlannedPath("Set the new local copy", label: "Local destination", kind: .absolute, item: id) { path in
+                                        ["kind":"convert_reference", "mode":value, "target":path,
+                                         "destination":URL(fileURLWithPath:path).lastPathComponent]
                                     }
                                 }
                             }
@@ -1097,7 +1150,7 @@ struct DesktopView: View {
                     if mode != "reference" {
                         Menu("Change Storage Mode") {
                             ForEach(["backup","sync","linked","archive"].filter { $0 != mode }, id: \.self) { value in
-                                Button(names[value] ?? value) { plan(id, ["kind":"transition", "mode":value]) }
+                                Button(storagePolicyNames[value] ?? value) { plan(id, ["kind":"transition", "mode":value]) }
                             }
                         }
                     }
@@ -1226,14 +1279,15 @@ struct DesktopView: View {
     }
 
     private var activity: some View {
-        let names = Dictionary(uniqueKeysWithValues: model.items.compactMap { row -> (String, String)? in
-            guard let item = row["item"] as? Record, let id = item["id"] as? String,
-                  let name = item["name"] as? String else { return nil }
-            return (id, name)
+        let items = Dictionary(uniqueKeysWithValues: model.items.compactMap { row -> (String, Record)? in
+            guard let item = row["item"] as? Record, let id = item["id"] as? String else { return nil }
+            return (id, item)
         })
         let entries = model.jobs.compactMap { job -> ActivityEntry? in
             guard let id = job["id"] as? Int else { return nil }
-            return ActivityEntry(id: id, name: names[job["item"] as? String ?? ""] ?? "Unmanaged item", record: job)
+            let item = items[job["item"] as? String ?? ""]
+            return ActivityEntry(id: id, name: item?["name"] as? String ?? "Unmanaged item",
+                                 policy: storagePolicyName(item) ?? "", record: job)
         }
         return ActivityWorkspace(entries: entries, manage: { section = .storage }, copy: copyReport,
                                  reviewSource: revealManagedItem, model: model, linkedJob: $activityLinkJob)
@@ -1271,7 +1325,7 @@ struct DesktopView: View {
             "Job: \(job["id"] as? Int ?? 0) | Operation: \(action["kind"] as? String ?? "unknown") | Status: \(job["state"] as? String ?? "unknown")",
             "Attempts: \(job["attempts"] as? Int ?? 0)"
         ]
-        if let mode = policy["mode"] as? String { lines.append("Current policy: " + (names[mode] ?? mode)) }
+        if let name = storagePolicyName(policy) { lines.append("Current policy: " + name) }
         if let path = (item?["source_override"] as? String) ?? (policy["source"] as? String) { lines.append("Source: " + path) }
         if let destination = policy["destination"] as? String { lines.append("Dropbox destination: " + destination) }
         if let exclusions = policy["exclusions"] as? [String], !exclusions.isEmpty {
@@ -1607,7 +1661,7 @@ struct DesktopView: View {
 
     /// Present the draft and explicit confirmation before registration.
     private func setup(_ value: Draft) -> some View {
-        SetupView(value: value, names: names) { draft, onFailure in
+        SetupView(value: value, names: storagePolicyNames) { draft, onFailure in
             guard !dropboxUnavailable else { onFailure(dropboxReconnectMessage); return }
             let interval = ["hourly":3600,"daily":86400,"weekly":604800][draft.schedule] ?? Int(draft.seconds) ?? 0
             let schedule: Record = ["hourly","daily","weekly","interval"].contains(draft.schedule)
@@ -1679,19 +1733,28 @@ struct DesktopView: View {
 
     /// Review the service plan before queueing it.
     private func plan(_ id: String, _ action: Record) {
-        guard !dropboxUnavailable else { model.error = dropboxReconnectMessage; return }
-        model.send([["command":"plan", "id":id, "action":action]]) { result in
+        requestReview(id, action, onFailure: { model.error = $0 }) { operationReview = $0 }
+    }
+
+    /// Prepare the operation review so its caller can place any rejection next to the input.
+    private func requestReview(_ id: String, _ action: Record, onFailure: @escaping (String) -> Void,
+                               then: @escaping (OperationReview) -> Void) {
+        guard !dropboxUnavailable else { onFailure(dropboxReconnectMessage); return }
+        model.send([["command":"plan", "id":id, "action":action]], onFailure: onFailure) { result in
             let plan = result as? Record ?? [:]
             if plan["target_exists"] as? Bool == true {
-                model.error = "The chosen destination already exists. Choose a different local path."
+                onFailure("The chosen destination already exists. Choose a different local path.")
                 return
             }
             let target = action["target"] as? String
-            operationReview = OperationReview(
+            let referenceTarget = action["kind"] as? String == "remap_reference"
+                ? (plan["reference_target"] as? String ?? action["destination"] as? String) : nil
+            let review = OperationReview(
                 effects: plan["effects"] as? String ?? "",
                 localLabel: target == nil ? "Local source" : "Local destination",
                 localPath: target ?? plan["source"] as? String,
                 dropboxPath: plan["destination"] as? String,
+                referenceTarget: referenceTarget,
                 estimatedSize: (plan["estimated_bytes"] as? Int64).map {
                     ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
                 },
@@ -1701,6 +1764,7 @@ struct DesktopView: View {
                 model.send([["command":"queue", "id":id, "action":action,
                              "first_run_confirmed":action["kind"] as? String == "reconcile"]])
             }
+            then(review)
         }
     }
 
@@ -1725,7 +1789,19 @@ struct DesktopView: View {
 
     /// Present the shared path field for a storage action.
     private func enter(_ title: String, label: String, kind: PathInputKind, _ action: @escaping (String) -> Void) {
-        pathEntry = PathEntry(title: title, label: label, kind: kind, complete: action)
+        pathEntry = PathEntry(title: title, label: label, kind: kind) { path, prepared in
+            prepared(.ready { action(path) })
+        }
+    }
+
+    /// Present a path field that keeps service validation errors editable.
+    private func enterPlannedPath(_ title: String, label: String, kind: PathInputKind, item: String,
+                                  _ request: @escaping (String) -> Record) {
+        pathEntry = PathEntry(title: title, label: label, kind: kind) { path, prepared in
+            requestReview(item, request(path), onFailure: { prepared(.rejected($0)) }) { review in
+                prepared(.ready { operationReview = review })
+            }
+        }
     }
 
 }
@@ -1734,6 +1810,7 @@ struct DesktopView: View {
 private struct ActivityEntry: Identifiable {
     let id: Int
     let name: String
+    let policy: String
     let record: Record
 
     var kind: String { (record["action"] as? Record)?["kind"] as? String ?? "" }
@@ -1786,7 +1863,7 @@ private struct ActivityWorkspace: View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.filter { entry in
             guard status == "All statuses" || entry.status == status else { return false }
-            return query.isEmpty || [entry.name, entry.operation, entry.status, String(entry.id),
+            return query.isEmpty || [entry.name, entry.operation, entry.policy, entry.status, String(entry.id),
                 entry.record["error"] as? String ?? "", entry.record["current"] as? String ?? ""]
                 .contains { $0.localizedStandardContains(query) }
         }.sorted(using: sortOrder + [KeyPathComparator(\ActivityEntry.id, order: .reverse)])
@@ -1811,14 +1888,21 @@ private struct ActivityWorkspace: View {
             } else {
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
                     TableColumn("Item", value: \.name) { entry in
-                        Text(entry.name).fontWeight(.semibold).lineLimit(2).help(entry.name)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.name).fontWeight(.semibold).lineLimit(2)
+                            if !entry.policy.isEmpty {
+                                Text(entry.policy).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    .accessibilityLabel("Current policy: \(entry.policy)")
+                            }
+                        }.help(entry.policy.isEmpty ? entry.name : "\(entry.name)\nCurrent policy: \(entry.policy)")
                     }.width(min: 80, ideal: 106)
                     TableColumn("Operation", value: \.operation) { entry in
                         Text(entry.operation).lineLimit(2).help(entry.operation)
                     }.width(min: 85, ideal: 95)
                     TableColumn("Status", value: \.status) { entry in
                         Label(entry.status, systemImage: entry.statusSymbol)
-                            .foregroundStyle(entry.statusColor).lineLimit(2).help(entry.status)
+                            .foregroundStyle(selection == entry.id ? AnyShapeStyle(.primary) : AnyShapeStyle(entry.statusColor))
+                            .lineLimit(2).help(entry.status)
                     }.width(min: 95, ideal: 123)
                     TableColumn("Queued", value: \.queued) { entry in
                         Text(Date(timeIntervalSince1970: entry.queued), format: .dateTime.month(.abbreviated).day().hour().minute())
@@ -1952,7 +2036,8 @@ private struct ActivityDetail: View {
     @State private var jobUpdateError: String?
 
     private var current: ActivityEntry {
-        ActivityEntry(id: entry.id, name: entry.name, record: model.jobs.first { $0["id"] as? Int == entry.id } ?? entry.record)
+        ActivityEntry(id: entry.id, name: entry.name, policy: entry.policy,
+                      record: model.jobs.first { $0["id"] as? Int == entry.id } ?? entry.record)
     }
 
     var body: some View {
@@ -2018,6 +2103,7 @@ private struct ActivityDetail: View {
                     if let item {
                         GroupBox("Current Storage Policy") {
                             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 8) {
+                                if let name = storagePolicyName(policy) { detailRow("Policy", name) }
                                 if let source = (item["source_override"] as? String) ?? (policy["source"] as? String) {
                                     detailRow("Local source", source)
                                 }
@@ -2313,6 +2399,7 @@ private struct CleanupView: View {
     }
 
     private var groups: [Group] {
+        let protectsReferences = cleanup.report?["reference_protection"] as? Bool == true
         let definitions = [
             ("excluded_backup", "Excluded files in Dropbox backups",
              "Backup copies that now match your exclusions. Cleanup leaves source files in place. If a source file is missing, its backup may be the only copy."),
@@ -2322,8 +2409,9 @@ private struct CleanupView: View {
              "Earlier or imported versions this Mac cannot match to an original path. Some may be the only remaining copy."),
             ("history", "Other Recovery history",
              "Previous versions with a recorded source that do not match current exclusions. Cleanup keeps them in Recovery."),
-            ("protected", "Recovery copies used by conflicts",
-             "Versions kept while a sync conflict is unresolved. Cleanup protects the copies needed to resolve it.")
+            ("protected", protectsReferences ? "Protected Recovery copies" : "Recovery copies used by conflicts",
+             protectsReferences ? "Cleanup keeps versions used by conflicts or covered by a registered Dropbox Reference." :
+                "Versions kept while a sync conflict is unresolved. Cleanup protects the copies needed to resolve it.")
         ]
         let values = cleanup.report?["groups"] as? [String: Record] ?? [:]
         return definitions.compactMap { id, title, explanation in
@@ -2750,6 +2838,12 @@ private struct SettingsWorkspace<Actions: View>: View {
 
 /// Reviews portable definitions first, then offers individual mapping and restore actions.
 struct RecoveryView: View {
+    /// Report a confirmed save or explain the service's rejection beside its input.
+    private enum MappingFeedback {
+        case saved
+        case rejected(String)
+    }
+
     let draft: RecoveryDraft
     @ObservedObject var model: StorageModel
     let close: () -> Void
@@ -2757,10 +2851,16 @@ struct RecoveryView: View {
     @State private var selected: String?
     @State private var path = ""
     @State private var restorePlan: Record?
+    @State private var savingMapping = false
+    @State private var mappingFeedback: MappingFeedback?
     @State private var working = false
     @State private var otherRevision: Record?
     private var items: [Record] { draft.manifest["items"] as? [Record] ?? [] }
     private var selection: Record? { items.first { $0["id"] as? String == selected } }
+    private var mappingIssue: String? {
+        if case .rejected(let message) = mappingFeedback { return message }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -2792,17 +2892,30 @@ struct RecoveryView: View {
             }
             if imported, let item = selection, let id = item["id"] as? String {
                 LabelledField(title: "Local path", placeholder: "/Users/…", text: $path,
-                              symbol: "folder", issue: PathInputKind.absolute.issue(for: path))
-                    .onChange(of: path) { _ in restorePlan = nil }
+                              symbol: "folder", issue: PathInputKind.absolute.issue(for: path) ?? mappingIssue)
+                    .onChange(of: path) { _ in
+                        mappingFeedback = nil
+                        restorePlan = nil
+                    }
                 HStack {
-                    Button("Save Mapping") { model.send([["command":"enable", "id":id, "enabled":false, "source_override":path]]) }
-                    Button("Activate") { model.send([["command":"enable", "id":id, "enabled":true, "source_override":path]]) }
+                    Button("Save Mapping") { saveMapping(id) }
+                    Button("Activate") {
+                        mappingFeedback = nil
+                        model.send([["command":"enable", "id":id, "enabled":true, "source_override":path]])
+                    }
                     Button("Review Restore…") {
                         model.send([["command":"plan", "id":id, "action":["kind":"restore", "target":path]]]) {
                             restorePlan = $0 as? Record
                         }
                     }
-                }.disabled(!path.hasPrefix("/"))
+                    if savingMapping {
+                        ProgressView().controlSize(.small).accessibilityLabel("Saving mapping")
+                    }
+                }.disabled(savingMapping || !path.hasPrefix("/"))
+                if case .saved = mappingFeedback {
+                    Label("Mapping saved. The item is suspended.", systemImage: "checkmark.circle.fill")
+                        .font(.callout).foregroundStyle(Brand.accent)
+                }
                 if let restorePlan, let target = (restorePlan["action"] as? Record)?["target"] as? String {
                     let bytes = restorePlan["estimated_bytes"] as? Int64
                     Text(bytes.map { "Estimated restore size: " + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Estimated restore size unavailable.")
@@ -2828,9 +2941,23 @@ struct RecoveryView: View {
         }.padding(24).frame(width: 620)
         .onChange(of: selected) { _ in
             path = ""
+            mappingFeedback = nil
             restorePlan = nil
         }
         .onChange(of: model.error) { _ in working = false }
+    }
+
+    /// Save the local path with the item suspended, and show feedback for the same input.
+    private func saveMapping(_ id: String) {
+        let submittedPath = path
+        savingMapping = true
+        mappingFeedback = nil
+        let finish: (MappingFeedback) -> Void = { feedback in
+            savingMapping = false
+            if selected == id && path == submittedPath { mappingFeedback = feedback }
+        }
+        model.send([["command":"enable", "id":id, "enabled":false, "source_override":submittedPath]],
+                   onFailure: { finish(.rejected($0)) }) { _ in finish(.saved) }
     }
 
     /// Apply only the revision shown by the wizard.

@@ -152,29 +152,42 @@ enum PathInputKind: Equatable {
     }
 }
 
+/// The action to run after dismissal or the error to display by the path field.
+enum PathSubmission {
+    case ready(() -> Void)
+    case rejected(String)
+}
+
 /// A path-entry sheet that preserves keyboard navigation and exposes validation.
 struct LocalPathView: View {
     let title: String
     let label: String
     let kind: PathInputKind
-    let select: (String) -> Void
+    let prepare: (String, @escaping (PathSubmission) -> Void) -> Void
+    let select: (@escaping () -> Void) -> Void
     let cancel: () -> Void
     @State private var path = ""
+    @State private var submitting = false
+    @State private var submissionIssue: String?
     @Environment(\.colorScheme) private var scheme
 
-    private var issue: String? { kind.issue(for: path) }
-    private var canContinue: Bool { !path.isEmpty && issue == nil }
+    private var canContinue: Bool { !submitting && !path.isEmpty && kind.issue(for: path) == nil }
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
                 FormHeading(title: title, symbol: "folder", subtitle: "")
-                LabelledField(title: label, placeholder: kind.placeholder, text: $path, symbol: "folder", issue: issue)
+                LabelledField(title: label, placeholder: kind.placeholder, text: $path, symbol: "folder",
+                              issue: kind.issue(for: path) ?? submissionIssue)
+                    .onChange(of: path) { _ in submissionIssue = nil }
                     .onSubmit(continueWithPath)
             }.padding(24)
             FormFooter {
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
                 Spacer()
+                if submitting {
+                    ProgressView().controlSize(.small).accessibilityLabel("Checking path")
+                }
                 Button("Continue", action: continueWithPath)
                     .buttonStyle(BrandPrimaryButton()).keyboardShortcut(.defaultAction)
                     .disabled(!canContinue)
@@ -185,7 +198,17 @@ struct LocalPathView: View {
     /// Submit from either the path field or the Continue button after validating the same value.
     private func continueWithPath() {
         guard canContinue else { return }
-        select(path)
+        let submittedPath = path
+        submitting = true
+        submissionIssue = nil
+        prepare(submittedPath) { result in
+            submitting = false
+            guard path == submittedPath else { return }
+            switch result {
+            case .ready(let complete): select(complete)
+            case .rejected(let error): submissionIssue = error
+            }
+        }
     }
 }
 
